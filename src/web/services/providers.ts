@@ -226,6 +226,18 @@ export function createProviderService(
             "usage_error",
             "This account has no stored credential. Enter the provider credential to replace it.",
           );
+        } else if (
+          existing.provider !== provider ||
+          existing.credential.id !== credentialId({ provider, profile: name })
+        ) {
+          // A stored secret belongs to one provider's account. Keeping it
+          // while the provider changes would send one provider's key to
+          // another's API (or to a panel address the member typed), so a
+          // different provider always needs its own credential, typed now.
+          throw new CliError(
+            "usage_error",
+            "Changing the provider requires entering the credential again.",
+          );
         } else {
           credential = existing.credential;
         }
@@ -264,9 +276,10 @@ export function createProviderService(
           // in the same request: the previous secret never follows a changed
           // address.
           if (
-            existing?.apiBaseUrl !== undefined &&
+            existing !== undefined &&
             secret === undefined &&
-            !samePanelAddress(existing.apiBaseUrl, validated)
+            (existing.apiBaseUrl === undefined ||
+              !samePanelAddress(existing.apiBaseUrl, validated))
           )
             throw new CliError(
               "usage_error",

@@ -1343,3 +1343,110 @@ test("15: all three routes refuse a missing or wrong token", async () => {
   // The body copy of the token is not a fallback: Go's was, HQ's is ignored.
   assert.equal(Object.keys((await store.load()).hostingProfiles).length, 0);
 });
+
+test("a stored secret never follows a change of provider or of API origin", async () => {
+  const requests = [];
+  const { server, store, credentialsDir, security } = await fixture({
+    config: PROFILE_CONFIG,
+    http: {
+      fetch: async (input) => {
+        requests.push(String(input));
+        return new Response("{}");
+      },
+    },
+  });
+  const base = {
+    profile: "prod",
+    credentialValue: "",
+    credentialEnv: "",
+    companyId: "company-1",
+    force: true,
+  };
+  const kinstaId = credentialId({ provider: "kinsta", profile: "prod" });
+  const before = await store.getHostingProfile("prod");
+
+  // SaaS -> control panel at an address the member chose, with no secret typed.
+  const toPanel = await save(server, {
+    ...base,
+    provider: "cpanel",
+    apiBaseUrl: "https://other.example.test:2083",
+  });
+  assert.match(
+    toPanel.recorder.find("provider-flash").markup,
+    /Changing the provider requires entering the credential again/,
+  );
+
+  // SaaS -> another SaaS provider: Kinsta's key must not become Pantheon's.
+  const toPantheon = await save(server, {
+    ...base,
+    provider: "pantheon",
+    apiBaseUrl: "",
+  });
+  assert.match(
+    toPantheon.recorder.find("provider-flash").markup,
+    /Changing the provider requires entering the credential again/,
+  );
+
+  // Nothing was saved, nothing was contacted, the old secret is untouched.
+  assert.deepEqual(await store.getHostingProfile("prod"), before);
+  assert.deepEqual(requests, []);
+  assert.equal(
+    (await storedSecret(credentialsDir, security, kinstaId))?.reveal(),
+    SECRET,
+  );
+
+  // With the secret typed again in the same request, the change is allowed and
+  // the new account has its own credential record.
+  await save(server, {
+    ...base,
+    provider: "cpanel",
+    credentialValue: SECRET,
+    apiBaseUrl: "https://other.example.test:2083",
+  });
+  const moved = await store.getHostingProfile("prod");
+  assert.equal(moved.provider, "cpanel");
+  assert.equal(moved.apiBaseUrl, "https://other.example.test:2083");
+  assert.deepEqual(moved.credential, {
+    type: "stored",
+    id: credentialId({ provider: "cpanel", profile: "prod" }),
+  });
+});
+
+test("an existing panel without an address cannot gain one without the secret", async () => {
+  // A hand-edited configuration: a cPanel profile that never had an address.
+  const config = {
+    version: 1,
+    hostingProfiles: {
+      shared: {
+        provider: "cpanel",
+        credential: {
+          type: "stored",
+          id: credentialId({ provider: "cpanel", profile: "shared" }),
+        },
+        companyId: "wptest",
+      },
+    },
+    pushes: {},
+  };
+  const { server, store } = await fixture({ config });
+  const form = {
+    profile: "shared",
+    provider: "cpanel",
+    credentialValue: "",
+    credentialEnv: "",
+    companyId: "wptest",
+    apiBaseUrl: "https://server.example.test:2083",
+    force: true,
+  };
+  const refused = await save(server, form);
+  assert.match(
+    refused.recorder.find("provider-flash").markup,
+    /Changing the panel address requires entering the credential again/,
+  );
+  assert.equal((await store.getHostingProfile("shared")).apiBaseUrl, undefined);
+  await save(server, { ...form, credentialValue: SECRET });
+  assert.equal(
+    (await store.getHostingProfile("shared")).apiBaseUrl,
+    "https://server.example.test:2083",
+  );
+});

@@ -173,6 +173,12 @@ export interface HostingClientFactoryOptions {
    * `http.fetch`, then the global `fetch`.
    */
   readonly transferFetch?: typeof fetch;
+  /**
+   * Accepted and ignored: hosted HQ reads no environment, and every context's
+   * `env` is empty. Kept so a caller written against the old option still
+   * compiles.
+   */
+  readonly env?: NodeJS.ProcessEnv;
   /** Where synthetic operation receipts go. Defaults to in-memory. */
   readonly receipts?: OperationReceiptStore;
   /** In-memory provider token cache. Defaults to one per factory. */
@@ -253,7 +259,23 @@ export function createHostingClientFactory(
     const baseUrl = normalizeBaseUrl(profile, label);
     const resolved = await resolveProviderSecret(profile, resolver);
     const identity = nonEmpty(profile.companyId);
-    const apiFetch = apiFetchFor(provider);
+    const tokens = tokenCache.scope({
+      provider,
+      profile: entry.name,
+      baseUrl,
+      identity,
+      fingerprint: resolved.secret.fingerprint(),
+    });
+    // A provider that answers 401 or 403 has rejected whatever token we hold
+    // (expired, revoked early): forget this credential's cached tokens so the
+    // next request exchanges again instead of repeating the rejected one.
+    const policyFetch = apiFetchFor(provider);
+    const apiFetch: typeof fetch = async (input, init) => {
+      const response = await policyFetch(input, init);
+      if (response.status === 401 || response.status === 403)
+        tokens.invalidate();
+      return response;
+    };
 
     return {
       transferFetch: transferFetchFor(provider),
@@ -269,13 +291,7 @@ export function createHostingClientFactory(
       tokenUrl: defaults.tokenUrl,
       env: EMPTY_ENV,
       receipts,
-      tokens: tokenCache.scope({
-        provider,
-        profile: entry.name,
-        baseUrl,
-        identity,
-        fingerprint: resolved.secret.fingerprint(),
-      }),
+      tokens,
       createHttpClient(overrides?: ProviderHttpOptions): HttpClient {
         return createProviderHttpClient({
           ...shared,

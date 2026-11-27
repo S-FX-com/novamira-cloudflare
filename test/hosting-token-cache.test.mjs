@@ -500,3 +500,40 @@ test("Pantheon, Rocket.net and xCloud exchange once per credential and again aft
     assert.equal(calls[kind], 2, `${kind} exchanged again after rotation`);
   }
 });
+
+test("a 401 or 403 from the provider drops the cached token, so the next request exchanges again", async () => {
+  for (const status of [401, 403]) {
+    let exchanges = 0;
+    let reject = true;
+    const fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/auth/token") {
+        exchanges += 1;
+        return Response.json({
+          access_token: `token-${String(exchanges)}`,
+          expires_in: 3600,
+        });
+      }
+      if (reject) {
+        reject = false;
+        return Response.json({ message: "token revoked" }, { status });
+      }
+      return Response.json({ message: "Success", data: [] });
+    };
+    const secrets = { current: "secret-A" };
+    const factory = pressableFactory({ fetch, log: {} }, secrets);
+
+    // The provider rejects the token it was just given.
+    await assert.rejects(
+      (await factory.clientFromProfile("prod")).listSites(),
+      { code: "credential_invalid" },
+    );
+    assert.equal(exchanges, 1);
+    // The rejected token was dropped: the next client exchanges again.
+    await (await factory.clientFromProfile("prod")).listSites();
+    assert.equal(exchanges, 2, `after a ${String(status)}`);
+    // And the new token is cached as usual.
+    await (await factory.clientFromProfile("prod")).listSites();
+    assert.equal(exchanges, 2);
+  }
+});
