@@ -40,7 +40,7 @@ export {
   type JwksProvider,
 } from "./jwt.js";
 export { codeChallengeS256, newCodeVerifier } from "./pkce.js";
-export { errorPage, signedOutPage } from "./pages.js";
+export { errorPage, plainPage, signedOutPage } from "./pages.js";
 export {
   beginLogin,
   completeLogin,

@@ -123,6 +123,8 @@ function rowToSession(row: SessionRow): Session {
   };
 }
 
+const SID_HASH_PATTERN = /^[0-9a-f]{64}$/u;
+
 /** The value stored and looked up: `sha256(sid)`, hex. The raw sid is never stored. */
 export function hashSessionId(sid: string): string {
   return sha256Hex(sid);
@@ -147,17 +149,36 @@ export class SessionStore {
   }
 
   /**
-   * Mint a session for an authenticated identity. The raw `sid` is hashed here
-   * and discarded. Upserts the principal; refuses a disabled one.
+   * Mint a session for an authenticated identity. Upserts the principal;
+   * refuses a disabled one.
+   *
+   * The key is either the raw `sid` (hashed here with {@link hashSessionId} and
+   * discarded) or an already-computed `sidHash`. The Workspace passes the
+   * second form: the Worker and the Durable Object agree on
+   * `sessionIdDigest(sid)` (the SHA-256 of the 32 raw id bytes, see
+   * `auth/session.ts`), which is NOT the hash of the id's text, so the Durable
+   * Object computes the digest once and uses it for every create/lookup/touch/
+   * revoke.
    */
-  create(input: {
-    readonly sid: string;
-    readonly identity: PrincipalIdentity;
-    readonly roles?: readonly string[];
-  }): SessionCreate {
-    if (input.sid.length < 16)
-      throw new TypeError("A session id needs at least 16 characters.");
-    const sidHash = hashSessionId(input.sid);
+  create(
+    input: (
+      | { readonly sid: string; readonly sidHash?: never }
+      | { readonly sidHash: string; readonly sid?: never }
+    ) & {
+      readonly identity: PrincipalIdentity;
+      readonly roles?: readonly string[];
+    },
+  ): SessionCreate {
+    let sidHash: string;
+    if (input.sidHash !== undefined) {
+      if (!SID_HASH_PATTERN.test(input.sidHash))
+        throw new TypeError("A session key must be 64 lower-case hex digits.");
+      sidHash = input.sidHash;
+    } else {
+      if (input.sid.length < 16)
+        throw new TypeError("A session id needs at least 16 characters.");
+      sidHash = hashSessionId(input.sid);
+    }
     const roles = encodeJson([...(input.roles ?? [])], "Session roles", 4096);
     const now = this.#now();
     return this.#sql.transactionSync((): SessionCreate => {
@@ -193,6 +214,18 @@ export class SessionStore {
         .one();
       return { ok: true, session: rowToSession(row), sidHash };
     });
+  }
+
+  /**
+   * The stored row, whatever its state (live, expired, revoked) until the sweep
+   * deletes it. Applies no policy; use {@link SessionStore.lookup} to decide
+   * whether a session may be used.
+   */
+  peek(sidHash: string): Session | undefined {
+    const [row] = this.#sql
+      .exec<SessionRow>("SELECT * FROM sessions WHERE sid_hash = ?", sidHash)
+      .toArray();
+    return row === undefined ? undefined : rowToSession(row);
   }
 
   /** The verdict for one session. Read-only: it never extends anything. */

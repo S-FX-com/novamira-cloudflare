@@ -17,6 +17,21 @@
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true },
   "durable_objects": { "bindings": [{ "name": "WORKSPACE", "class_name": "Workspace" }] },
   "exports": { "Workspace": { "type": "durable-object", "storage": "sqlite" } },
+  // Owned exclusively by @cloudflare/workers-oauth-provider (MCP grants and
+  // tokens). No `id` on purpose. wrangler 4.168 provisions a binding without an
+  // id at deploy time (its hidden `--experimental-provision` defaults to true:
+  // an interactive deploy offers to create or pick a namespace, a CI deploy
+  // creates `novamira-hq-oauth-kv`). Read from wrangler's source and accepted by
+  // `wrangler deploy --dry-run`; NOT yet run against an account, so confirm the
+  // namespace exists after the first deploy (or paste its id here).
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+  // wrangler's source: `wrangler deploy` refuses to deploy while one of these is
+  // not set on the Worker (a first deploy needs `--secrets-file`); `wrangler dev`
+  // warns. MASTER_KEY_V2...
+  // (rotation) are optional and deliberately not listed. Note: once `secrets` is
+  // defined, `wrangler dev` drops .dev.vars keys that are neither `vars` nor listed
+  // here, so a LOCAL rotation test must list MASTER_KEY_V2 temporarily.
+  "secrets": { "required": ["ENTRA_CLIENT_SECRET", "SESSION_SIGNING_KEY", "MASTER_KEY_V1"] },
   "limits": { "cpu_ms": 300000, "subrequests": 10000 },
   "observability": { "enabled": true, "head_sampling_rate": 1 },
   "vars": {

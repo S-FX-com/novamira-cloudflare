@@ -1126,6 +1126,7 @@ test("every error code has a page with the right status and no dynamic content",
     idp_error: 400,
     idp_unavailable: 503,
     csrf_invalid: 403,
+    principal_disabled: 403,
     internal_error: 500,
   };
   const bodies = new Set();
