@@ -182,6 +182,14 @@ export function historyStorageError(): CliError {
   );
 }
 
+/** Raised when the journal is full of unresolved entries. */
+export function historyFullError(): CliError {
+  return new CliError(
+    "conflict",
+    "Hosting history contains 500 unresolved requests. Verify their provider operations before starting another mutation; unresolved records are never discarded.",
+  );
+}
+
 /** Validate one journal row. Throws `config_error` on anything unexpected. */
 export function parseEntry(value: unknown): HistoryEntry {
   const row = asRecord(value);

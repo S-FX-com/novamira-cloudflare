@@ -14,6 +14,7 @@ import { asRecord } from "../json.js";
 import type { HistoryJournal, LockManager } from "../storage/ports.js";
 import {
   HISTORY_LIMIT,
+  historyFullError,
   historyStorageError,
   isEvictable,
   parseEntry,
@@ -78,11 +79,7 @@ export class HistoryStore implements HistoryJournal {
       const next = [...rows, row];
       while (next.length > HISTORY_LIMIT) {
         const index = next.findIndex((entry) => isEvictable(entry));
-        if (index === -1)
-          throw new CliError(
-            "conflict",
-            "Hosting history contains 500 unresolved requests. Verify their provider operations before starting another mutation; unresolved records are never discarded.",
-          );
+        if (index === -1) throw historyFullError();
         next.splice(index, 1);
       }
       return next;
