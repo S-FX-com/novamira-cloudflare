@@ -174,6 +174,23 @@ export interface HostingOperations {
   ): Promise<JobView | undefined>;
   /** Newest first. Jobs are shared team state: every authenticated actor sees all. */
   listJobs(actor: Actor, input?: JobListInput): Promise<readonly JobView[]>;
+  /**
+   * Dashboard only (there is no MCP tool for it). An operator who has checked the
+   * provider's own dashboard settles a job stuck in `needs_verification` (for
+   * example a push whose dispatch outcome is unknown and has no operation id to
+   * poll), which releases the target it holds. Never re-sends anything. Audit
+   * logged with the actor. `not_found` for any job that is not currently
+   * `needs_verification`.
+   */
+  resolveNeedsVerification(
+    actor: Actor,
+    jobId: string,
+    input: {
+      readonly outcome: "succeeded" | "failed";
+      /** Short, free text, redacted before storage. */
+      readonly note?: string;
+    },
+  ): Promise<JobView>;
   /** The most recent job for a target, whatever its status. */
   latestJobForTarget(
     actor: Actor,
