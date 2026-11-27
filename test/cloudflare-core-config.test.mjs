@@ -345,6 +345,17 @@ test("lists sort with localeCompare in JavaScript, not SQL collation", async () 
   );
 });
 
+test("the longest valid profile name (64 code points, accents) fits the schema", async () => {
+  const { config } = await coreFixture();
+  const profile = DOCUMENT.hostingProfiles.staging;
+  const longest = "é".repeat(64);
+  await config.upsertHostingProfile(longest, profile);
+  assert.deepEqual(await config.getHostingProfile(longest), profile);
+  await assert.rejects(config.upsertHostingProfile("é".repeat(65), profile), {
+    code: "usage_error",
+  });
+});
+
 test("a push may reference a profile that does not exist", async () => {
   const { config } = await coreFixture();
   await config.upsertSavedPush({
