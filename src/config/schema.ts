@@ -244,10 +244,11 @@ export interface SavedPush {
 }
 
 /**
- * The `config.json` document. There is deliberately no `siteProfiles` field:
- * HQ never holds a site credential (boundary rule). Unknown fields — including
- * a stray `siteProfiles` left over from a hand-migrated `config.toml` — are
- * ignored on load and dropped on the next save.
+ * The workspace configuration document: the hosting accounts and saved pushes,
+ * as the Durable Object's `hosting_profiles` and `saved_pushes` rows assemble
+ * them. There is deliberately no `siteProfiles` field: HQ never holds a site
+ * credential (boundary rule). Unknown fields — including a stray `siteProfiles`
+ * from the Go predecessor — are ignored on load and dropped on the next save.
  */
 export interface ConfigDocument {
   readonly version: typeof CONFIG_FORMAT_VERSION;
@@ -373,7 +374,7 @@ function optionalBoolean(
   return value;
 }
 
-/** Names double as map keys, lock keys, and keychain account components. */
+/** Names double as map keys and as lock keys (`hosting-profile:<name>`). */
 export function validateProfileName(name: string): string {
   const normalized = name.normalize("NFC");
   if (
@@ -440,9 +441,9 @@ function parseApiBaseUrl(
  * else looks at them. Only the reference *type* is reported back; an
  * environment-variable name or a file path is never echoed.
  *
- * A `value` field is rejected outright rather than ignored: legacy
- * `config.toml` stored secrets inline, and silently dropping one would leave
- * the operator believing the secret was migrated.
+ * A `value` field is rejected outright rather than ignored: the Go
+ * predecessor stored secrets inline, and silently dropping one would leave the
+ * operator believing the secret was migrated.
  */
 export function parseCredentialRef(
   value: unknown,

@@ -452,20 +452,14 @@ test("no source file stores the global fetch on an object or calls a fetch as a 
   assert.deepEqual(offenders, []);
 });
 
-test("the hosting and egress layers read no process.env", () => {
-  // Scoped to what this package owns; the integrator widens it to all of src/
-  // once every package has landed.
-  const owned = SOURCES.filter(
-    ({ file }) =>
-      /^(hosting|config|credentials|history|storage|output|cloudflare\/(egress|do))\b/.test(
-        file,
-      ) || /^provisioning\/(http|site-url)\.ts$/.test(file),
-  );
-  assert.ok(owned.length > 50);
+test("nothing under src/ reads process.env", () => {
+  // The whole tree, comments stripped: the Worker is started with
+  // `nodejs_compat_do_not_populate_process_env`, so a read of it is a bug.
+  assert.ok(SOURCES.length > 200, "the scan found the sources");
   assert.deepEqual(
-    owned
-      .filter(({ code }) => /\bprocess\.env\b/.test(code))
-      .map((f) => f.file),
+    SOURCES.filter(({ code }) =>
+      /\bprocess\s*\.\s*env\b|\bprocess\s*\[\s*["']env["']\s*\]/.test(code),
+    ).map((f) => f.file),
     [],
   );
 });
