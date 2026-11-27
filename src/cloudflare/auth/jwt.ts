@@ -123,7 +123,9 @@ export async function verifyJwt(
   if (token.length > MAX_TOKEN_CHARS) {
     throw new AuthDenied("token_invalid", "token_too_large");
   }
-  if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(token)) {
+  // The signature segment may be empty (an `alg: none` token): that is judged
+  // by the header rule below, not hidden behind a generic "malformed".
+  if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/u.test(token)) {
     throw new AuthDenied("token_invalid", "token_malformed");
   }
   const [encodedHeader, encodedPayload, encodedSignature] = token.split(
