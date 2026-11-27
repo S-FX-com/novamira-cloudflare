@@ -34,6 +34,7 @@ import {
   fakeHostinger,
   memoryAccount,
   networkError,
+  slugFor,
   unauthorized,
   whmServer,
 } from "./helpers/setup-leftovers-fixtures.mjs";
@@ -783,10 +784,10 @@ const CPANEL_INPUT = {
   temporaryInstaller: true,
 };
 
-function cpanelProvider(account) {
+function cpanelProvider(account, sleep = noSleep) {
   const { client } = cpanelFixture(account.routes, {
     transferFetch: account.site,
-    sleep: noSleep,
+    sleep,
   });
   return around(client);
 }
@@ -821,21 +822,17 @@ test("cPanel installer: a crash with the installer placed is cleaned up by run i
   const dead = { value: false };
   const base = fakeSleep(now);
   const reached = deferred();
-  const account = memoryAccount({
-    installer: "silent",
-    on: async (step, info) => {
-      if (step === "rename" && !dead.value) {
-        dead.value = true;
-        reached.resolve();
-        await forever();
-      }
-      return undefined;
-    },
-  });
+  // The installer is placed and triggered; the process dies while the adapter
+  // waits for its report (its sleep never returns).
+  const account = memoryAccount({ installer: "silent" });
   const world = await jobsWorld({
     now,
     fetch: site({ served: false, host: "wp.example.test" }).fetch,
-    provider: cpanelProvider(account),
+    provider: cpanelProvider(account, async () => {
+      dead.value = true;
+      reached.resolve();
+      await forever();
+    }),
     sleep: async (ms, signal) => (dead.value ? forever() : base(ms, signal)),
   });
   const started = await world.ops.startSetup(ALICE, CPANEL_INPUT);
@@ -844,17 +841,25 @@ test("cPanel installer: a crash with the installer placed is cleaned up by run i
   await flush();
   const id = started.jobId;
   assert.ok(
-    account.leftovers(RUN_ID.length ? undefined : undefined).length > 0,
+    account.files.has(`public_html/wp-content/mu-plugins/${slugFor(id)}.php`),
   );
-  const uploads = () => account.files.size; // files only ever shrink from here
-  const before = uploads();
+  assert.ok(
+    account.leftovers(id).length >= 2,
+    "the installer and its directory",
+  );
+  const before = account.files.size; // files only ever shrink from here
 
   const b = world.instance("instance-B", { engine: { sleep: fakeSleep(now) } });
   b.engine.interruptOrphans();
   now.advance(5 * 60_000);
   await b.engine.runAlarm();
-  assert.deepEqual(account.leftovers(), []);
-  assert.ok(uploads() < before, "files were removed, none added");
+  assert.deepEqual(account.leftovers(id), [], "removed by the run id alone");
+  assert.ok(account.files.size < before, "files were removed, none added");
+  assert.equal(
+    account.triggers.length,
+    1,
+    "the site was never asked to run it again",
+  );
   now.advance(SETTLE_QUIET_MS + 1000);
   await b.engine.runAlarm();
   assert.equal(world.runtime.ledger.count(), 0);
