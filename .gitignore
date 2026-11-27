@@ -9,3 +9,7 @@ native/macos/Novamira HQ Credentials.app/
 .wrangler/
 .dev.vars
 .dev.vars.*
+
+# Claude Code harness state (agent worktrees, local settings)
+.claude/worktrees/
+.claude/settings.local.json
