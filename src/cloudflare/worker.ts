@@ -2,35 +2,44 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * The Worker entry (DESIGN §2): the stateless request pipeline in front of the
- * one Workspace Durable Object.
+ * The Worker entry (DESIGN §2): the module the platform loads. The stateless
+ * request pipeline in front of the one Workspace Durable Object, with the OAuth
+ * authorization server for the MCP endpoint composed around it.
  *
- * With `workspace.ts`, the only module that imports `cloudflare:workers`; it is
- * composition only. The pipeline itself (`worker/pipeline.ts`) and the asset
- * server (`assets.ts`) are plain modules that run under `node --test`.
+ * With `workspace.ts`, one of the only two modules that import
+ * `cloudflare:workers`. All the composition (layer order, the OAuth provider,
+ * the admin routes) is `worker/entry.ts`, which takes the platform bindings as
+ * parameters and runs under `node --test`; this file only supplies them:
  *
- * {@link handleRequest} is the pipeline as a plain
- * `async (request, env, ctx)` function. The MCP composition wraps it as the OAuth
- * provider's `defaultHandler` and supplies the reserved protocol routes through
- * the pipeline's `protocol` option: the one place those are added.
+ * - **Only classes and functions may be named exports.** workerd refuses to
+ *   load a main module that exports anything else (a symbol, a constant); the
+ *   services seam therefore lives only in `workspace.ts`.
+ * - **The log sink** is installed here, with ONE assignment: a single JSON line
+ *   per event through `console.log`, which Workers Logs (observability) collects.
+ *   It is the one `console` use allowed anywhere in `src/` (a static test pins
+ *   that). Events carry only closed-set names, setting names, GUIDs and error
+ *   class names, never a message, URL query, header, cookie or secret.
  */
 
 import type { Actor as WireActor } from "./auth/index.js";
 import type { Env } from "./env.js";
-import { logToRuntime } from "./worker/log.js";
-import { createWorkerHandler, type WorkspaceStub } from "./worker/pipeline.js";
+import { createWorkerEntry } from "./worker/entry.js";
+import { logToRuntime, runtimeLog } from "./worker/log.js";
+import type { WorkspaceStub } from "./worker/pipeline.js";
 import { WORKSPACE_ID } from "./worker/workspace-id.js";
 
-// Every named export of the main module must be a class or a function: workerd
-// refuses to load a module that exports anything else (a symbol, a constant).
-// `CREATE_SERVICES` therefore lives only in `workspace.ts`; a composition that
-// overrides the services seam imports it from there.
+// Every named export of the main module must be a class or a function.
 export { Workspace } from "./workspace.js";
+
+runtimeLog.sink = (event) => {
+  // eslint-disable-next-line no-console
+  console.log(JSON.stringify(event));
+};
 
 /**
  * The one workspace's stub. `WORKSPACE` is typed without the class (the hand
  * written `Env` cannot import it), so the stub is narrowed here, once, to the
- * RPC surface of `workspace-port.ts`.
+ * RPC surface of `workspace-port.ts` and the admin session lookup.
  */
 function workspaceStub(env: Env): WorkspaceStub {
   const namespace = env.WORKSPACE;
@@ -39,47 +48,45 @@ function workspaceStub(env: Env): WorkspaceStub {
   ) as unknown as WorkspaceStub;
 }
 
-// Module scope: the configuration and the JWKS cache live as long as the isolate.
-const handler = createWorkerHandler<Env>({
+// Module scope: the configuration, the JWKS cache and the OAuth provider live
+// as long as the isolate.
+const entry = createWorkerEntry({
   workspace: workspaceStub,
   assets: (env) => env.ASSETS,
   log: logToRuntime,
 });
 
+/** The dashboard pipeline alone, as a plain async function. */
 export function handleRequest(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
 ): Promise<Response> {
-  return handler(request, env, ctx);
+  return entry.handleRequest(request, env, ctx);
 }
 
 /**
- * For the OAuth provider wrapper: the Host / Origin / Fetch-Site guards as a
- * ready response (`null` = pass). Run it BEFORE `OAuthProvider.fetch`, because
- * the library does not check `Host` and answers `/oauth/token`, `/.well-known/*`
- * and `/mcp` itself.
+ * The Host / Origin / Fetch-Site guards as a ready response (`null` = pass).
+ * The default export already runs them first, in front of the OAuth provider.
  */
 export function guardRequest(request: Request, env: Env): Response | null {
-  return handler.guard(request, env);
+  return entry.guard(request, env);
 }
 
 /**
- * For the MCP API handler: forward an authenticated `/mcp` request to the
- * Workspace with a signed `channel: "mcp"` actor (cookies, credentials and any
- * inbound `x-hq-*` header are dropped first). The Workspace re-checks the grant
- * on every request and answers 401 when it is no longer active.
+ * Forward an authenticated `/mcp` request to the Workspace with a signed
+ * `channel: "mcp"` actor (cookies, credentials and any inbound `x-hq-*` header
+ * are dropped first). The Workspace re-checks the grant on every request and
+ * answers 401 when it is no longer active.
  */
-export async function forwardToWorkspace(
+export function forwardToWorkspace(
   request: Request,
   env: Env,
   actor: WireActor,
 ): Promise<Response> {
-  return workspaceStub(env).fetch(
-    await handler.workspaceRequest(request, env, actor),
-  );
+  return entry.forwardToWorkspace(request, env, actor);
 }
 
 export default {
-  fetch: handleRequest,
+  fetch: (request, env, ctx) => entry.fetch(request, env, ctx),
 } satisfies ExportedHandler<Env>;

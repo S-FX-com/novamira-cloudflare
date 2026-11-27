@@ -51,10 +51,10 @@ import { isLoginHint } from "./auth/entra.js";
 import { CredentialCryptoError } from "./do/crypto/errors.js";
 import { loadKeyRing, type KeyRing } from "./do/crypto/index.js";
 import { MIGRATIONS } from "./do/migrations/index.js";
-import { worker as workerMigration } from "./do/migrations/004-worker.js";
 import { runMigrations, type Migration, type SqlStore } from "./do/sql.js";
 import { createCoreStores, type CoreStores } from "./do/stores/core-stores.js";
 import type { ActorIdentity } from "./do/stores/core-types.js";
+import { currentJobActor } from "./jobs/actor-context.js";
 import {
   createRuntimeStores,
   type RuntimeStores,
@@ -67,6 +67,7 @@ import {
 import type { RandomBytes } from "./auth/encoding.js";
 import { SESSION_TOUCH_INTERVAL_MS } from "./do/stores/sessions.js";
 import { AuthConfigError } from "./auth/errors.js";
+import { McpConfigError } from "./mcp/config.js";
 import type {
   CreateSessionResult,
   DashboardAppPort,
@@ -81,6 +82,7 @@ import {
   LOGIN_HINT_HEADER,
   type AuthVerdict,
 } from "./worker/internal.js";
+import type { AdminSessionResult, AdminSessionRpc } from "./worker/admin.js";
 import { emit, errorName, noopSink, type LogSink } from "./worker/log.js";
 import { newCorrelationId, jsonError } from "./worker/responses.js";
 import { WORKSPACE_ID } from "./worker/workspace-id.js";
@@ -123,8 +125,17 @@ export interface WorkspaceEngine {
   runAlarm(): Promise<void>;
   /** The earliest time the engine needs the alarm, or `null`. */
   nextWakeAt(): number | null;
-  /** Called once at boot, after `jobs.interruptOrphans()`: engine-side orphan handling. */
-  interruptOrphans(): void;
+  /**
+   * Called once at boot, BEFORE the shell's own `jobs.interruptOrphans()`: the
+   * engine interrupts (and audits, `job.interrupted`) the running jobs a dead
+   * instance left behind. Returns the ids it interrupted.
+   */
+  interruptOrphans(): readonly string[] | undefined;
+  /**
+   * The kill switch's job step: abort every job THIS instance is running for
+   * `principalKey`. Optional so an engine that runs nothing needs no stub.
+   */
+  cancelJobsFor?(principalKey: string): readonly string[];
   /** The engine's operations surface; opaque to the shell. */
   readonly operations: unknown;
 }
@@ -144,8 +155,19 @@ export interface WorkspaceServiceDeps {
   readonly now: Clock;
   readonly random: RandomBytes;
   readonly log: LogSink;
+  /** The Worker's bindings (non-secret settings such as `SOURCE_URL` are read from it). */
+  readonly env: object;
   /** Ask for the alarm to run as soon as possible (after enqueueing a job). */
   readonly wake: () => Promise<void>;
+  /** Keep work alive after a response ends (`ctx.waitUntil`); never throws. */
+  readonly waitUntil: (work: Promise<unknown>) => void;
+  /**
+   * The actor of the request being served in this async chain (`undefined` in
+   * an alarm). The core stores' actor getter reads the same context.
+   */
+  readonly currentActor: () => Actor | undefined;
+  /** Run `run` with `actor` as the request actor (what `dashboard.handle` and `mcp.handle` run under). */
+  readonly runAs: <T>(actor: Actor, run: () => Promise<T>) => Promise<T>;
 }
 
 export type CreateServices = (deps: WorkspaceServiceDeps) => WorkspaceServices;
@@ -186,6 +208,8 @@ export interface WorkspaceCoreDeps {
   readonly random?: RandomBytes;
   readonly log?: LogSink;
   readonly createServices?: CreateServices;
+  /** `ctx.waitUntil` of the Durable Object. Defaults to dropping the work (tests). */
+  readonly waitUntil?: (work: Promise<unknown>) => void;
   readonly migrations?: readonly Migration[];
   /** Identifies this instance's job claims; random per instance by default. */
   readonly ownerToken?: string;
@@ -194,31 +218,10 @@ export interface WorkspaceCoreDeps {
 }
 
 /** What the thin class (and the tests) hold. */
-export interface WorkspaceHandle extends WorkspaceRpc {
+export interface WorkspaceHandle extends WorkspaceRpc, AdminSessionRpc {
   fetch(request: Request): Promise<Response>;
   alarm(): Promise<void>;
   wake(): Promise<void>;
-}
-
-/**
- * The migration list the Workspace runs: the registered ones, plus this
- * package's migration 4, with a no-op placeholder for any id below it that the
- * registry does not define (id 3 belongs to the jobs package and may carry no
- * schema), because `runMigrations` rejects a gap.
- */
-export function workspaceMigrations(
-  base: readonly Migration[] = MIGRATIONS,
-): readonly Migration[] {
-  const list = [...base];
-  if (list.some((migration) => migration.id === workerMigration.id)) {
-    return list;
-  }
-  while (list.length < workerMigration.id - 1) {
-    const id = list.length + 1;
-    list.push({ id, name: `reserved-${String(id)}`, up: () => undefined });
-  }
-  list.push(workerMigration);
-  return list;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -263,6 +266,10 @@ class UnavailableWorkspace implements WorkspaceHandle {
     // Fail closed.
     return Promise.resolve(false);
   }
+  resolveAdminSession(): Promise<AdminSessionResult> {
+    // Fail closed: nobody is an administrator of a workspace that did not boot.
+    return Promise.resolve({ ok: false });
+  }
   killPrincipal(): Promise<KillPrincipalReport> {
     return Promise.reject(new Error(UNAVAILABLE));
   }
@@ -288,7 +295,7 @@ export async function bootWorkspace(
       reason:
         error instanceof CredentialCryptoError
           ? error.reason
-          : error instanceof AuthConfigError
+          : error instanceof AuthConfigError || error instanceof McpConfigError
             ? error.problems.join(" | ")
             : null,
     });
@@ -383,7 +390,7 @@ class WorkspaceCore implements WorkspaceHandle {
   readonly #now: Clock;
   readonly #log: LogSink;
   /** The request's verified principal, read by the core stores for attribution. */
-  readonly #actors: AsyncLocalStorage<ActorIdentity>;
+  readonly #actors: AsyncLocalStorage<Actor>;
   readonly #services: WorkspaceServices;
   readonly #touched = new Map<string, number>();
   #alarmRunning = false;
@@ -399,7 +406,7 @@ class WorkspaceCore implements WorkspaceHandle {
     readonly runtime: RuntimeStores;
     readonly now: Clock;
     readonly log: LogSink;
-    readonly actors: AsyncLocalStorage<ActorIdentity>;
+    readonly actors: AsyncLocalStorage<Actor>;
     readonly services: WorkspaceServices;
   }) {
     this.#storage = parts.storage;
@@ -433,14 +440,25 @@ class WorkspaceCore implements WorkspaceHandle {
 
     const config = parseAuthConfig(deps.env);
     const keyRing = await loadKeyRing(deps.env, deps.subtle);
-    runMigrations(sql, deps.migrations ?? workspaceMigrations(), now);
+    runMigrations(sql, deps.migrations ?? MIGRATIONS, now);
 
-    const actors = new AsyncLocalStorage<ActorIdentity>();
+    // ONE request-actor context. The core stores' actor getter, the MCP
+    // handler's `runAs` and `deps.currentActor()` all read it. An alarm has no
+    // request, so a job's own actor (`withJobActor`) takes precedence, which is
+    // what lets the history journal attribute an alarm-run job to its starter.
+    const actors = new AsyncLocalStorage<Actor>();
+    const identityOf = (actor: Actor | undefined): ActorIdentity | undefined =>
+      actor === undefined
+        ? undefined
+        : {
+            oid: actor.oid,
+            ...(actor.upn === undefined ? {} : { upn: actor.upn }),
+          };
     const core = createCoreStores({
       sql,
       keyRing,
       workspaceId,
-      actor: () => actors.getStore(),
+      actor: () => identityOf(currentJobActor() ?? actors.getStore()),
       now,
       random,
       ...(deps.subtle === undefined ? {} : { subtle: deps.subtle }),
@@ -467,7 +485,11 @@ class WorkspaceCore implements WorkspaceHandle {
       now,
       random,
       log,
+      env: deps.env,
       wake: () => waker.wake(),
+      waitUntil: deps.waitUntil ?? (() => undefined),
+      currentActor: () => actors.getStore(),
+      runAs: (actor, run) => actors.run(actor, run),
     });
     const instance = new WorkspaceCore({
       storage: deps.storage,
@@ -480,8 +502,7 @@ class WorkspaceCore implements WorkspaceHandle {
       services,
     });
     waker.wake = () => instance.wake();
-    runtime.jobs.interruptOrphans();
-    services.engine.interruptOrphans();
+    instance.recoverOrphans();
     await instance.ensureAlarm();
     return instance;
   }
@@ -572,11 +593,35 @@ class WorkspaceCore implements WorkspaceHandle {
   }
 
   #withActor<T>(actor: Actor, run: () => Promise<T>): Promise<T> {
-    const identity: ActorIdentity = {
-      oid: actor.oid,
-      ...(actor.upn === undefined ? {} : { upn: actor.upn }),
-    };
-    return this.#actors.run(identity, run);
+    return this.#actors.run(actor, run);
+  }
+
+  /**
+   * Boot-time recovery of the jobs a dead predecessor left `running`. The
+   * ENGINE goes first: it interrupts them and writes one `job.interrupted`
+   * audit row each. The shell's own pass afterwards only catches what an
+   * engine that runs nothing (the default services) left, so nothing is
+   * interrupted without a trace.
+   */
+  recoverOrphans(): void {
+    let handled: readonly string[] = [];
+    try {
+      handled = this.#services.engine.interruptOrphans() ?? [];
+    } catch (error) {
+      emit(this.#log, {
+        event: "workspace.engine_orphans_failed",
+        errorName: errorName(error),
+      });
+    }
+    for (const id of this.#runtime.jobs.interruptOrphans()) {
+      this.#audit("system", "job.interrupted", id);
+    }
+    if (handled.length > 0) {
+      emit(this.#log, {
+        event: "workspace.orphans_interrupted",
+        count: handled.length,
+      });
+    }
   }
 
   #grantActive(grantId: string, principalKey: string): boolean {
@@ -841,6 +886,40 @@ class WorkspaceCore implements WorkspaceHandle {
     return { ok: true, sid: input.sid, expiresAt: created.session.expiresAt };
   }
 
+  /**
+   * The identity behind a LIVE session, for the Worker's admin routes: the same
+   * verdict the dashboard gets (unknown, expired, idle, revoked, disabled
+   * principal and a due re-validation are all "not live"). It writes nothing:
+   * not even the idle-timeout touch.
+   */
+  async resolveAdminSession(sid: string): Promise<AdminSessionResult> {
+    if (!isSessionId(sid)) {
+      return { ok: false };
+    }
+    const verdict = this.#runtime.sessions.lookup(
+      await sessionIdDigest(sid),
+      this.#now(),
+    );
+    if (!verdict.ok) {
+      return { ok: false };
+    }
+    const identity = parseActorKey(verdict.session.principalKey);
+    if (identity === undefined) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      actor: {
+        tid: identity.tid,
+        oid: identity.oid,
+        ...(verdict.session.upn === null ? {} : { upn: verdict.session.upn }),
+        ...(verdict.session.name === null
+          ? {}
+          : { name: verdict.session.name }),
+      },
+    };
+  }
+
   async destroySession(
     sid: string,
   ): Promise<{ readonly loginHint?: string } | undefined> {
@@ -953,15 +1032,34 @@ class WorkspaceCore implements WorkspaceHandle {
         new TypeError("killPrincipal needs a canonical tid:oid principal key."),
       );
     }
+    // Disable first (sessions, grants and mutating MCP tools are cut the
+    // instant this returns), then abort the jobs this instance is running for
+    // the principal: each runner settles its own job (`failed` when nothing was
+    // sent, `needs_verification` once anything was). Nothing is re-sent.
     const report = this.#runtime.maintenance.killPrincipal(key, {
       by: input.by,
       ...(input.reason === undefined ? {} : { reason: input.reason }),
     });
+    let cancelled: readonly string[] = [];
+    try {
+      cancelled = this.#services.engine.cancelJobsFor?.(key) ?? [];
+    } catch (error) {
+      emit(this.#log, {
+        event: "workspace.cancel_jobs_failed",
+        errorName: errorName(error),
+      });
+    }
+    if (cancelled.length > 0) {
+      this.#audit(input.by, "principal.jobs_cancelled", key, {
+        jobs: cancelled.length,
+      });
+    }
     return Promise.resolve({
       principalKey: key,
       sessionsRevoked: report.sessionsRevoked,
       confirmationsDeleted: report.confirmationsDeleted,
       queuedJobsFailed: report.queuedJobsFailed.length,
+      runningJobsCancelled: cancelled.length,
       grantIds: report.grantIds,
     });
   }
