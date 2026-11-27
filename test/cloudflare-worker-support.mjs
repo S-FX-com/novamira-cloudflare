@@ -160,6 +160,7 @@ export function fakeStub(handle, options = {}) {
     calls,
     createSession: rpc("createSession"),
     destroySession: rpc("destroySession"),
+    resolveAdminSession: rpc("resolveAdminSession"),
     registerGrant: rpc("registerGrant"),
     removeGrant: rpc("removeGrant"),
     isGrantActive: rpc("isGrantActive"),

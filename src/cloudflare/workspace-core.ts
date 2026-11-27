@@ -81,6 +81,7 @@ import {
   LOGIN_HINT_HEADER,
   type AuthVerdict,
 } from "./worker/internal.js";
+import type { AdminSessionResult, AdminSessionRpc } from "./worker/admin.js";
 import { emit, errorName, noopSink, type LogSink } from "./worker/log.js";
 import { newCorrelationId, jsonError } from "./worker/responses.js";
 import { WORKSPACE_ID } from "./worker/workspace-id.js";
@@ -216,7 +217,7 @@ export interface WorkspaceCoreDeps {
 }
 
 /** What the thin class (and the tests) hold. */
-export interface WorkspaceHandle extends WorkspaceRpc {
+export interface WorkspaceHandle extends WorkspaceRpc, AdminSessionRpc {
   fetch(request: Request): Promise<Response>;
   alarm(): Promise<void>;
   wake(): Promise<void>;
@@ -263,6 +264,10 @@ class UnavailableWorkspace implements WorkspaceHandle {
   isGrantActive(): Promise<boolean> {
     // Fail closed.
     return Promise.resolve(false);
+  }
+  resolveAdminSession(): Promise<AdminSessionResult> {
+    // Fail closed: nobody is an administrator of a workspace that did not boot.
+    return Promise.resolve({ ok: false });
   }
   killPrincipal(): Promise<KillPrincipalReport> {
     return Promise.reject(new Error(UNAVAILABLE));
@@ -878,6 +883,40 @@ class WorkspaceCore implements WorkspaceHandle {
       replaced: previousDigest !== undefined,
     });
     return { ok: true, sid: input.sid, expiresAt: created.session.expiresAt };
+  }
+
+  /**
+   * The identity behind a LIVE session, for the Worker's admin routes: the same
+   * verdict the dashboard gets (unknown, expired, idle, revoked, disabled
+   * principal and a due re-validation are all "not live"). It writes nothing:
+   * not even the idle-timeout touch.
+   */
+  async resolveAdminSession(sid: string): Promise<AdminSessionResult> {
+    if (!isSessionId(sid)) {
+      return { ok: false };
+    }
+    const verdict = this.#runtime.sessions.lookup(
+      await sessionIdDigest(sid),
+      this.#now(),
+    );
+    if (!verdict.ok) {
+      return { ok: false };
+    }
+    const identity = parseActorKey(verdict.session.principalKey);
+    if (identity === undefined) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      actor: {
+        tid: identity.tid,
+        oid: identity.oid,
+        ...(verdict.session.upn === null ? {} : { upn: verdict.session.upn }),
+        ...(verdict.session.name === null
+          ? {}
+          : { name: verdict.session.name }),
+      },
+    };
   }
 
   async destroySession(

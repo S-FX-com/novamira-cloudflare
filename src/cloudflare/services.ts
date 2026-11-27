@@ -201,6 +201,8 @@ export interface WorkspaceComposition extends WorkspaceServices {
     readonly hosting: HostingClientFactory;
     readonly resolver: CredentialResolver;
     readonly tokenCache: ProviderTokenCache;
+    /** The guarded fetch handed to provisioning (any public https host on 443). */
+    readonly siteFetch: HttpFetch;
     readonly sweepHistory: (force?: boolean) => Promise<number>;
     readonly flushAudit: () => void;
   };
@@ -612,6 +614,7 @@ export function createWorkspaceServices(
       hosting,
       resolver,
       tokenCache,
+      siteFetch,
       sweepHistory,
       flushAudit: () => {
         summaries.flush();

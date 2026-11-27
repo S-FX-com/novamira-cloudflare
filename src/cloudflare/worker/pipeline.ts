@@ -14,6 +14,13 @@
  * 1. `runGuards` (Host 421, then Origin / Fetch-Site): *first*, in front of
  *    every route and in front of the OAuth provider the integrator wraps this
  *    pipeline with (the library does not check `Host`).
+ *    The one relaxation (`guardsFor`): a plain HTML form POST to one of the
+ *    three form-post routes (`POST /auth/logout`, the two admin forms) from this
+ *    same origin carries `Origin: null` whenever the page it was served on has
+ *    `Referrer-Policy: no-referrer` (Fetch spec, "append a request Origin
+ *    header"), which every page of this service has. Those, and only those,
+ *    are accepted when the browser says `Sec-Fetch-Site: same-origin` and
+ *    `Sec-Fetch-Mode: navigate`; the CSRF token still applies.
  * 2. The sign-in routes: `GET /auth/login`, `GET /auth/callback`,
  *    `GET /auth/signed-out` (the three anonymous ones, no Durable Object
  *    access) and `POST /auth/logout`. Logout verifies the session cookie's MAC
@@ -89,8 +96,16 @@ import {
   isAnonymousRoute,
   isDashboardPath,
   runGuards,
+  type GuardFailure,
+  type GuardRequest,
 } from "../http/guards.js";
+import type { GrantAdmin } from "../mcp/types.js";
 import type { WorkspaceRpc } from "../workspace-port.js";
+import {
+  ADMIN_FORM_PATHS,
+  handleAdmin,
+  type AdminSessionRpc,
+} from "./admin.js";
 import {
   AUTH_VERDICT_HEADER,
   LOGIN_HINT_HEADER,
@@ -104,6 +119,7 @@ import {
   type LogSink,
 } from "./log.js";
 import {
+  finalizeOAuthResponse,
   finalizeResponse,
   jsonError,
   newCorrelationId,
@@ -113,8 +129,8 @@ import {
   unavailableResponse,
 } from "./responses.js";
 
-/** What the Worker holds: the session/grant RPC plus `fetch`. */
-export interface WorkspaceStub extends WorkspaceRpc {
+/** What the Worker holds: the session/grant RPC, the admin session lookup and `fetch`. */
+export interface WorkspaceStub extends WorkspaceRpc, AdminSessionRpc {
   fetch(request: Request): Promise<Response>;
 }
 
@@ -135,6 +151,16 @@ export interface PipelineDeps {
   readonly workspace: () => WorkspaceStub;
   readonly assets: AssetsFetcher;
   readonly protocol?: ProtocolHandler;
+  /**
+   * The administrator's kill-switch routes. Called for a request that has a
+   * session cookie whose MAC verified; `null` means "not an admin request for
+   * this caller": the pipeline then carries on as for any other path.
+   */
+  readonly admin?: (
+    request: Request,
+    pathname: string,
+    sid: string,
+  ) => Promise<Response | null>;
   /** Outbound fetch for the Entra calls (tests inject a mock; defaults to `fetch`). */
   readonly fetch?: FetchLike;
   readonly now?: Clock;
@@ -227,6 +253,43 @@ function authEventToLog(event: AuthEvent): LogEvent {
 }
 
 /**
+ * The guards of {@link runGuards}, with the one documented relaxation: a
+ * same-origin HTML form post to a form-post route arrives with `Origin: null`
+ * (see the module comment) and is judged as if it carried no `Origin`. Anything
+ * else with an `Origin` of `null`, and every cross-site request, is still
+ * refused.
+ */
+export function guardsFor(
+  request: GuardRequest,
+  publicOrigin: string,
+): GuardFailure | null {
+  let pathname = "";
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    return runGuards(request, publicOrigin);
+  }
+  const formPost =
+    request.method === "POST" &&
+    (pathname === "/auth/logout" || ADMIN_FORM_PATHS.includes(pathname)) &&
+    request.headers.get("origin") === "null" &&
+    request.headers.get("sec-fetch-site") === "same-origin" &&
+    request.headers.get("sec-fetch-mode") === "navigate";
+  if (!formPost) return runGuards(request, publicOrigin);
+  return runGuards(
+    {
+      url: request.url,
+      method: request.method,
+      headers: {
+        get: (name) =>
+          name.toLowerCase() === "origin" ? null : request.headers.get(name),
+      },
+    },
+    publicOrigin,
+  );
+}
+
+/**
  * The request to hand to the Workspace stub: every inbound `x-hq-*` header
  * stripped, `Cookie` and `Authorization` never forwarded, the signed actor
  * headers added. The session path uses it, and so does the MCP composition for
@@ -288,6 +351,9 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
       return deps.workspace().destroySession(sid);
     },
   };
+
+  /** Responses that came from the OAuth/MCP composition (see `dispatch`). */
+  const oauthAnswers = new WeakSet<Response>();
 
   const serveAsset = createAssetServer({
     fetcher: deps.assets,
@@ -413,7 +479,7 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     const url = new URL(request.url);
     const { pathname } = url;
 
-    const failure = runGuards(request, config.origin);
+    const failure = guardsFor(request, config.origin);
     if (failure !== null) {
       return guardFailureResponse(failure);
     }
@@ -430,9 +496,12 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     }
 
     if (isProtocolRoute(request.method, pathname)) {
-      return deps.protocol === undefined
-        ? notFoundResponse()
-        : deps.protocol(request, context);
+      if (deps.protocol === undefined) return notFoundResponse();
+      // The OAuth composition sets headers of its own (the consent page's CSP
+      // and referrer policy): it is finalized by `finalizeOAuthResponse`.
+      const answer = await deps.protocol(request, context);
+      oauthAnswers.add(answer);
+      return answer;
     }
 
     const sid = await sessionIdFromCookieHeader(
@@ -461,6 +530,12 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     if (pathname.startsWith(ASSET_PREFIX)) {
       return serveAsset(request);
     }
+    if (deps.admin !== undefined) {
+      const answer = await deps.admin(request, pathname, sid);
+      if (answer !== null) {
+        return answer;
+      }
+    }
     return forward(request, url, sid);
   }
 
@@ -469,7 +544,10 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     context?: unknown,
   ): Promise<Response> {
     try {
-      return finalizeResponse(await dispatch(request, context));
+      const answer = await dispatch(request, context);
+      return oauthAnswers.has(answer)
+        ? finalizeOAuthResponse(answer)
+        : finalizeResponse(answer);
     } catch (error) {
       const correlationId = newCorrelationId(random);
       emit(sink, {
@@ -502,6 +580,13 @@ export interface WorkerHandlerOptions<E extends AuthEnv> {
     env: E,
     ctx: unknown,
   ) => Promise<Response>;
+  /**
+   * The OAuth library's grant administration, for the admin kill switch. Without
+   * it the admin routes do not exist (every one is an ordinary 404).
+   */
+  readonly admin?: {
+    readonly oauth: (env: E) => GrantAdmin;
+  };
   readonly fetch?: FetchLike;
   readonly now?: Clock;
   readonly random?: RandomBytes;
@@ -527,6 +612,15 @@ export type WorkerHandlerFunction<E extends AuthEnv> = (
  */
 export type WorkerHandler<E extends AuthEnv> = WorkerHandlerFunction<E> & {
   guard(request: Request, env: E): Response | null;
+  /**
+   * The per-isolate configuration and JWKS cache the handler built (`undefined`
+   * for a configuration that does not parse). The MCP composition takes its
+   * parts from here, so the dashboard and the MCP token exchange share ONE JWKS
+   * cache and ONE parse.
+   */
+  parts(
+    env: E,
+  ): { readonly config: AuthConfig; readonly jwks: JwksProvider } | undefined;
   workspaceRequest(
     request: Request,
     env: E,
@@ -553,6 +647,7 @@ export function createWorkerHandler<E extends AuthEnv>(
     | {
         readonly pipeline: Pipeline;
         readonly config: AuthConfig;
+        readonly jwks: JwksProvider;
       }
     | { readonly failed: true };
   let state: Built | undefined;
@@ -576,13 +671,26 @@ export function createWorkerHandler<E extends AuthEnv>(
       ...(options.now === undefined ? {} : { now: options.now }),
     });
     const protocol = options.protocol;
+    const adminOptions = options.admin;
     return {
       config,
+      jwks,
       pipeline: createPipeline({
         config,
         jwks,
         workspace: () => options.workspace(env),
         assets: options.assets(env),
+        ...(adminOptions === undefined
+          ? {}
+          : {
+              admin: (request: Request, pathname: string, sid: string) =>
+                handleAdmin(request, pathname, sid, {
+                  config,
+                  workspace: () => options.workspace(env),
+                  oauth: () => adminOptions.oauth(env),
+                  log: sink,
+                }),
+            }),
         ...(protocol === undefined
           ? {}
           : {
@@ -617,10 +725,16 @@ export function createWorkerHandler<E extends AuthEnv>(
       if ("failed" in state) {
         return finalizeResponse(unavailableResponse(prefersHtml(request)));
       }
-      const failure = runGuards(request, state.config.origin);
+      const failure = guardsFor(request, state.config.origin);
       return failure === null
         ? null
         : finalizeResponse(guardFailureResponse(failure));
+    },
+    parts(env: E) {
+      state ??= build(env);
+      return "failed" in state
+        ? undefined
+        : { config: state.config, jwks: state.jwks };
     },
     workspaceRequest(
       request: Request,

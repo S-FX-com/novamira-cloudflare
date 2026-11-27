@@ -151,7 +151,11 @@ test("push: plan sends nothing, apply queues ONE job, the alarm runs it through 
   assert.deepEqual(world.rows("SELECT status, kind, channel FROM jobs"), [
     { status: "queued", kind: "push", channel: "dashboard" },
   ]);
-  assert.ok(world.storage.slot.at !== null, "apply armed the alarm");
+  assert.ok(
+    world.storage.slot.at !== null &&
+      world.storage.slot.at <= world.clock.now(),
+    "apply armed the alarm for right now (not just for housekeeping)",
+  );
 
   await world.alarm();
   assert.equal(pushRequests(world).length, 1);
@@ -161,7 +165,11 @@ test("push: plan sends nothing, apply queues ONE job, the alarm runs it through 
 
   // The journal attributes the push to its starter although the alarm has no request.
   const history = world.rows("SELECT actor_oid, channel FROM history");
-  assert.ok(history.length >= 1);
+  assert.equal(
+    history.length,
+    1,
+    "one journal row for the one push (not journalled twice)",
+  );
   for (const row of history) {
     assert.equal(row.actor_oid, ALICE.oid);
     assert.equal(row.channel, "dashboard");

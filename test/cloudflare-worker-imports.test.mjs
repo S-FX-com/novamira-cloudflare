@@ -67,6 +67,7 @@ const OWN_SRC = [
   join(SRC, "cloudflare", "worker.ts"),
   join(SRC, "cloudflare", "workspace.ts"),
   join(SRC, "cloudflare", "workspace-core.ts"),
+  join(SRC, "cloudflare", "services.ts"),
   join(SRC, "cloudflare", "assets.ts"),
   join(SRC, "cloudflare", "do", "migrations", "003-worker.ts"),
   ...files(join(SRC, "cloudflare", "worker"), ".ts"),
@@ -123,7 +124,13 @@ test("the Worker package never reads process.env or writes to the console", () =
       !/process\.env/.test(code),
       `${relative(SRC, file)} reads process.env`,
     );
-    assert.ok(!/\bconsole\./.test(code), `${relative(SRC, file)} uses console`);
+    // worker.ts holds the ONE allowed console use (the log sink); the test
+    // "console is used exactly once in src/" below pins its exact form.
+    if (file !== join(SRC, "cloudflare", "worker.ts"))
+      assert.ok(
+        !/\bconsole\./.test(code),
+        `${relative(SRC, file)} uses console`,
+      );
     assert.ok(
       readFileSync(file, "utf8").startsWith(
         "// SPDX-FileCopyrightText: 2026 Ovation S.r.l. <dev@novamira.ai>\n// SPDX-License-Identifier: AGPL-3.0-or-later\n",
@@ -193,4 +200,110 @@ test("node:sqlite is imported only by the test adapter", () => {
     .filter((file) => importsOf(file).some((s) => builtinName(s) === "sqlite"))
     .map((file) => relative(SRC, file));
   assert.deepEqual(importers, ["cloudflare/do/node-sqlite.ts"]);
+});
+
+test("console is used exactly once in src/: the log sink in worker.ts, with a narrowly scoped disable comment", () => {
+  const uses = [];
+  for (const file of files(SRC, ".ts")) {
+    const lines = readFileSync(file, "utf8").split("\n");
+    lines.forEach((line, index) => {
+      // Real code only: a comment (a line starting with // or * ) may mention it.
+      if (/^\s*(\/\/|\*|\/\*)/.test(line)) return;
+      if (/\bconsole\b/.test(line)) {
+        uses.push({
+          file: relative(SRC, file),
+          line: line.trim(),
+          before: (lines[index - 1] ?? "").trim(),
+        });
+      }
+    });
+  }
+  assert.deepEqual(uses, [
+    {
+      file: join("cloudflare", "worker.ts"),
+      line: "console.log(JSON.stringify(event));",
+      before: "// eslint-disable-next-line no-console",
+    },
+  ]);
+  const source = readFileSync(join(SRC, "cloudflare", "worker.ts"), "utf8");
+  assert.equal(
+    source.match(/runtimeLog\.sink\s*=/g)?.length,
+    1,
+    "the sink is installed with ONE assignment",
+  );
+  assert.ok(
+    !/eslint-disable(?!-next-line no-console)/.test(source),
+    "no other eslint suppression in the entry",
+  );
+});
+
+/**
+ * The relative-import closure of the PRODUCTION entry (`worker.ts`, which
+ * reaches `workspace.ts`, `services.ts`, the web app, the hosting adapters, the
+ * job engine and the MCP handler): the same walk as above, over everything.
+ */
+test("nothing the production entry reaches imports a forbidden built-in", () => {
+  const { found, files: count } = violations([
+    join(DIST, "cloudflare", "worker.js"),
+  ]);
+  assert.ok(
+    count > 150,
+    `the walk followed the whole service graph (${String(count)} files)`,
+  );
+  // The two modules that legitimately import cloudflare:workers are reported
+  // by `violations`; nothing else may be.
+  assert.deepEqual(
+    found.filter((entry) => !/=> cloudflare:workers$/.test(entry)),
+    [],
+  );
+  for (const entry of found) {
+    assert.ok(
+      /(^|-> )(cloudflare\/)?(worker|workspace)\.js( |$)/.test(entry) ||
+        entry.endsWith("workspace.js => cloudflare:workers") ||
+        entry.endsWith("worker.js => cloudflare:workers"),
+      `unexpected cloudflare:workers importer: ${entry}`,
+    );
+  }
+});
+
+/**
+ * No desktop code in the graph: the OS keychain, the macOS helper, the site CLI
+ * child process, the update checker and the installers have no place in a Worker.
+ */
+test("the production entry's graph contains no desktop strings", () => {
+  const seen = new Set();
+  const walk = (file) => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    for (const specifier of importsOf(file)) {
+      if (!specifier.startsWith(".")) continue;
+      walk(resolve(dirname(file), specifier));
+    }
+  };
+  walk(join(DIST, "cloudflare", "worker.js"));
+  const banned = [
+    "ai.novamira.hq",
+    "NOVAMIRA_HQ_HOME",
+    "NOVAMIRA_HQ_SITE_CLI",
+    "native/macos",
+    "keychain",
+    "Developer ID",
+    "@novamira/cli",
+    "child_process",
+    "spawn(",
+    "readline",
+    "process.argv",
+    "process.stdin",
+  ];
+  for (const file of seen) {
+    const code = readFileSync(file, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:])\/\/.*$/gm, "$1");
+    for (const word of banned) {
+      assert.ok(
+        !code.toLowerCase().includes(word.toLowerCase()),
+        `${relative(DIST, file)} mentions "${word}"`,
+      );
+    }
+  }
 });

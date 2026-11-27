@@ -38,6 +38,7 @@ import type {
   WorkspaceRpc,
 } from "./workspace-port.js";
 import type { Actor } from "./actor.js";
+import type { AdminSessionResult, AdminSessionRpc } from "./worker/admin.js";
 
 /**
  * Where the dashboard application, the MCP handler and the job engine are
@@ -53,7 +54,10 @@ export const CREATE_SERVICES: unique symbol = Symbol(
   "novamira.hq.createServices",
 );
 
-export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
+export class Workspace
+  extends DurableObject<Env>
+  implements WorkspaceRpc, AdminSessionRpc
+{
   #handle: WorkspaceHandle | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -108,6 +112,10 @@ export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
     sid: string,
   ): Promise<{ readonly loginHint?: string } | undefined> {
     return this.#core().destroySession(sid);
+  }
+
+  resolveAdminSession(sid: string): Promise<AdminSessionResult> {
+    return this.#core().resolveAdminSession(sid);
   }
 
   registerGrant(input: GrantRegistration): Promise<RegisterGrantResult> {

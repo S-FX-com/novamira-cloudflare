@@ -50,6 +50,38 @@ export function finalizeResponse(response: Response): Response {
   );
 }
 
+/**
+ * `finalizeResponse` for the OAuth and MCP routes, where the library and the
+ * consent page set headers of their own: the dashboard's security headers are
+ * added only where the response does not already carry one, so the consent
+ * page's tighter `Content-Security-Policy` (`frame-ancestors 'none'`) and its
+ * `Referrer-Policy: same-origin` (what makes the browser send a real `Origin`
+ * on the consent form) survive. Every `Set-Cookie` is kept (the headers are
+ * copied through `new Headers`, which preserves each one) and any `x-hq-*`
+ * header is removed.
+ */
+export function finalizeOAuthResponse(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const name of [...headers.keys()]) {
+    if (name.toLowerCase().startsWith(INTERNAL_HEADER_PREFIX)) {
+      headers.delete(name);
+    }
+  }
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(name)) {
+      headers.set(name, value);
+    }
+  }
+  return new Response(
+    NULL_BODY_STATUSES.has(response.status) ? null : response.body,
+    {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    },
+  );
+}
+
 export interface JsonErrorOptions {
   readonly correlationId?: string;
   readonly headers?: Readonly<Record<string, string>>;
