@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { envCredential } from "../dist/config/schema.js";
+import { storedCredential } from "../dist/config/schema.js";
 import { SecretValue } from "../dist/credentials/resolve.js";
 import { createHttpClient } from "../dist/hosting/http-client.js";
 import { isHqPublicCapability } from "../dist/hosting/capabilities.js";
@@ -76,7 +76,7 @@ function fixture(routes = {}, options = {}) {
     profileName: "test",
     profile: {
       provider: "xcloud",
-      credential: envCredential("XCLOUD_API_TOKEN"),
+      credential: storedCredential("a".repeat(64)),
     },
     baseUrl: BASE,
     secret: new SecretValue(TOKEN, "env", "env:XCLOUD_API_TOKEN"),

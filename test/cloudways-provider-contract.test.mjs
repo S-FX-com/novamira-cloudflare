@@ -18,7 +18,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import { SecretValue } from "../dist/credentials/store.js";
-import { envCredential } from "../dist/config/schema.js";
+import { storedCredential } from "../dist/config/schema.js";
 import { createHttpClient } from "../dist/hosting/http-client.js";
 import { createCloudwaysClient } from "../dist/hosting/providers/cloudways.js";
 
@@ -93,7 +93,7 @@ async function withServer(routes, run) {
 function contextFor(baseUrl, overrides = {}, http = {}) {
   const profile = {
     provider: "cloudways",
-    credential: envCredential("CLOUDWAYS_ACCESS_TOKEN"),
+    credential: storedCredential("a".repeat(64)),
   };
   return {
     provider: "cloudways",

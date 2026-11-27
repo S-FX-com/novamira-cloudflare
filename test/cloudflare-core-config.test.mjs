@@ -23,8 +23,6 @@ import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import {
   CONFIG_FORMAT_VERSION,
   emptyConfigDocument,
-  envCredential,
-  fileCredential,
   parseHostingProfile,
   parseSavedPush,
   serializeConfigDocument,
@@ -410,10 +408,14 @@ test("invalid records are refused and write nothing", async () => {
 
 test("only stored credential references are accepted, on write and in the schema", async () => {
   const { config, sql } = await coreFixture();
+  // The type has one member now, so these are the shapes a JavaScript caller or
+  // a hand-edited row could still present; they are refused by name.
   for (const credential of [
-    envCredential("KINSTA_API_KEY"),
-    envCredential("MASTER_KEY_V1"),
-    fileCredential("/etc/passwd"),
+    { type: "env", name: "KINSTA_API_KEY" },
+    { type: "env", name: "MASTER_KEY_V1" },
+    { type: "file", path: "/etc/passwd" },
+    { type: "weird" },
+    {},
   ]) {
     await assert.rejects(
       config.upsertHostingProfile("p", { provider: "kinsta", credential }),

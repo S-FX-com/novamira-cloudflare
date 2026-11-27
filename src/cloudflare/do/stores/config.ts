@@ -495,10 +495,7 @@ export class SqlConfigRepository implements ConfigRepository {
       reference !== null &&
       (reference as { type?: unknown }).type !== "stored"
     )
-      requireStoredReference(
-        reference as HostingProfile["credential"],
-        `hostingProfiles.${key}.credential`,
-      );
+      requireStoredReference(reference, `hostingProfiles.${key}.credential`);
     const validated = parseHostingProfile(profile, `hostingProfiles.${key}`);
     requireStoredReference(
       validated.credential,

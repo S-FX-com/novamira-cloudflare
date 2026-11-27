@@ -3,7 +3,7 @@
 
 /** Shared mock cPanel account for the cPanel contract tests. */
 
-import { envCredential } from "../../dist/config/schema.js";
+import { storedCredential } from "../../dist/config/schema.js";
 import { SecretValue } from "../../dist/credentials/resolve.js";
 import { createHttpClient } from "../../dist/hosting/http-client.js";
 import { createCpanelClientWith } from "../../dist/hosting/providers/cpanel.js";
@@ -44,7 +44,7 @@ export function cpanelFixture(routes = {}, options = {}) {
     profileName: "test",
     profile: {
       provider: "cpanel",
-      credential: envCredential("CPANEL_API_TOKEN"),
+      credential: storedCredential("a".repeat(64)),
       ...(options.missingUrl ? {} : { apiBaseUrl: baseUrl }),
       ...(options.missingUser ? {} : { companyId: options.user ?? USER }),
     },

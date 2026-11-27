@@ -12,30 +12,31 @@
  * only a `stored:` reference, and that the value appears in **no** rendered
  * page, SSE frame, URL or envelope.
  *
- * Fully offline and socket-free. Pages come from `server.dispatch`, which
- * returns a plain response; SSE handlers are driven through a recording stream
- * that never touches a socket. The one route that reaches a provider —
- * `providers/validate` — is given an injected registry whose client is a fake,
- * so no provider endpoint is contacted, ever.
+ * Fully offline and socket-free. The app is the real `createDashboardApp` over
+ * the real Durable Object stores on `node:sqlite` (configuration, AES-GCM
+ * credential records), with the real providers service. Pages come from
+ * `server.dispatch`, which returns a plain response; SSE handlers are driven
+ * through a recording stream that never touches a socket. The one route that
+ * reaches a provider — `providers/validate` — is given an injected registry
+ * whose client is a fake, so no provider endpoint is contacted, ever.
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
-import { defaultFileSecurity } from "../dist/config/file-security.js";
-import { atomicWriteFile } from "../dist/config/atomic-write.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
-import { credentialId } from "../dist/credentials/store.js";
+import { createCredentialResolver } from "../dist/credentials/resolve.js";
+import { credentialId } from "../dist/credentials/neutral.js";
 import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import { createWhmClient } from "../dist/hosting/providers/whm.js";
-import { createDashboardServer } from "../dist/web/index.js";
+import { createProviderService } from "../dist/web/services/providers.js";
+import { createSitesService } from "../dist/web/services/sites.js";
 import { shuffledProviderKinds } from "../dist/web/views/providers.js";
+import {
+  databaseText,
+  fixture as appFixture,
+  request as appRequest,
+} from "./web-app-support.mjs";
 
 const TOKEN = "d".repeat(64);
 const TOKEN_HEADER = "x-novamira-dashboard-token";
@@ -52,12 +53,10 @@ const NOW = 1_700_000_000_000;
 /* Fixture                                                                    */
 /* -------------------------------------------------------------------------- */
 
-const roots = [];
-const servers = [];
+const cleanups = [];
 
 test.after(async () => {
-  for (const server of servers) await server.close();
-  for (const root of roots) await rm(root, { recursive: true, force: true });
+  for (const cleanup of cleanups) await cleanup();
 });
 
 /** A provider client that answers locally. Nothing here makes a request. */
@@ -86,87 +85,64 @@ function fakeProviderClient(behaviour = {}) {
 }
 
 async function fixture(options = {}) {
-  const home = await mkdtemp(join(tmpdir(), "novamira-hq-providers-"));
-  roots.push(home);
-  const environment = {
-    NOVAMIRA_HQ_HOME: home,
-    ...(options.environment ?? DEFAULT_ENVIRONMENT),
-  };
-  const paths = platformPaths(environment, process.platform, home);
-  const security = defaultFileSecurity();
-  await atomicWriteFile(
-    paths.configFile,
-    JSON.stringify(
-      options.config ?? { version: 1, hostingProfiles: {}, pushes: {} },
-    ),
-    security,
-  );
-  const store = new ConfigStore(
-    paths.configFile,
-    new ProfileLockManager(paths.stateDir, security),
-    security,
-  );
-  // The credential store is forced onto the owner-only file backend rather than
-  // the OS keychain: a contract test must not write to a developer's keyring.
-  const { createCredentialStore } =
-    await import("../dist/credentials/store.js");
-  const { createCredentialResolver } =
-    await import("../dist/credentials/resolve.js");
-  const credentialsDir = join(paths.stateDir, "credentials");
-  const credentials = async () =>
-    createCredentialStore(credentialsDir, security, { preference: "file" });
-  const hosting = createHostingClientFactory({
-    store,
-    // An injected registry: the only provider constructor in this suite is a
-    // fake, so a real endpoint cannot be reached even by mistake.
-    registry: {
-      kinsta: () => {
-        options.onClient?.();
-        return fakeProviderClient(options.client ?? {});
-      },
-      ...options.registry,
-    },
-    ...(options.http === undefined ? {} : { http: options.http }),
-    // The same wiring the composition root gives the real factory, so a
-    // `stored:` reference written by the save handler is readable by the
-    // validate one. Hosted HQ resolves nothing else.
-    resolver: {
-      resolve: async (ref) =>
-        createCredentialResolver({ store: await credentials() }).resolve(ref),
-    },
+  const f = await appFixture({
+    token: TOKEN,
+    acknowledged: true,
+    profiles: options.config?.hostingProfiles ?? {},
+    hosting: ({ core }) =>
+      createHostingClientFactory({
+        store: core.config,
+        // An injected registry: the only provider constructor in this suite is
+        // a fake, so a real endpoint cannot be reached even by mistake.
+        registry: {
+          kinsta: () => {
+            options.onClient?.();
+            return fakeProviderClient(options.client ?? {});
+          },
+          ...options.registry,
+        },
+        ...(options.http === undefined ? {} : { http: options.http }),
+        // The same wiring the composition root gives the real factory: a
+        // `stored:` reference written by the save handler is read back, from
+        // the encrypted credential records, by the validate one. Hosted HQ
+        // resolves nothing else.
+        resolver: createCredentialResolver({ store: core.credentials }),
+      }),
+    sites: ({ core, runtime, hosting, now }) =>
+      createSitesService({
+        store: core.config,
+        hosting,
+        inventory: runtime.inventory,
+        now,
+      }),
+    services: ({ core, hosting, sites }) => ({
+      providers: createProviderService({
+        store: core.config,
+        hosting,
+        credentials: async () => core.credentials,
+        onMutated: () => {
+          sites.invalidate();
+        },
+      }),
+    }),
   });
+  cleanups.push(f.cleanup);
   // A configuration written by hand already points at stored secrets.
   for (const profile of Object.values(options.config?.hostingProfiles ?? {}))
     if (profile.credential.type === "stored")
-      await (await credentials()).replace(profile.credential.id, SECRET);
-  const server = createDashboardServer({
-    version: "0.1.0-test",
-    paths,
-    store,
-    hosting,
-    credentials,
-    environment,
-    fetch: async () => {
-      throw new Error("the providers suite must not make an outbound request");
-    },
-    now: () => NOW,
-    randomToken: () => TOKEN,
-    ...options.overrides,
-  });
-  servers.push(server);
-  return { server, store, paths, credentialsDir, security };
+      await f.core.credentials.replace(profile.credential.id, SECRET);
+  return {
+    server: f.app,
+    store: f.core.config,
+    sql: f.sql,
+    credentials: f.core.credentials,
+    providers: f.services.providers,
+    core: f.core,
+  };
 }
 
 function request(path, options = {}) {
-  const target = new URL(path, "http://127.0.0.1:8787");
-  return {
-    method: options.method ?? "GET",
-    path: decodeURIComponent(target.pathname),
-    query: target.searchParams,
-    headers: { host: "127.0.0.1:8787", ...options.headers },
-    signal: new AbortController().signal,
-    body: async () => options.body ?? "",
-  };
+  return appRequest(path, options);
 }
 
 function authorized(path, options = {}) {
@@ -235,15 +211,8 @@ async function sse(server, incoming) {
   return { response, recorder };
 }
 
-/**
- * The environment the fixture injects unless a case overrides it. Hosted HQ
- * reads no credential from it; it is only here to prove that.
- */
-const DEFAULT_ENVIRONMENT = { KINSTA_API_KEY: "kinsta-fake-key" };
-
 /** `prod` holds a stored credential. Kinsta is SaaS, so it has no apiBaseUrl. */
 const PROFILE_CONFIG = {
-  version: 1,
   hostingProfiles: {
     prod: {
       provider: "kinsta",
@@ -254,7 +223,6 @@ const PROFILE_CONFIG = {
       companyId: "company-1",
     },
   },
-  pushes: {},
 };
 
 /* -------------------------------------------------------------------------- */
@@ -534,13 +502,12 @@ async function save(server, form, options = {}) {
 }
 
 test("6: a posted credential reaches the store and nothing else, ever", async () => {
-  const { server, store, paths, credentialsDir, security } = await fixture();
+  const { server, store, sql, credentials } = await fixture();
   const { recorder } = await save(server, {
     profile: "prod",
     provider: "kinsta",
     credentialValue: SECRET,
     companyId: "company-1",
-    credentialEnv: "",
     apiBaseUrl: "",
     force: false,
   });
@@ -551,15 +518,13 @@ test("6: a posted credential reaches the store and nothing else, ever", async ()
     type: "stored",
     id: credentialId({ provider: "kinsta", profile: "prod" }),
   });
-  const raw = await readFile(paths.configFile, "utf8");
-  assert.ok(!raw.includes(SECRET), "config.json must not hold the secret");
+  // No table of the database holds it in the clear: the configuration holds a
+  // reference, and the credential record is AES-GCM ciphertext.
+  const raw = databaseText(sql);
+  assert.ok(raw.includes("prod"), "the scan can see the stored configuration");
+  assert.ok(!raw.includes(SECRET), "no table may hold the secret in the clear");
 
   // The credential store holds it.
-  const { createCredentialStore } =
-    await import("../dist/credentials/store.js");
-  const credentials = await createCredentialStore(credentialsDir, security, {
-    preference: "file",
-  });
   const stored = await credentials.require(
     credentialId({ provider: "kinsta", profile: "prod" }),
   );
@@ -671,7 +636,6 @@ test("7: saving onto an existing name without force is Go's Edit notice", async 
     profile: "prod",
     provider: "kinsta",
     credentialValue: SECRET,
-    credentialEnv: "",
     companyId: "",
     apiBaseUrl: "",
     force: false,
@@ -691,7 +655,6 @@ test("an invalid account name reports its field and permits a corrected retry", 
   const form = {
     provider: "kinsta",
     credentialValue: SECRET,
-    credentialEnv: "",
     companyId: "",
     apiBaseUrl: "",
     force: false,
@@ -719,7 +682,6 @@ test("cPanel needs a panel address and a username before anything is saved", asy
     profile: "shared",
     provider: "cpanel",
     credentialValue: SECRET,
-    credentialEnv: "",
     companyId: "",
     apiBaseUrl: "",
     force: false,
@@ -804,18 +766,12 @@ const WHM_FORM = {
   profile: "server",
   provider: "whm",
   credentialValue: SECRET,
-  credentialEnv: "",
   companyId: "",
   apiBaseUrl: "https://server.example.test:2087",
   force: false,
 };
 
-async function storedSecret(credentialsDir, security, id) {
-  const { createCredentialStore } =
-    await import("../dist/credentials/store.js");
-  const credentials = await createCredentialStore(credentialsDir, security, {
-    preference: "file",
-  });
+async function storedSecret(credentials, id) {
   return credentials.read(id);
 }
 
@@ -840,9 +796,7 @@ test("WHM needs an address, and a blank user is saved as root", async () => {
 
 test("a WHM token that cannot list accounts is refused before anything is saved", async () => {
   const whm = whmServer({ listAllowed: false });
-  const { server, store, credentialsDir, security } = await fixture(
-    whm.options,
-  );
+  const { server, store, credentials } = await fixture(whm.options);
   const { recorder } = await save(server, WHM_FORM);
   assert.match(
     recorder.find("provider-flash").markup,
@@ -852,8 +806,7 @@ test("a WHM token that cannot list accounts is refused before anything is saved"
   assert.deepEqual(await store.listHostingProfiles(), []);
   assert.equal(
     await storedSecret(
-      credentialsDir,
-      security,
+      credentials,
       credentialId({ provider: "whm", profile: "server" }),
     ),
     undefined,
@@ -873,14 +826,11 @@ test("a WHM token that cannot list accounts is refused before anything is saved"
 
 test("a valid WHM root token is saved verified, checked once", async () => {
   const whm = whmServer();
-  const { server, store, credentialsDir, security } = await fixture(
-    whm.options,
-  );
+  const { server, store, credentials } = await fixture(whm.options);
   const { recorder } = await save(server, WHM_FORM);
   assert.ok(await store.getHostingProfile("server"));
   const stored = await storedSecret(
-    credentialsDir,
-    security,
+    credentials,
     credentialId({ provider: "whm", profile: "server" }),
   );
   assert.equal(stored?.reveal(), SECRET);
@@ -923,7 +873,6 @@ test("8: an omitted credential keeps the stored one and updates companyId", asyn
     profile: "prod",
     provider: "kinsta",
     credentialValue: "",
-    credentialEnv: "",
     companyId: "company-2",
     apiBaseUrl: "",
     force: true,
@@ -945,7 +894,6 @@ test("9: a new profile without a credential is refused, never defaulted to a var
     profile: "staging",
     provider: "rocketnet",
     credentialValue: "",
-    credentialEnv: "",
     companyId: "",
     apiBaseUrl: "",
     force: false,
@@ -957,36 +905,77 @@ test("9: a new profile without a credential is refused, never defaulted to a var
   assert.deepEqual(await store.listHostingProfiles(), []);
 });
 
-test("an environment-variable credential is refused whatever else the form carries", async () => {
+test("a posted credentialEnv is ignored: a Worker secret can never become a credential", async () => {
   // The retired `credentialEnv` field would let a member name any Worker secret
-  // and have it sent to the provider address they typed. Even with a typed
-  // secret alongside, the request is refused rather than silently preferring one.
+  // and have it sent to the provider address they typed. The form no longer has
+  // the field, so a hand-made request that still carries it changes nothing:
+  // with no typed secret there is no credential at all, and with one the typed
+  // value is stored, never the variable's.
   process.env.KINSTA_API_KEY = "worker-secret-that-must-never-be-read";
   try {
-    const { server, store } = await fixture({
-      onClient: () => assert.fail("no client may be built"),
+    const { server, store, credentials, sql } = await fixture();
+    const empty = await save(server, {
+      profile: "prod",
+      provider: "kinsta",
+      credentialValue: "",
+      credentialEnv: "KINSTA_API_KEY",
+      companyId: "",
+      apiBaseUrl: "",
+      force: false,
     });
-    for (const credentialValue of ["", SECRET]) {
-      const { recorder } = await save(server, {
-        profile: "prod",
-        provider: "kinsta",
-        credentialValue,
-        credentialEnv: "KINSTA_API_KEY",
-        companyId: "",
-        apiBaseUrl: "",
-        force: false,
-      });
-      assert.match(
-        recorder.find("provider-flash").markup,
-        /Environment-variable credentials are not supported/,
-      );
+    assert.match(
+      empty.recorder.find("provider-flash").markup,
+      /Enter the provider credential before connecting/,
+    );
+    assert.deepEqual(await store.listHostingProfiles(), []);
+
+    const typed = await save(server, {
+      profile: "prod",
+      provider: "kinsta",
+      credentialValue: SECRET,
+      credentialEnv: "KINSTA_API_KEY",
+      companyId: "",
+      apiBaseUrl: "",
+      force: false,
+    });
+    for (const { recorder } of [empty, typed]) {
       assert.ok(!recorder.body.includes("worker-secret"));
       assert.ok(!recorder.body.includes(SECRET));
     }
-    assert.deepEqual(await store.listHostingProfiles(), []);
+    const profile = await store.getHostingProfile("prod");
+    assert.deepEqual(profile.credential, {
+      type: "stored",
+      id: credentialId({ provider: "kinsta", profile: "prod" }),
+    });
+    assert.equal(
+      (await storedSecret(credentials, profile.credential.id))?.reveal(),
+      SECRET,
+    );
+    assert.ok(!databaseText(sql).includes("KINSTA_API_KEY"));
   } finally {
     delete process.env.KINSTA_API_KEY;
   }
+});
+
+test("the provider form parser has no credentialEnv field to read", async () => {
+  const { parseProviderForm } = await import("../dist/web/signals-input.js");
+  const input = parseProviderForm({
+    providerForm: {
+      profile: "prod",
+      provider: "kinsta",
+      credentialValue: SECRET,
+      credentialEnv: "KINSTA_API_KEY",
+    },
+  });
+  assert.deepEqual(Object.keys(input).sort(), [
+    "apiBaseUrl",
+    "companyId",
+    "credentialValue",
+    "force",
+    "profile",
+    "provider",
+  ]);
+  assert.equal(input.credentialValue, SECRET);
 });
 
 test("a SaaS provider takes no API address", async () => {
@@ -1003,7 +992,6 @@ test("a SaaS provider takes no API address", async () => {
     profile: "prod",
     provider: "kinsta",
     credentialValue: SECRET,
-    credentialEnv: "",
     companyId: "",
     apiBaseUrl: "https://attacker.example.test/v2",
     force: false,
@@ -1019,7 +1007,7 @@ test("a SaaS provider takes no API address", async () => {
 
 test("a hostile panel address is refused before any request is made", async () => {
   const requests = [];
-  const { server, store, credentialsDir, security } = await fixture({
+  const { server, store, credentials } = await fixture({
     http: {
       fetch: async (input) => {
         requests.push(String(input));
@@ -1044,7 +1032,6 @@ test("a hostile panel address is refused before any request is made", async () =
       profile: "shared",
       provider: "cpanel",
       credentialValue: SECRET,
-      credentialEnv: "",
       companyId: "wptest",
       apiBaseUrl,
       force: false,
@@ -1061,8 +1048,7 @@ test("a hostile panel address is refused before any request is made", async () =
   assert.deepEqual(requests, [], "no address was ever contacted");
   assert.equal(
     await storedSecret(
-      credentialsDir,
-      security,
+      credentials,
       credentialId({ provider: "cpanel", profile: "shared" }),
     ),
     undefined,
@@ -1071,12 +1057,11 @@ test("a hostile panel address is refused before any request is made", async () =
 });
 
 test("changing a panel address needs the credential again, in the same request", async () => {
-  const { server, store, credentialsDir, security } = await fixture();
+  const { server, store, credentials } = await fixture();
   const form = {
     profile: "shared",
     provider: "cpanel",
     credentialValue: SECRET,
-    credentialEnv: "",
     companyId: "wptest",
     apiBaseUrl: "https://server.example.test:2083",
     force: false,
@@ -1130,8 +1115,7 @@ test("changing a panel address needs the credential again, in the same request",
   assert.equal(
     (
       await storedSecret(
-        credentialsDir,
-        security,
+        credentials,
         credentialId({ provider: "cpanel", profile: "shared" }),
       )
     )?.reveal(),
@@ -1143,13 +1127,12 @@ test("changing a panel address needs the credential again, in the same request",
 /* 10: remove                                                                 */
 /* -------------------------------------------------------------------------- */
 
-test("10: remove deletes the profile, its secret and its check stamp", async () => {
-  const { server, store, credentialsDir, security } = await fixture();
+test("10: remove deletes the profile, its secret and its check stamp, across two requests", async () => {
+  const { server, store, credentials, providers } = await fixture();
   await save(server, {
     profile: "prod",
     provider: "kinsta",
     credentialValue: SECRET,
-    credentialEnv: "",
     companyId: "",
     apiBaseUrl: "",
     force: false,
@@ -1161,10 +1144,12 @@ test("10: remove deletes the profile, its secret and its check stamp", async () 
       body: JSON.stringify({ token: TOKEN }),
     }),
   );
+  assert.equal(providers.lastChecked("prod"), NOW, "the check was stamped");
   assert.ok(
     !(await page(server, "/hosting-accounts")).includes("data-checked-at"),
   );
 
+  // Request 1: the review. It mints the one-use confirmation and removes nothing.
   const review = await sse(
     server,
     authorized("/_dashboard/providers/remove?profile=prod", {
@@ -1174,8 +1159,9 @@ test("10: remove deletes the profile, its secret and its check stamp", async () 
   assert.equal(Object.keys((await store.load()).hostingProfiles).length, 1);
   const confirmation = review.recorder
     .find("main")
-    .markup.match(/confirmation=([a-f0-9-]+)/)?.[1];
+    .markup.match(/confirmation=([A-Za-z0-9_-]+)/)?.[1];
   assert.ok(confirmation);
+  // Request 2: a separate request, with a route table of its own, confirms it.
   const { recorder } = await sse(
     server,
     authorized(
@@ -1190,11 +1176,6 @@ test("10: remove deletes the profile, its secret and its check stamp", async () 
     ["main", "nav", "toast"],
   );
 
-  const { createCredentialStore } =
-    await import("../dist/credentials/store.js");
-  const credentials = await createCredentialStore(credentialsDir, security, {
-    preference: "file",
-  });
   assert.equal(
     await credentials.read(
       credentialId({ provider: "kinsta", profile: "prod" }),
@@ -1202,13 +1183,13 @@ test("10: remove deletes the profile, its secret and its check stamp", async () 
     undefined,
     "the orphaned secret is deleted",
   );
+  assert.equal(providers.lastChecked("prod"), null, "the check stamp is gone");
 
   // Re-creating the name must not inherit the old "Connected" pill.
   await save(server, {
     profile: "prod",
     provider: "kinsta",
     credentialValue: SECRET,
-    credentialEnv: "",
     companyId: "",
     apiBaseUrl: "",
     force: false,
@@ -1284,18 +1265,16 @@ test("13: a malformed body patches #provider-flash, the only producer of it", as
 });
 
 test("14: the connection cell states are Go's four", async () => {
-  // `nocred`: an `env` credential whose variable is not in the injected record.
-  const { server } = await fixture({
-    config: PROFILE_CONFIG,
-    environment: {},
-  });
+  // `nocred`: there is no such state any more: every account has a stored
+  // credential, so the page never claims one is missing.
+  const { server } = await fixture({ config: PROFILE_CONFIG });
   assert.ok(
     !(await page(server, "/hosting-accounts")).includes(
       '<span class="pill warn">No credential</span>',
     ),
   );
 
-  // `unchecked`: the variable is present, nothing has been validated.
+  // `unchecked`: the credential is stored, nothing has been validated.
   const withEnv = await fixture({ config: PROFILE_CONFIG });
   const before = await page(withEnv.server, "/hosting-accounts");
   assert.ok(!before.includes('<span class="pill">Not checked</span>'));
@@ -1346,7 +1325,7 @@ test("15: all three routes refuse a missing or wrong token", async () => {
 
 test("a stored secret never follows a change of provider or of API origin", async () => {
   const requests = [];
-  const { server, store, credentialsDir, security } = await fixture({
+  const { server, store, credentials } = await fixture({
     config: PROFILE_CONFIG,
     http: {
       fetch: async (input) => {
@@ -1358,7 +1337,6 @@ test("a stored secret never follows a change of provider or of API origin", asyn
   const base = {
     profile: "prod",
     credentialValue: "",
-    credentialEnv: "",
     companyId: "company-1",
     force: true,
   };
@@ -1390,10 +1368,7 @@ test("a stored secret never follows a change of provider or of API origin", asyn
   // Nothing was saved, nothing was contacted, the old secret is untouched.
   assert.deepEqual(await store.getHostingProfile("prod"), before);
   assert.deepEqual(requests, []);
-  assert.equal(
-    (await storedSecret(credentialsDir, security, kinstaId))?.reveal(),
-    SECRET,
-  );
+  assert.equal((await storedSecret(credentials, kinstaId))?.reveal(), SECRET);
 
   // With the secret typed again in the same request, the change is allowed and
   // the new account has its own credential record.
@@ -1415,7 +1390,6 @@ test("a stored secret never follows a change of provider or of API origin", asyn
 test("an existing panel without an address cannot gain one without the secret", async () => {
   // A hand-edited configuration: a cPanel profile that never had an address.
   const config = {
-    version: 1,
     hostingProfiles: {
       shared: {
         provider: "cpanel",
@@ -1426,14 +1400,12 @@ test("an existing panel without an address cannot gain one without the secret", 
         companyId: "wptest",
       },
     },
-    pushes: {},
   };
   const { server, store } = await fixture({ config });
   const form = {
     profile: "shared",
     provider: "cpanel",
     credentialValue: "",
-    credentialEnv: "",
     companyId: "wptest",
     apiBaseUrl: "https://server.example.test:2083",
     force: true,

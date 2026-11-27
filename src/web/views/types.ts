@@ -26,22 +26,14 @@
  * The token is not on the view model at all: it reaches the page through
  * `defaultDashboardSignals`, and nothing else may read it.
  *
- * **`HostingProfileView.credentialAvailable` is a deliberate departure from
- * Go.** Go's `credentialAvailable` (`server.go:1654-1657`) called
- * `credential.Resolve()`, which for a `stored` reference decrypts the secret
- * — on **every page render**, once per profile. An operator with twelve profiles
- * would pay twelve decryptions per navigation. HQ answers cheaply instead:
- *
- * - `stored` → `true`; the secret is decrypted when the credential is used;
- * - anything else → `false`. The hosted service keeps provider secrets only as
- *   stored references: an `env:` or `file:` reference names nothing the service
- *   can read (its environment is empty by design) and is refused by the schema,
- *   so a profile that still carries one has no usable credential.
- *
- * The failure mode of a wrong `true` is that the connection cell says "Not
- * checked" instead of "No credential" — and the operator finds out from **Check
- * connection**, which is the button that exists for exactly that. The failure
- * mode of Go's version is a dashboard that stalls on navigation.
+ * **There is no "has a credential" flag.** Go's `credentialAvailable` called
+ * `credential.Resolve()`, which for a `stored` reference decrypts the secret on
+ * **every page render**, once per profile. The hosted service keeps provider
+ * secrets only as stored references, so every profile has one by construction
+ * and the connection cell distinguishes only "not checked", "verified" and
+ * "check failed". The secret is decrypted when the credential is used, and an
+ * operator finds out it is wrong from **Verify access**, the button that exists
+ * for exactly that.
  *
  * **`PushView` carries three derived fields, and one imported type.** Go's
  * `pushSummary` (`types.go:20-32`) resolved each environment's display
@@ -57,7 +49,6 @@ import {
   credentialSource,
   isProviderKind,
   PROVIDER_KINDS,
-  type CredentialRef,
   type SavedPush,
   type HostingProfile,
   type ProviderKind,
@@ -133,15 +124,10 @@ export function statusClass(level: NoticeLevel): string {
 export interface HostingProfileView {
   readonly name: string;
   readonly provider: string;
-  /** `env:NAME` / `file:PATH` / `stored:ID`. Never a secret value. */
+  /** `stored:ID`. Never a secret value. */
   readonly credential: string;
   readonly companyId: string | null;
   readonly apiBaseUrl: string | null;
-  /**
-   * Whether a credential is *plausibly* readable, by the cheap rule documented
-   * in this file's header. It is never the credential, and never proof.
-   */
-  readonly credentialAvailable: boolean;
   /**
    * When this profile last validated successfully, in unix milliseconds, or
    * `null` when it never has in this process.
@@ -209,14 +195,6 @@ export interface HostingProfileViewContext {
   readonly lastCheckedMillis: number | null;
 }
 
-/**
- * The cheap `credentialAvailable` rule. See this file's header for why it is not
- * `credential.Resolve()`.
- */
-function credentialAvailable(credential: CredentialRef): boolean {
-  return credential.type === "stored";
-}
-
 export function hostingProfileView(
   name: string,
   profile: HostingProfile,
@@ -228,7 +206,6 @@ export function hostingProfileView(
     credential: credentialSource(profile.credential),
     companyId: profile.companyId ?? null,
     apiBaseUrl: profile.apiBaseUrl ?? null,
-    credentialAvailable: credentialAvailable(profile.credential),
     lastCheckedMillis: context.lastCheckedMillis,
   };
 }

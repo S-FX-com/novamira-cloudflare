@@ -180,37 +180,23 @@ export function defaultCredentialEnv(provider: ProviderKind): string {
 }
 
 /**
- * Where a credential reference points. A plaintext secret is never one of the
- * options: `stored` keeps an opaque id whose secret lives in HQ's credential
- * store (the Workspace Durable Object's AES-GCM table) — DESIGN section 5.
+ * Where a credential lives. There is exactly one place: `stored` keeps an opaque
+ * id whose secret is an AES-GCM record in the Workspace Durable Object's
+ * credential table (DESIGN section 5). A plaintext secret is never a field, and
+ * there is no reference to an environment variable or a file: either would let a
+ * signed-in member name any Worker secret and have HQ send it to a provider URL
+ * they control.
  *
- * **Only `stored` references are accepted** by the parser, the resolver, the
- * factory and the provider service. The `env` and `file` members stay in this
- * type for the moment because other modules still switch over them
- * (`web/views/types.ts`, `cloudflare/do/stores/core-policy.ts`); they can never
- * be produced by anything that validates, and the integrator narrows the type to
- * `stored` once those switches are gone.
+ * The type is a single member, so nothing can switch over a variant that cannot
+ * exist. Values that arrive from outside the type system (a stored row, a posted
+ * form, a JavaScript caller) are checked where they enter: `parseCredentialRef`
+ * here, `requireStoredReference` before a row is written and `resolveCredential`
+ * before a secret is read. Each refuses anything else by its type name, without
+ * echoing the variable or path it carried.
  */
-export type CredentialRef =
-  | { readonly type: "env"; readonly name: string }
-  | { readonly type: "file"; readonly path: string }
-  | { readonly type: "stored"; readonly id: string };
-
-export type CredentialRefType = CredentialRef["type"];
-
-export const CREDENTIAL_REF_TYPES = ["env", "file", "stored"] as const;
-
-/** The reference types that are accepted: `stored` only. */
-export const ACCEPTED_CREDENTIAL_REF_TYPES = ["stored"] as const;
-
-/** @deprecated An `env` reference is refused everywhere; test fixtures only. */
-export function envCredential(name: string): CredentialRef {
-  return { type: "env", name };
-}
-
-/** @deprecated A `file` reference is refused everywhere; test fixtures only. */
-export function fileCredential(path: string): CredentialRef {
-  return { type: "file", path };
+export interface CredentialRef {
+  readonly type: "stored";
+  readonly id: string;
 }
 
 export function storedCredential(id: string): CredentialRef {
@@ -219,18 +205,7 @@ export function storedCredential(id: string): CredentialRef {
 
 /** Non-secret description of where a credential lives, safe for any output. */
 export function credentialSource(credential: CredentialRef): string {
-  switch (credential.type) {
-    case "env":
-      return `env:${credential.name}`;
-    case "file":
-      return `file:${credential.path}`;
-    case "stored":
-      return `stored:${credential.id}`;
-    default: {
-      const unexpected: never = credential;
-      return String(unexpected);
-    }
-  }
+  return `stored:${credential.id}`;
 }
 
 export interface HostingProfile {
@@ -482,7 +457,8 @@ export function parseCredentialRef(
   }
   const type = requireString(record, "type", path);
   if (type !== "stored") {
-    const known = (CREDENTIAL_REF_TYPES as readonly string[]).includes(type);
+    // The two kinds the desktop build accepted get a sentence of their own.
+    const known = type === "env" || type === "file";
     throw new CliError(
       "schema_validation_failed",
       known

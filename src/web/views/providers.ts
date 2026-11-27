@@ -610,18 +610,16 @@ function renderCheckConnectionButton(profile: string): Html {
  * can never claim it, because a failed check is not recorded — see
  * `HostingProfileView.lastCheckedMillis`.
  */
-export type ProviderConnState = "connected" | "error" | "nocred" | "unchecked";
+export type ProviderConnState = "connected" | "error" | "unchecked";
 
 const CONN_PILLS: Readonly<Record<ProviderConnState, Html>> = {
   connected: html`<span class="pill ok">Verified</span>`,
   error: html`<span class="pill danger">Check failed</span>`,
-  nocred: html`<span class="pill warn">No credential</span>`,
   unchecked: html`<span class="pill">Not checked</span>`,
 };
 
 /** Go's state derivation in `renderProviderRow` (`views.go:424-431`). */
 export function pageConnState(profile: HostingProfileView): ProviderConnState {
-  if (!profile.credentialAvailable) return "nocred";
   return profile.lastCheckedMillis === null ? "unchecked" : "connected";
 }
 

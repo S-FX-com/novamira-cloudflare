@@ -291,7 +291,8 @@ test("a review hands back only the handle, the account name and the expiry", asy
 
 test("the confirmation-store variant behaves the same, and a plan survives the app being rebuilt", async () => {
   const w = await world({
-    removalPlans: (runtime) => createStoredRemovalPlans(runtime.confirmations),
+    removalPlans: ({ runtime }) =>
+      createStoredRemovalPlans(runtime.confirmations),
   });
   try {
     const { id } = await w.review();

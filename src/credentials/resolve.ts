@@ -48,7 +48,11 @@ export async function resolveCredential(
   ref: CredentialRef,
   options: CredentialResolverOptions = {},
 ): Promise<SecretValue> {
-  if (ref.type !== "stored") return unsupportedCredentialRef(ref);
+  // `CredentialRef` has one member, but a reference that reached here from JSON
+  // or a JavaScript caller is untrusted: read its type as `unknown` and refuse
+  // anything that is not `stored` before any lookup.
+  const type: unknown = ref.type;
+  if (type !== "stored") return unsupportedCredentialRef(type);
   return resolveStoredCredential(ref.id, options.store);
 }
 
@@ -102,11 +106,10 @@ export async function readSecretFromStdin(
   return new SecretValue(value, "stdin", "stdin");
 }
 
-function unsupportedCredentialRef(ref: CredentialRef): never {
+function unsupportedCredentialRef(type: unknown): never {
   // Only the discriminator is quoted. The reference itself is never
   // interpolated: an environment-variable name, a file path or a legacy inline
   // `value` would otherwise be echoed straight into the error output.
-  const type: unknown = (ref as { readonly type?: unknown }).type;
   throw new CliError(
     "config_error",
     `The credential reference type ${typeof type === "string" ? JSON.stringify(type.slice(0, 32)) : "(unknown)"} is not supported; provider credentials must be stored in Novamira HQ.`,

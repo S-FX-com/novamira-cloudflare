@@ -151,7 +151,7 @@ function samePanelAddress(stored: string, next: URL): boolean {
 
 /** The `stored` id a credential reference points at, or `undefined`. */
 function storedIdOf(credential: CredentialRef | undefined): string | undefined {
-  return credential?.type === "stored" ? credential.id : undefined;
+  return credential?.id;
 }
 
 export function createProviderService(
@@ -198,17 +198,11 @@ export function createProviderService(
         }
 
         // Hosted credential policy (DESIGN section 5): a credential is a typed
-        // secret held in the credential store, and nothing else. A named
-        // environment variable (the retired `credentialEnv` field) is refused,
-        // never honoured: it would let a member send any Worker secret to a
-        // provider address of their choosing. A submission that leaves the
-        // credential field empty keeps an existing profile's credential and is
-        // an error for a new one.
-        if (input.credentialEnv !== "")
-          throw new CliError(
-            "usage_error",
-            "Environment-variable credentials are not supported. Enter the provider credential so Novamira HQ can store it.",
-          );
+        // secret held in the credential store, and nothing else. There is no
+        // way to name an environment variable: the form has no such field and
+        // the parser reads none, so a posted `credentialEnv` is never seen. A
+        // submission that leaves the credential field empty keeps an existing
+        // profile's credential and is an error for a new one.
         let credential: CredentialRef;
         let secret: string | undefined;
         if (input.credentialValue !== "") {
@@ -220,11 +214,6 @@ export function createProviderService(
           throw new CliError(
             "usage_error",
             "Enter the provider credential before connecting.",
-          );
-        } else if (existing.credential.type !== "stored") {
-          throw new CliError(
-            "usage_error",
-            "This account has no stored credential. Enter the provider credential to replace it.",
           );
         } else if (
           existing.provider !== provider ||

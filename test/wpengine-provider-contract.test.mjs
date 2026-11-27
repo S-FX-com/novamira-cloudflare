@@ -22,7 +22,7 @@ import { UnixFileSecurity } from "../dist/config/file-security.js";
 import { ProfileLockManager } from "../dist/config/lock.js";
 import { platformPaths } from "../dist/config/paths.js";
 import { ConfigStore } from "../dist/config/profiles.js";
-import { envCredential } from "../dist/config/schema.js";
+import { storedCredential } from "../dist/config/schema.js";
 import { createCredentialResolver } from "../dist/credentials/resolve.js";
 import { SecretValue } from "../dist/credentials/store.js";
 import { CliError } from "../dist/errors.js";
@@ -87,7 +87,7 @@ async function startWpEngineServer(routes) {
 function wpEngineContext(baseUrl, overrides = {}) {
   const profile = {
     provider: "wpengine",
-    credential: envCredential("WPE_API_PASSWORD"),
+    credential: storedCredential("a".repeat(64)),
     apiBaseUrl: baseUrl,
     companyId: API_USER,
   };
@@ -187,7 +187,7 @@ test("wpengine reads no credential from the environment", async () => {
       await assert.rejects(
         store.upsertHostingProfile("production", {
           provider: "wpengine",
-          credential: envCredential("WPE_API_PASSWORD"),
+          credential: { type: "env", name: "WPE_API_PASSWORD" },
         }),
         { code: "schema_validation_failed" },
       );
@@ -198,7 +198,7 @@ test("wpengine reads no credential from the environment", async () => {
             name: "production",
             profile: {
               provider: "wpengine",
-              credential: envCredential("WPE_API_PASSWORD"),
+              credential: { type: "env", name: "WPE_API_PASSWORD" },
               companyId: API_USER,
             },
           }),

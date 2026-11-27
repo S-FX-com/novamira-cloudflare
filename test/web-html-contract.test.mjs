@@ -1255,14 +1255,10 @@ test("39: the rendered data-signals round-trips to defaultDashboardSignals", asy
   // Every member is written out explicitly: Go relied on struct zero values,
   // and a missing key here would let a `data-bind` create a signal at runtime.
   const raw = JSON.stringify(defaultDashboardSignals("t"));
-  for (const key of [
-    "pushDb",
-    "searchReplace",
-    "credentialEnv",
-    "apiBaseUrl",
-    "force",
-  ])
+  for (const key of ["pushDb", "searchReplace", "apiBaseUrl", "force"])
     assert.ok(raw.includes(`"${key}"`), key);
+  // The retired environment-variable credential field is gone from the form.
+  assert.ok(!raw.includes("credentialEnv"));
 });
 
 /* -------------------------------------------------------------------------- */

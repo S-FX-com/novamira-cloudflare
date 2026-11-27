@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
 import { SecretValue } from "../dist/credentials/resolve.js";
-import { envCredential } from "../dist/config/schema.js";
+import { storedCredential } from "../dist/config/schema.js";
 import { createHttpClient } from "../dist/hosting/http-client.js";
 import { serializeActionResult } from "../dist/hosting/types.js";
 import { createHostingerClient } from "../dist/hosting/providers/hostinger.js";
@@ -102,7 +102,7 @@ function context(baseUrl, overrides = {}) {
     profileName: "production",
     profile: {
       provider: "hostinger",
-      credential: envCredential("HOSTINGER_API_TOKEN"),
+      credential: storedCredential("a".repeat(64)),
     },
     baseUrl,
     secret: new SecretValue(TOKEN, "env", CREDENTIAL_SOURCE),
