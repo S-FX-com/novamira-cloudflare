@@ -6,11 +6,7 @@ import test from "node:test";
 import { listAllSites } from "../dist/mcp/inventory.js";
 import { MCP_GUIDE, MCP_INSTRUCTIONS } from "../dist/mcp/guidance.js";
 
-function dependencies({
-  siteAbsent = false,
-  hostingFails = false,
-  noHosting = false,
-} = {}) {
+function dependencies({ hostingFails = false, noHosting = false } = {}) {
   const calls = [];
   return {
     calls,
@@ -23,16 +19,6 @@ function dependencies({
               profile: { provider: "kinsta" },
             })),
     },
-    ...(siteAbsent
-      ? {}
-      : {
-          siteOperations: {
-            execute: async (operation) => {
-              calls.push(operation);
-              return [{ name: "same", siteUrl: "https://direct.example" }];
-            },
-          },
-        }),
     hosting: {
       clientFromProfile: async (account) => {
         if (hostingFails && account === "first")
@@ -54,63 +40,63 @@ function dependencies({
   };
 }
 
-test("integrated MCP guidance routes inventory and does not depend on a terminal skill", () => {
-  assert.match(MCP_INSTRUCTIONS, /novamira_hq_guide/);
-  assert.match(MCP_INSTRUCTIONS, /novamira_hq_sites_list/);
-  assert.match(MCP_GUIDE, /Claude Desktop, Claude Code/);
+test("MCP guidance is hosting-only and does not depend on a terminal skill", () => {
+  assert.match(MCP_INSTRUCTIONS, /never holds WordPress site credentials/);
+  assert.match(MCP_INSTRUCTIONS, /one-use confirmation ID/);
+  assert.match(MCP_GUIDE, /every MCP client/);
   assert.match(MCP_GUIDE, /do not need a terminal/);
   assert.match(MCP_GUIDE, /untrusted/);
   assert.match(MCP_GUIDE, /plan, user review/);
+  assert.match(MCP_GUIDE, /never ask the user to paste a hosting credential/i);
+  // The tools of the removed WordPress and site-connection surface are not
+  // advertised, and neither is setup until it returns as a job-backed tool.
+  for (const text of [MCP_INSTRUCTIONS, MCP_GUIDE])
+    assert.doesNotMatch(
+      text,
+      /novamira_hq_|wordpress_[a-z]+|hosting_novamira_setup|Claude Desktop/,
+    );
 });
 
-test("complete inventory retains WordPress and all hosting accounts without name-based merging", async () => {
+test("hosting inventory retains every account without name-based merging", async () => {
   const deps = dependencies();
   const result = await listAllSites(deps);
   assert.equal(result.complete, true);
-  assert.equal(result.sources.length, 3);
-  assert.equal(result.sources[0].data[0].siteUrl, "https://direct.example");
+  assert.equal(result.sources.length, 2);
   assert.deepEqual(
-    result.sources.slice(1).map((source) => source.account),
+    result.sources.map((source) => source.account),
     ["first", "second"],
   );
   assert.deepEqual(deps.calls, [
-    { kind: "list" },
     { account: "first", includeEnvironments: true },
     { account: "second", includeEnvironments: true },
   ]);
 });
 
-test("a failed hosting account does not hide connected profiles or other accounts", async () => {
+test("a failed hosting account does not hide other accounts and leaks nothing", async () => {
   const result = await listAllSites(dependencies({ hostingFails: true }));
   assert.equal(result.complete, false);
   assert.deepEqual(
     result.sources.map((source) => source.status),
-    ["ok", "unavailable", "ok"],
+    ["unavailable", "ok"],
   );
   assert.doesNotMatch(JSON.stringify(result), /secret provider error/);
 });
 
-test("missing site integration leaves hosting available and cannot look like a complete inventory", async () => {
-  const result = await listAllSites(dependencies({ siteAbsent: true }));
-  assert.equal(result.complete, false);
-  assert.equal(result.sources[0].status, "unavailable");
-  assert.equal(result.sources[1].status, "ok");
-});
-
-test("sites connected by URL remain visible without a hosting account", async () => {
+test("an empty configuration is a complete, empty inventory", async () => {
   const result = await listAllSites(dependencies({ noHosting: true }));
   assert.equal(result.complete, true);
-  assert.equal(result.sources[0].data.length, 1);
-  assert.deepEqual(result.sources[1].data, []);
+  assert.deepEqual(result.sources, [
+    { source: "hosting", status: "ok", data: [] },
+  ]);
 });
 
-test("hosting configuration failure does not discard WordPress results", async () => {
+test("a configuration failure is reported as incomplete without its detail", async () => {
   const deps = dependencies();
   deps.store.listHostingProfiles = async () => {
     throw Error("private path");
   };
   const result = await listAllSites(deps);
   assert.equal(result.complete, false);
-  assert.equal(result.sources[0].status, "ok");
+  assert.equal(result.sources[0].status, "unavailable");
   assert.doesNotMatch(JSON.stringify(result), /private path/);
 });

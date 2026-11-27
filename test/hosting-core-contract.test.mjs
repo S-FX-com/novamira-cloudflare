@@ -39,12 +39,12 @@ import {
   operationFailure,
   waitForOperationStatus,
 } from "../dist/hosting/operations.js";
-import { renderAction, renderOperation } from "../dist/cli/print.js";
 import {
   providerCapabilities,
   providerLabel,
   serializeActionResult,
   serializeHostingSite,
+  serializeOperationStatus,
   serializeProviderValidation,
 } from "../dist/hosting/types.js";
 
@@ -396,13 +396,17 @@ test("provider action inputs remain available internally but are redacted from o
     });
     assert.deepEqual(received, body);
 
-    const actionOutput = JSON.stringify(renderAction(result));
+    const actionOutput = JSON.stringify({
+      data: serializeActionResult(result),
+    });
     for (const secret of [adminPassword, sftpPassword, sslKey])
       assert.equal(actionOutput.includes(secret), false, actionOutput);
     assert.match(actionOutput, /\[REDACTED\]/);
 
     const status = await client.operationStatus(adminPassword);
-    const operationOutput = JSON.stringify(renderOperation(status));
+    const operationOutput = JSON.stringify({
+      data: serializeOperationStatus(status),
+    });
     for (const secret of [adminPassword, sftpPassword, sslKey])
       assert.equal(operationOutput.includes(secret), false, operationOutput);
     const failure = operationFailure(status);

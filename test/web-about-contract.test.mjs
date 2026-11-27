@@ -28,16 +28,12 @@ test("About displays the running version, attribution, license and fixed links",
     "Ovation S.r.l.",
     "© 2026",
     "AGPL-3.0-or-later",
-    "GNU LGPL-2.1-or-later",
-    "Copyright (C) 2001-2022 Free Software Foundation, Inc.",
-    "LGPL license, third-party notices and source offer",
-    "at least three years after our last distribution",
     "Legal notices",
+    "every user of this service may receive the corresponding source code",
     'class="page flow-page about-page"',
     'class="details-list about-details"',
     '<footer class="button-row about-actions">',
     'href="/assets/third-party-notices.txt"',
-    'href="/updates"',
     'href="https://novamira.ai"',
     'href="https://github.com/use-novamira/novamira-hq"',
   ])
@@ -47,9 +43,21 @@ test("About displays the running version, attribution, license and fixed links",
       "&lt;unsafe&gt;",
     ),
   );
+  // The hosted service is not a desktop application: nothing about a local
+  // runtime, an update channel or an uninstall guide.
+  for (const text of [
+    "/updates",
+    "/settings",
+    "LGPL",
+    "V8",
+    "App updates",
+    "Uninstall",
+    "local dashboard",
+  ])
+    assert.ok(!markup.includes(text), text);
 });
 
-test("sidebar footer contains App updates, About and the actual app version", () => {
+test("sidebar footer contains About and the actual app version", () => {
   const markup = renderHtml(renderSidebar({ version: "9.8.7-test" }, "about"));
   assert.ok(
     markup.includes('class="sidebar-about" href="/about" aria-current="page"'),
@@ -58,7 +66,8 @@ test("sidebar footer contains App updates, About and the actual app version", ()
     markup.includes('<small class="sidebar-version">v9.8.7-test</small>'),
   );
   const footer = markup.match(/<div class="sidebar-foot">(.*?)<\/div>/s)?.[0];
-  assert.ok(footer.includes('href="/updates"'));
+  assert.ok(footer.includes('href="/about"'));
+  assert.ok(!markup.includes("App updates"));
   assert.ok(!markup.includes("AGPL-3.0-or-later"));
   assert.ok(!markup.includes("© 2026"));
 });

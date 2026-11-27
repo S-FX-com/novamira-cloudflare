@@ -12,7 +12,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -37,7 +37,6 @@ import {
   providerLabel,
 } from "../dist/hosting/types.js";
 import { wpCliResultsObservable } from "../dist/hosting/client.js";
-import { main } from "../dist/main.js";
 
 /** An obvious fake. Nothing in this suite ever contacts a real provider. */
 const PLACEHOLDER = "registry-fake-credential-not-a-real-secret";
@@ -138,56 +137,6 @@ test("every registered factory builds a working client from a profile", async ()
     }
   } finally {
     await rm(state.root, { recursive: true, force: true });
-  }
-});
-
-test("the composition root uses the real registry and still accepts a fake", async () => {
-  const root = await mkdtemp(join(tmpdir(), "novamira-hq-registry-main-"));
-  try {
-    // A profile for a provider the injected registry does not know about
-    // proves the override reached the hosting client factory.
-    await writeFile(
-      join(root, "config.json"),
-      JSON.stringify({
-        version: 1,
-        hosting_profiles: {
-          production: {
-            provider: "kinsta",
-            credential: { type: "env", name: "KINSTA_API_KEY" },
-          },
-        },
-      }),
-      { mode: 0o600 },
-    );
-    const out = [];
-    const streams = {
-      stdout: { write: (chunk) => out.push(chunk) },
-      stderr: { write: () => undefined },
-    };
-    // Default (production) wiring: no override, real registry, no network.
-    assert.equal(
-      await main(["config", "path", "--json"], streams, {
-        NOVAMIRA_HQ_HOME: root,
-      }),
-      0,
-    );
-    // The same invocation with an empty registry injected still succeeds:
-    // the seam exists and nothing eagerly constructs a provider client.
-    assert.equal(
-      await main(
-        ["config", "path", "--json"],
-        streams,
-        { NOVAMIRA_HQ_HOME: root },
-        { registry: {} },
-      ),
-      0,
-    );
-    assert.equal(out.length, 2);
-    for (const chunk of out) {
-      assert.equal(JSON.parse(chunk).ok, true);
-    }
-  } finally {
-    await rm(root, { recursive: true, force: true });
   }
 });
 

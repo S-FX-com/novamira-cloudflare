@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, stat, symlink, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 import test from "node:test";
 import { atomicWriteFile } from "../dist/config/atomic-write.js";
 import { defaultFileSecurity } from "../dist/config/file-security.js";
@@ -19,8 +18,7 @@ import {
 import { historyClient } from "../dist/history/client.js";
 import { ACTION_REQUEST_KINDS } from "../dist/hosting/client.js";
 import { CliError } from "../dist/errors.js";
-import { main } from "../dist/main.js";
-import { mcpMain } from "../dist/mcp/main.js";
+import { createMcpServer } from "../dist/mcp/server.js";
 import { renderHistoryPage } from "../dist/web/views/history.js";
 import { runHostingWorkflow } from "../dist/operation-context.js";
 
@@ -101,24 +99,6 @@ function provider(overrides = {}) {
     read: async () => ({}),
     ...overrides,
   };
-}
-
-async function configure(f) {
-  await atomicWriteFile(
-    f.paths.configFile,
-    JSON.stringify({
-      version: 1,
-      hostingProfiles: {
-        production: {
-          provider: "kinsta",
-          credential: { type: "env", name: "KINSTA_API_KEY" },
-          companyId: "company-1",
-        },
-      },
-      pushes: {},
-    }),
-    f.security,
-  );
 }
 
 test("history is lazy, durable, private, and never replays interrupted requests", async (t) => {
@@ -407,116 +387,62 @@ test("unsafe files and malformed schema fail closed without overwriting history"
   }
 });
 
-test("real CLI and MCP share persisted history, with attribution and no provider calls for listing", async (t) => {
+test("dashboard and MCP writers share persisted history, with attribution and no provider calls for listing", async (t) => {
   const f = await fixture(t);
-  await configure(f);
   let constructions = 0;
-  const registry = {
-    kinsta: () => {
-      constructions++;
-      return provider();
-    },
+  const clientFor = (channel) => {
+    constructions++;
+    return historyClient(provider(), "production", f.history, () => channel);
   };
-  let stdout = "";
-  const streams = {
-    stdout: {
-      write: (chunk) => {
-        stdout += chunk;
-      },
+  await clientFor("dashboard").action({
+    kind: "create-backup",
+    envId: "env-1",
+  });
+  assert.equal((await f.history.list())[0].channel, "dashboard");
+
+  const server = createMcpServer({
+    version: "1.2.3",
+    store: {},
+    hosting: { clientFromProfile: async () => clientFor("mcp") },
+    history: f.history,
+  });
+  const frame = (row) => server.handle(JSON.stringify(row));
+  await frame({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1" },
     },
-    stderr: { write: () => {} },
-  };
-  assert.equal(
-    await main(
-      [
-        "hosting",
-        "backups",
-        "create",
-        "--env",
-        "env-1",
-        "--profile",
-        "production",
-        "--json",
-      ],
-      streams,
-      f.env,
-      { registry },
-    ),
-    0,
-    stdout,
-  );
-  assert.equal((await f.history.list())[0].channel, "cli");
-  const lines = [
-    {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: { name: "test", version: "1" },
-      },
+  });
+  await frame({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const created = await frame({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "hosting_backup_create",
+      arguments: { profile: "production", environmentId: "env-2" },
     },
-    { jsonrpc: "2.0", method: "notifications/initialized" },
-    {
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: {
-        name: "hosting_backup_create",
-        arguments: { profile: "production", environmentId: "env-2" },
-      },
+  });
+  assert.equal(created.result.isError, undefined, JSON.stringify(created));
+  const before = constructions;
+  const listed = await frame({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "hosting_history_list",
+      arguments: { profile: "production" },
     },
-    {
-      jsonrpc: "2.0",
-      id: 3,
-      method: "tools/call",
-      params: {
-        name: "hosting_history_list",
-        arguments: { profile: "production" },
-      },
-    },
-  ];
-  let output = "";
-  await mcpMain(
-    [],
-    {
-      input: Readable.from(lines.map((row) => JSON.stringify(row) + "\n")),
-      output: {
-        write: (chunk) => {
-          output += chunk;
-        },
-      },
-    },
-    f.env,
-    { registry },
-  );
-  const answers = output.trim().split("\n").map(JSON.parse);
-  assert.equal(
-    answers.find((answer) => answer.id === 2).result.isError,
-    undefined,
-    output,
-  );
-  assert.match(
-    JSON.stringify(answers.find((answer) => answer.id === 3)),
-    /env-2/,
-  );
+  });
+  assert.match(JSON.stringify(listed), /env-2/);
   assert.deepEqual(
     (await f.history.list()).map((row) => row.channel),
-    ["mcp", "cli"],
+    ["mcp", "dashboard"],
   );
-  const before = constructions;
-  stdout = "";
-  assert.equal(
-    await main(
-      ["history", "--profile", "production", "--json"],
-      streams,
-      f.env,
-      { registry },
-    ),
-    0,
-  );
-  assert.equal(JSON.parse(stdout).data.entries.length, 2);
   assert.equal(constructions, before);
 });
 

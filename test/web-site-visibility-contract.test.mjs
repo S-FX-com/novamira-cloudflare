@@ -27,7 +27,7 @@ test("inventory rows share column geometry and reserve pills for passive states"
   assert.ok(!css.includes(".status-action"));
 });
 
-function browser(storage, blocked = false, failDisconnect = false) {
+function browser(storage, blocked = false) {
   const classes = () => {
     const values = new Set();
     return {
@@ -108,13 +108,7 @@ function browser(storage, blocked = false, failDisconnect = false) {
     window,
     fetch: async (url, options) => {
       calls.push({ url, options });
-      return {
-        ok: !failDisconnect,
-        json: async () => ({
-          ok: !failDisconnect,
-          data: { disconnected: true },
-        }),
-      };
+      return { ok: true, json: async () => ({ ok: true }) };
     },
   });
   return {
@@ -124,13 +118,8 @@ function browser(storage, blocked = false, failDisconnect = false) {
     calls,
     confirmation: () => confirmation,
     approve: (selected = []) => confirmation.action(selected),
-    click: (names = []) =>
-      window.novamiraSites.hideSite(
-        '["account","site"]',
-        "Site — account",
-        names,
-        "test-token",
-      ),
+    click: () =>
+      window.novamiraSites.hideSite('["account","site"]', "Site — account"),
     show: () => {
       toggle.checked = true;
       events.change({ target: toggle });
@@ -163,25 +152,16 @@ test("blocked visibility storage never silently hides a site", async () => {
   assert.equal(page.calls.length, 0);
 });
 
-test("disconnect is opt-in, explicitly scoped, and failure leaves the site visible", async () => {
-  const hideOnly = browser(new Map());
-  hideOnly.click(["first", "second"]);
-  await hideOnly.approve();
-  assert.equal(hideOnly.calls.length, 0);
+test("hiding a site is browser-local: no choices, no request, no authorization change", async () => {
   const page = browser(new Map());
-  page.click(["first", "second"]);
-  assert.equal(page.confirmation().choices.length, 2);
+  page.click();
+  assert.equal(page.confirmation().choices.length, 0);
+  assert.doesNotMatch(page.confirmation().message, /disconnect|authoriz/i);
   assert.equal(page.calls.length, 0);
-  await page.approve(["second"]);
-  assert.equal(page.calls.length, 1);
-  assert.ok(page.calls[0].url.endsWith("name=second"));
-  assert.equal(
-    page.calls[0].options.headers["X-Novamira-Dashboard-Token"],
-    "test-token",
-  );
+  await page.approve();
+  assert.equal(page.calls.length, 0);
   assert.ok(page.rows[0].classList.contains("sf-hidden"));
-  const failed = browser(new Map(), false, true);
-  failed.click(["first"]);
-  await assert.rejects(failed.approve(["first"]));
-  assert.ok(!failed.rows[0].classList.contains("sf-hidden"));
+  // The frozen script names no server route at all any more.
+  assert.ok(!source.includes("/_dashboard/"));
+  assert.ok(!source.includes("fetch("));
 });

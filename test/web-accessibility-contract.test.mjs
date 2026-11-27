@@ -10,25 +10,27 @@ import { renderHtml } from "../dist/web/html.js";
 import { ariaBoolean, signal, renderExpr } from "../dist/web/expr.js";
 
 test("ARIA state expressions return strings rather than HTML boolean attributes", () => {
-  const expression = renderExpr(ariaBoolean(signal("sites.newMenuOpen")));
+  const expression = renderExpr(ariaBoolean(signal("sites.loading")));
   assert.equal(
-    runInNewContext(expression, { $sites: { newMenuOpen: true } }),
+    runInNewContext(expression, { $sites: { loading: true } }),
     "true",
   );
   assert.equal(
-    runInNewContext(expression, { $sites: { newMenuOpen: false } }),
+    runInNewContext(expression, { $sites: { loading: false } }),
     "false",
   );
 });
 
-test("Add site is a disclosure with an announced state, not an incomplete ARIA menu", () => {
+test("Add hosting account is a plain link, not a disclosure or an incomplete ARIA menu", () => {
   const markup = renderHtml(renderSidebar({}, "sites"));
   assert.match(
     markup,
-    /aria-expanded="false" aria-controls="add-site-options"/,
+    /<a class="button primary new-button" href="\/hosting-accounts\?new=host">Add hosting account<\/a>/,
   );
-  assert.match(markup, /id="add-site-options"/);
-  assert.doesNotMatch(markup, /role="menu"|aria-haspopup="menu"/);
+  assert.doesNotMatch(
+    markup,
+    /role="menu"|aria-haspopup="menu"|aria-expanded|add-site-options/,
+  );
 });
 
 test("browser title follows streamed heading changes", async () => {
@@ -70,39 +72,4 @@ test("shared styles provide contrasting focus and reduced motion", async () => {
     /prefers-reduced-motion: reduce[^}]+animation: none !important; transition: none !important/s,
   );
   assert.match(css, /\.skip-link:focus[^}]+transform: none/);
-});
-
-test("Escape closes Add site and restores focus to its trigger", async () => {
-  const source = await readFile(
-    new URL("../src/web/static/ui-feedback.js", import.meta.url),
-    "utf8",
-  );
-  const listeners = {};
-  let closed = false;
-  let focused = false;
-  let prevented = false;
-  const trigger = {
-    click() {
-      closed = true;
-    },
-    focus() {
-      focused = true;
-    },
-  };
-  const document = {
-    querySelector: (selector) =>
-      selector.startsWith(".new-button") ? trigger : null,
-    querySelectorAll: () => [],
-    addEventListener: (name, callback) => {
-      listeners[name] = callback;
-    },
-  };
-  runInNewContext(source, { document, window: {} });
-  listeners.keydown({
-    key: "Escape",
-    preventDefault() {
-      prevented = true;
-    },
-  });
-  assert.ok(closed && focused && prevented);
 });

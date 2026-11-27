@@ -22,8 +22,6 @@ import { fileURLToPath } from "node:url";
 import { html, renderHtml } from "../dist/web/html.js";
 import { connCellId, SSE_PATCH_FRAGMENTS } from "../dist/web/patches.js";
 import { streamSse } from "../dist/web/sse.js";
-import { renderDiagnosticsOutput } from "../dist/web/views/diagnostics.js";
-import { renderUpdateCard } from "../dist/web/views/updates.js";
 import { renderProviderFlash } from "../dist/web/views/providers.js";
 import {
   renderSetupWork,
@@ -275,35 +273,21 @@ test("every catalogued outer fragment has a root element carrying its id", () =>
       "sites-result/outer",
       renderHtml(
         renderSitesResult({
-          profile: "__all__",
-          includeEnvs: true,
           groups: [],
-          connections: null,
           notice: { level: "neutral", message: "" },
         }),
       ),
     ],
     ["setup-work/outer", renderHtml(renderSetupWork(SETUP_VIEW))],
     ["setup-work/inner", renderHtml(renderSetupWorkBody(SETUP_VIEW))],
-    [
-      "diagnostics-output/outer",
-      renderHtml(
-        renderDiagnosticsOutput({ level: "neutral", message: "" }, "body"),
-      ),
-    ],
-    [
-      "updates-card/outer",
-      renderHtml(
-        renderUpdateCard({
-          checked: true,
-          current: "0.1.0",
-          latest: "0.2.0",
-          updateAvailable: true,
-        }),
-      ),
-    ],
   ]);
   assert.ok(SSE_PATCH_FRAGMENTS.length > 0);
+  // The pages that owned these fragments are gone, and so are the fragments.
+  for (const removed of ["diagnostics-output", "updates-card"])
+    assert.ok(
+      !SSE_PATCH_FRAGMENTS.some((fragment) => fragment.selectorId === removed),
+      removed,
+    );
   for (const fragment of SSE_PATCH_FRAGMENTS) {
     assert.match(fragment.selectorId, /^[a-z][a-z0-9-]*$/);
     const markup = rendered.get(`${fragment.selectorId}/${fragment.mode}`);

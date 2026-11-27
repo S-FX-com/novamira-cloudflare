@@ -43,10 +43,8 @@ import {
 const TOKEN = "a".repeat(64);
 const TOKEN_HEADER = "x-novamira-dashboard-token";
 
-test("app acknowledgement and MCP connection use token-protected POST routes", async () => {
+test("app acknowledgement and the push routes use token-protected POST routes", async () => {
   let accepted = false;
-  let checks = 0;
-  const connected = [];
   const { server, cleanup } = await fixture({
     appAcknowledgement: {
       accepted: async () => accepted,
@@ -54,30 +52,12 @@ test("app acknowledgement and MCP connection use token-protected POST routes", a
         accepted = true;
       },
     },
-    mcpConnection: {
-      configuration: () => ({
-        claude: '{"mcpServers":{"novamira-hq":{"command":"test","args":[]}}}',
-        chatgpt: "",
-        launch: { command: "test", args: [] },
-      }),
-      connect: async (client) => {
-        connected.push(client);
-        return "configured";
-      },
-      verify: async () => {
-        checks++;
-        return { toolCount: 11 };
-      },
-    },
   });
   try {
-    const initial = await server.dispatch(request("/configure-ai"));
+    const initial = await server.dispatch(request("/sites"));
     assert.match(renderHtml(initial.body), /Before you start/);
     for (const path of [
       "/_dashboard/app/acknowledge",
-      "/_dashboard/mcp/verify",
-      "/_dashboard/mcp/connect?client=chatgpt",
-      "/_dashboard/mcp/relocation/dismiss",
       "/_dashboard/pushes/plan",
       "/_dashboard/pushes/apply",
     ]) {
@@ -88,7 +68,6 @@ test("app acknowledgement and MCP connection use token-protected POST routes", a
       );
     }
     assert.equal(accepted, false);
-    assert.equal(checks, 0);
     const patches = [];
     const stream = {
       patchSignals() {},
@@ -107,14 +86,11 @@ test("app acknowledgement and MCP connection use token-protected POST routes", a
     await acknowledgement.run(stream);
     assert.equal(accepted, true);
     assert.ok(patches.length >= 3);
-    assert.match(patches.map(renderHtml).join(""), /<h1>Add site<\/h1>/);
-    assert.doesNotMatch(
-      patches.map(renderHtml).join(""),
-      /You can now configure hosting/,
-    );
-    const page = await server.dispatch(request("/configure-ai"));
+    const repainted = patches.map(renderHtml).join("");
+    assert.match(repainted, /<h1>Add hosting account<\/h1>/);
+    assert.doesNotMatch(repainted, /Add site|Connect your agents/);
+    const page = await server.dispatch(request("/sites"));
     assert.doesNotMatch(renderHtml(page.body), /Before you start/);
-    assert.match(renderHtml(page.body), /Claude Desktop/);
     const review = await server.dispatch(request("/?review-notice=1"));
     assert.match(renderHtml(review.body), /Before you start/);
     assert.doesNotMatch(
@@ -122,32 +98,6 @@ test("app acknowledgement and MCP connection use token-protected POST routes", a
       /I understand and accept|\/_dashboard\/app\/acknowledge/,
     );
     assert.equal(accepted, true);
-    const bundle = await server.dispatch(request("/mcp/novamira-hq.mcpb"));
-    assert.equal(bundle.kind, "asset");
-    assert.equal(bundle.status, 200);
-    assert.equal(bundle.cacheControl, "no-store");
-    assert.equal(
-      bundle.contentDisposition,
-      'attachment; filename="novamira-hq.mcpb"',
-    );
-    assert.equal(Buffer.from(bundle.body).readUInt32LE(0), 0x04034b50);
-    const check = await server.dispatch(
-      request("/_dashboard/mcp/verify", {
-        method: "POST",
-        headers: { [TOKEN_HEADER]: TOKEN },
-      }),
-    );
-    await check.run(stream);
-    assert.equal(checks, 1);
-    const connect = await server.dispatch(
-      request("/_dashboard/mcp/connect?client=chatgpt", {
-        method: "POST",
-        headers: { [TOKEN_HEADER]: TOKEN },
-      }),
-    );
-    await connect.run(stream);
-    assert.deepEqual(connected, ["chatgpt"]);
-    assert.equal(checks, 2);
   } finally {
     await cleanup();
   }
@@ -191,25 +141,6 @@ async function fixture(overrides = {}) {
     },
     now: () => 1_700_000_000_000,
     randomToken: () => TOKEN,
-    integration: {
-      connectionStates: async () => {
-        throw new Error("this suite renders no connection state");
-      },
-      connect: async () => {
-        throw new Error("this suite runs no site CLI");
-      },
-    },
-    doctor: async () => {
-      throw new Error("this suite runs no doctor report");
-    },
-    updates: {
-      check: async () => {
-        throw new Error("this suite must not reach a package registry");
-      },
-      install: async () => {
-        throw new Error("this suite must not run a package manager");
-      },
-    },
     ...overrides,
   });
   return {
@@ -247,7 +178,6 @@ function routeContext(overrides = {}) {
       profiles: [],
       pushes: [],
       version: "0.0.0-test",
-      configFile: "/dev/null",
     }),
     token: TOKEN,
     now: () => 1_700_000_000_000,
@@ -267,10 +197,8 @@ function routeContext(overrides = {}) {
         storedAt: null,
         expiresAt: null,
         groups: [],
-        connections: null,
       }),
       warm: () => undefined,
-      refreshWarm: async () => undefined,
       invalidate: () => undefined,
       envResolver:
         () =>
@@ -278,25 +206,6 @@ function routeContext(overrides = {}) {
       resolveSite: () => undefined,
     },
     pushes: { upsert: async () => "x", remove: async () => "x" },
-    integration: {
-      connectionStates: async () => {
-        throw new Error("this suite renders no connection state");
-      },
-      connect: async () => {
-        throw new Error("this suite runs no site CLI");
-      },
-    },
-    doctor: async () => {
-      throw new Error("this suite runs no doctor report");
-    },
-    updates: {
-      check: async () => {
-        throw new Error("this suite must not reach a package registry");
-      },
-      install: async () => {
-        throw new Error("this suite must not run a package manager");
-      },
-    },
     environment: {},
     ...overrides,
   };
@@ -453,8 +362,6 @@ test("#main carries its per-page class, and renderPlaceholderBody is gone", asyn
       ["/push", "pushes"],
       ["/push/new", "push-new"],
       ["/novamira-setup", "novamira-setup"],
-      ["/diagnostics", "diagnostics"],
-      ["/settings", "settings"],
     ]) {
       const markup = (await server.dispatch(request(path))).body.markup;
       assert.ok(
@@ -487,88 +394,10 @@ test("the nav active link follows the two page aliases", async () => {
       ["/novamira-setup", "/sites"],
       ["/push", "/push"],
       ["/push/new", "/push"],
-      ["/diagnostics", "/diagnostics"],
-      ["/settings", "/settings"],
     ]) {
       const response = await server.dispatch(request(path));
       assert.equal(activeHref(response.body.markup), href, path);
     }
-  } finally {
-    await cleanup();
-  }
-});
-
-test("agent CLI setup is hidden and all setup actions are disabled", async () => {
-  const calls = [];
-  const unexpected = (name) => async () => {
-    calls.push(name);
-    throw new Error("Disabled setup service was called");
-  };
-  const { server, cleanup } = await fixture({
-    agentSetup: Object.fromEntries(
-      ["view", "start", "cancel", "dismiss", "command", "wait"].map((name) => [
-        name,
-        unexpected(name),
-      ]),
-    ),
-    appAcknowledgement: { accepted: async () => true, accept: async () => {} },
-  });
-  const patches = [];
-  const stream = {
-    patchSignals() {},
-    patchElements(value) {
-      patches.push(renderHtml(value));
-    },
-    close() {},
-  };
-  try {
-    for (const path of [
-      "/",
-      "/settings",
-      "/settings?tab=agents",
-      "/how-to-use",
-      "/settings?tab=uninstall",
-      "/configure-ai",
-    ]) {
-      const response = await server.dispatch(request(path));
-      assert.equal(response.status, 200);
-      assert.doesNotMatch(
-        renderHtml(response.body),
-        /Connect your agents|Enable command|Install for Claude Code|settings\?tab=agents/,
-      );
-    }
-    const acknowledgement = await server.dispatch(
-      request("/_dashboard/app/acknowledge", {
-        method: "POST",
-        headers: { [TOKEN_HEADER]: TOKEN },
-      }),
-    );
-    await acknowledgement.run(stream);
-    assert.doesNotMatch(patches.join(""), /Connect your agents/);
-    for (const action of [
-      "status",
-      "install",
-      "repair",
-      "remove",
-      "cancel",
-      "dismiss",
-      "command",
-    ]) {
-      patches.length = 0;
-      const response = await server.dispatch(
-        request(
-          `/_dashboard/agents/${action}?agent=claude-code&operation=enable`,
-          {
-            method: action === "status" ? "GET" : "POST",
-            headers: { [TOKEN_HEADER]: TOKEN },
-          },
-        ),
-      );
-      assert.equal(response.kind, "sse");
-      await response.run(stream);
-      assert.match(patches.join(""), /temporarily unavailable/);
-    }
-    assert.deepEqual(calls, []);
   } finally {
     await cleanup();
   }
@@ -581,47 +410,53 @@ test("How to use it explains the complete handoff and links to both entry paths"
     const markup = response.body.markup;
     for (const want of [
       "<h1>How to use it</h1>",
-      ">Prepare a site</strong>",
-      ">Connect it</strong>",
+      ">Add a hosting account</strong>",
+      ">Set up Novamira</strong>",
       ">Ask your AI</strong>",
       'href="/hosting-accounts?new=host"',
-      'href="/sites?new=cli"',
-      "AI client you connected through Configure AI",
+      'href="/sites"',
+      "Authorize the site from your own computer with the Novamira CLI",
       "does not contain an AI chat",
-      "Configure a different AI agent",
-      'href="/configure-ai"',
-      "No skill installation is required",
-      "Configure MCP",
-      "Sites already connected on this computer do not need to be connected again.",
+      "never holds a site's credentials",
     ])
       assert.ok(markup.includes(want), want);
+    // The local-machine hand-offs of the desktop app are gone, link and copy.
+    for (const gone of [
+      "/sites?new=cli",
+      "/configure-ai",
+      "/mcp",
+      "Configure AI",
+      "Configure MCP",
+      "this computer",
+      "skill installation",
+    ])
+      assert.ok(!markup.includes(gone), gone);
   } finally {
     await cleanup();
   }
 });
 
-test("the sidebar Connect menu puts an existing site before a hosting account", async () => {
+test("the sidebar offers one direct Add hosting account link", async () => {
   const { server, cleanup } = await fixture();
   try {
     const markup = (await server.dispatch(request("/hosting-accounts"))).body
       .markup;
-    // Go rendered a <button>, which is inline-block; HQ renders an <a>, which is
-    // inline. The pair that keeps it a full-width 38px button is this element
-    // plus `.new-button`'s `display` in app.css, so pin both together.
-    assert.ok(markup.includes(">Add site</button>"));
+    // An anchor is inline, a <button> is inline-block. The pair that keeps the
+    // link a full-width button is this element plus `.new-button`'s `display`
+    // in app.css, so pin both together.
     assert.ok(
-      markup.indexOf("<strong>Manually</strong>") <
-        markup.indexOf("<strong>From a hosting account</strong>"),
+      markup.includes(
+        '<a class="button primary new-button" href="/hosting-accounts?new=host">Add hosting account</a>',
+      ),
     );
-    assert.ok(markup.includes('class="new-pop"'));
-    assert.ok(markup.includes('href="/hosting-accounts?new=host"'));
-    assert.ok(markup.includes('href="/sites?new=cli"'));
-    assert.ok(markup.includes("Connect an existing Novamira site"));
-    assert.ok(markup.includes("Connect an account and discover its sites"));
-    assert.ok(
-      markup.indexOf('href="/sites?new=cli"') <
-        markup.indexOf('href="/hosting-accounts?new=host"'),
-    );
+    for (const gone of [
+      ">Add site</button>",
+      "<strong>Manually</strong>",
+      'class="new-pop"',
+      "/sites?new=cli",
+      "Connect an existing Novamira site",
+    ])
+      assert.ok(!markup.includes(gone), gone);
     const css = await readFile(
       new URL("../src/web/static/app.css", import.meta.url),
       "utf8",
@@ -848,17 +683,13 @@ test("the token appears exactly once, inside the root data-signals", async () =>
     const parsed = JSON.parse(unescapeHtml(signals[1]));
     assert.equal(parsed.token, server.token);
     assert.deepEqual(Object.keys(parsed).sort(), [
-      "cliSites",
-      "diagnostics",
       "hostingTools",
-      "proForm",
       "providerForm",
       "pushForm",
       "restoreForm",
       "setup",
       "sites",
       "token",
-      "updates",
     ]);
     assert.ok(!("siteForm" in parsed));
   } finally {
@@ -1094,44 +925,16 @@ test("the build ships all assets under dist/web/static", async () => {
  * a reviewer's attention fails here.
  */
 const SHIPPED_ROUTES = [
-  "GET /_dashboard/agents/status",
-  "GET /_dashboard/agents/install",
-  "GET /_dashboard/agents/repair",
-  "GET /_dashboard/agents/remove",
-  "GET /_dashboard/agents/cancel",
-  "GET /_dashboard/agents/dismiss",
-  "GET /_dashboard/agents/command",
-  "GET /novamira-pro",
-  "GET /_dashboard/pro/save",
-  "GET /_dashboard/pro/remove",
-  "GET /_dashboard/pro/plan",
-  "GET /_dashboard/pro/install",
-  "GET /read-mode",
-  "GET /_dashboard/read-mode/check",
-  "GET /_dashboard/read-mode/enable",
   "GET /about",
   "GET /",
-  "GET /_dashboard/connect",
   "GET /_dashboard/pushes/remove",
   "GET /_dashboard/pushes/save",
-  "GET /_dashboard/diagnostics/capabilities",
-  "GET /_dashboard/diagnostics/doctor",
   "GET /_dashboard/providers/remove",
   "GET /_dashboard/providers/save",
   "GET /_dashboard/providers/validate",
   "GET /_dashboard/setup/jobs/",
   "GET /_dashboard/setup/start",
-  // The site-profile panel's four rows. They manage the *site CLI's* profiles
-  // by spawning `novamira`; they are not Go's deleted `/_dashboard/sites/save`
-  // and `/_dashboard/sites/remove`, which wrote HQ's own site profiles and are
-  // asserted absent by the test below.
-  "GET /_dashboard/site-profiles/connect",
-  "GET /_dashboard/site-profiles/logout",
-  "GET /_dashboard/site-profiles/rename",
-  "GET /_dashboard/site-profiles/remove",
   "GET /_dashboard/sites",
-  "GET /_dashboard/updates/check",
-  "GET /_dashboard/updates/install",
   "GET /assets/",
   "GET /push",
   "GET /backup-restore",
@@ -1144,23 +947,14 @@ const SHIPPED_ROUTES = [
   "GET /_dashboard/backups/apply",
   "GET /_dashboard/backups/status",
   "GET /push/new",
-  "GET /diagnostics",
   "GET /history",
   "GET /hosting-activity",
   "GET /hosting-accounts",
-  "GET /configure-ai",
-  "GET /mcp",
-  "GET /mcp/novamira-hq.mcpb",
   "GET /how-to-use",
   "GET /novamira-setup",
   "GET /providers",
-  "GET /settings",
-  "GET /updates",
   "GET /sites",
   "HEAD /assets/",
-  "GET /_dashboard/mcp/verify",
-  "GET /_dashboard/mcp/connect",
-  "GET /_dashboard/mcp/relocation/dismiss",
   "GET /_dashboard/app/acknowledge",
   "GET /_dashboard/pushes/plan",
   "GET /_dashboard/pushes/apply",
@@ -1169,9 +963,8 @@ const SHIPPED_ROUTES = [
 
 test("the deferred-route list is empty and the shipped surface is frozen", async () => {
   // 6b-1 moved the three provider rows out of this list and into the table,
-  // 6b-2 `/sites` and `/connect`, 6b-3 the two setup rows, 7-1 the two
-  // diagnostics rows with `src/doctor/`, and 7-2 the last two with
-  // `src/update/`. Nothing is deferred any more.
+  // 6b-2 `/sites`, 6b-3 the two setup rows. Nothing is deferred any more, and
+  // the local-machine surface was removed for good rather than deferred.
   assert.deepEqual([...DEFERRED_ROUTES], []);
 
   const { server, cleanup } = await fixture();
@@ -1197,48 +990,106 @@ test("the deferred-route list is empty and the shipped surface is frozen", async
     for (const route of table)
       if (route.path.startsWith("/_dashboard/"))
         assert.equal(route.auth, "token", route.path);
-
-    // The two rows 7-2 moved down are answered now, not 404.
-    for (const [method, path] of [
-      ["GET", "/_dashboard/updates/check"],
-      ["POST", "/_dashboard/updates/install"],
-    ]) {
-      const response = await server.dispatch(
-        request(path, { method, headers: { [TOKEN_HEADER]: TOKEN } }),
-      );
-      assert.notEqual(response.status, 404, path);
-    }
-    // ...and the wrong method on the install route is a 405, not a 404.
-    const wrongMethod = await server.dispatch(
-      request("/_dashboard/updates/install", {
-        headers: { [TOKEN_HEADER]: TOKEN },
-      }),
-    );
-    assert.equal(wrongMethod.status, 405);
-    assert.equal(wrongMethod.headers.Allow, "POST");
   } finally {
     await cleanup();
   }
 });
 
-test("the deleted site-profile routes exist nowhere", async () => {
+/**
+ * Every path the hosted build removed, with the methods it used to take.
+ *
+ * Under the "honest 404 over stub" convention a removed route is absent from
+ * the table and from `DEFERRED_ROUTES`, so it answers the generic 404 for any
+ * method, token or not, and nothing the dashboard renders may link to it.
+ */
+const REMOVED_PATHS = [
+  // Go's two deleted site-profile writes.
+  "/_dashboard/sites/save",
+  "/_dashboard/sites/remove",
+  // Site connection and the site-CLI profile actions.
+  "/_dashboard/connect",
+  "/_dashboard/site-profiles/connect",
+  "/_dashboard/site-profiles/logout",
+  "/_dashboard/site-profiles/rename",
+  "/_dashboard/site-profiles/remove",
+  // Local AI-client setup: pages, bundle download, registrar.
+  "/mcp",
+  "/configure-ai",
+  "/mcp/novamira-hq.mcpb",
+  "/_dashboard/mcp/connect",
+  "/_dashboard/mcp/verify",
+  "/_dashboard/mcp/relocation/dismiss",
+  "/_dashboard/agents/status",
+  "/_dashboard/agents/install",
+  "/_dashboard/agents/repair",
+  "/_dashboard/agents/remove",
+  "/_dashboard/agents/cancel",
+  "/_dashboard/agents/dismiss",
+  "/_dashboard/agents/command",
+  // Pro and Read Mode: they ran PHP on a site through the site CLI.
+  "/novamira-pro",
+  "/read-mode",
+  "/_dashboard/pro/save",
+  "/_dashboard/pro/remove",
+  "/_dashboard/pro/plan",
+  "/_dashboard/pro/install",
+  "/_dashboard/read-mode/check",
+  "/_dashboard/read-mode/enable",
+  // The desktop app's own pages.
+  "/updates",
+  "/_dashboard/updates/check",
+  "/_dashboard/updates/install",
+  "/diagnostics",
+  "/_dashboard/diagnostics/doctor",
+  "/_dashboard/diagnostics/capabilities",
+  "/settings",
+];
+
+test("the removed local-machine and site-connection routes exist nowhere", async () => {
   assert.equal(
-    DEFERRED_ROUTES.some((entry) =>
-      entry.path.startsWith("/_dashboard/sites/"),
-    ),
+    DEFERRED_ROUTES.some((entry) => REMOVED_PATHS.includes(entry.path)),
     false,
   );
+  const table = createRouteTable(routeContext());
+  for (const route of table)
+    assert.ok(!REMOVED_PATHS.includes(route.path), route.path);
+  assert.ok(!PAGE_ROUTE_PATHS.some((path) => REMOVED_PATHS.includes(path)));
   const { server, cleanup } = await fixture();
   try {
-    for (const path of ["/_dashboard/sites/save", "/_dashboard/sites/remove"]) {
-      const get = await server.dispatch(request(path));
-      assert.equal(get.status, 404, path);
-      const post = await server.dispatch(request(path, { method: "POST" }));
-      assert.equal(post.status, 404, path);
+    for (const path of REMOVED_PATHS) {
+      for (const method of ["GET", "POST", "HEAD"]) {
+        for (const headers of [{}, { [TOKEN_HEADER]: TOKEN }]) {
+          const response = await server.dispatch(
+            request(path, { method, headers }),
+          );
+          assert.equal(response.status, 404, `${method} ${path}`);
+          assert.equal(response.envelope.error.code, "not_found");
+        }
+      }
     }
-    const page = await server.dispatch(request("/sites"));
-    assert.ok(!page.body.markup.includes("/_dashboard/sites/save"));
-    assert.ok(!page.body.markup.includes("/_dashboard/sites/remove"));
+    // Nothing a page renders links to, posts to or loads one of them.
+    for (const path of PAGE_ROUTE_PATHS.filter(
+      (value) => value !== "/assets/",
+    )) {
+      const markup = (await server.dispatch(request(path))).body.markup;
+      for (const removed of REMOVED_PATHS)
+        assert.ok(!markup.includes(removed), `${path} mentions ${removed}`);
+    }
+    // ...nor does any shipped browser script.
+    // (The vendored Datastar runtime is not ours to scan.)
+    for (const asset of STATIC_ASSETS.filter(
+      (entry) => entry.path.endsWith(".js") && entry.path !== "datastar.js",
+    )) {
+      const script = await readFile(
+        new URL(`../src/web/static/${asset.path}`, import.meta.url),
+        "utf8",
+      );
+      for (const removed of REMOVED_PATHS)
+        assert.ok(
+          !script.includes(removed),
+          `${asset.path} mentions ${removed}`,
+        );
+    }
   } finally {
     await cleanup();
   }

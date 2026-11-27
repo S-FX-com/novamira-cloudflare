@@ -13,42 +13,13 @@ import {
   field,
   technicalDetails,
   endpoint,
-  tabs,
-  filePath,
-  secretEditor,
   itemCount,
   confirmationCheckbox,
-  connectionStatus,
 } from "../dist/web/views/components.js";
 import { renderRestore } from "../dist/web/views/restore.js";
 import { renderBackupCreate } from "../dist/web/views/backup-create.js";
-import { renderSiteProfileRow } from "../dist/web/views/site-profiles.js";
 
-test("expired tokens show a saved connection, not a renewal or verification action", () => {
-  const markup = renderHtml(
-    renderSiteProfileRow({
-      name: "saved",
-      siteUrl: "https://example.com",
-      state: "unknown",
-      reason: "token_refresh_pending",
-      hint: "Saved connection",
-    }),
-  );
-  assert.match(markup, /Connection saved/);
-  assert.doesNotMatch(markup, /Renew access|Check connection/);
-});
-
-test("connection states are text and confirmations use an inline labelled checkbox", () => {
-  for (const state of [
-    "connected",
-    "not_configured",
-    "reconnect_required",
-    "unavailable",
-  ]) {
-    const markup = renderHtml(connectionStatus(state));
-    assert.match(markup, /class="connection-status"/);
-    assert.doesNotMatch(markup, /button|pill/);
-  }
+test("confirmations use an inline labelled checkbox", () => {
   const markup = renderHtml(
     confirmationCheckbox("Overwrite files", "restoreForm.allContent"),
   );
@@ -83,36 +54,6 @@ test("counts are quiet text rather than status pills", () => {
     renderHtml(itemCount(1, "site", "sites")),
     '<span class="ui-item-count">1 site</span>',
   );
-});
-
-test("settings components own navigation, path escaping and masked secret editing", () => {
-  const navigation = renderHtml(
-    tabs("Settings", [
-      { label: "General", href: url("/settings"), selected: true },
-      { label: "Pro", href: url("/settings", { tab: "pro" }), selected: false },
-    ]),
-  );
-  assert.equal(navigation.split('aria-current="page"').length - 1, 1);
-  assert.match(
-    renderHtml(filePath("/Users/<private>/config.json")),
-    /&lt;private&gt;/,
-  );
-  const editor = renderHtml(
-    secretEditor({
-      label: "Key",
-      placeholder: "Enter key",
-      help: "Local only",
-      last4: "1234",
-      value: "proForm.license",
-      busy: "proForm.busy",
-      save: getStream(url("/test"), { include: [] }),
-    }),
-  );
-  assert.match(editor, /placeholder="••••••••1234"/);
-  assert.ok(!editor.includes('value="••••••••1234"'));
-  assert.match(editor, /type="password"/);
-  assert.match(editor, /data-indicator/);
-  assert.ok(!editor.includes(">Remove</button>"));
 });
 
 test("shared components escape content and own consistent page/panel structure", () => {

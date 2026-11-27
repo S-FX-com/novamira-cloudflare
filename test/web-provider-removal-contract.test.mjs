@@ -5,39 +5,25 @@ import test from "node:test";
 import { createProviderRemoveHandler } from "../dist/web/handlers/providers.js";
 import { renderHtml } from "../dist/web/html.js";
 
-function fixture({ verified = true, changed = false, fail = false } = {}) {
+function fixture({ fail = false } = {}) {
   const calls = [];
-  const site = { name: "manual-original", siteUrl: "https://site.test" };
   const handler = createProviderRemoveHandler({
     token: "token",
     loadConfigView: async () => ({ profiles: [], pushes: [], version: "test" }),
     providers: {
       remove: async (name) => {
         calls.push(`hosting:${name}`);
+        if (fail) throw new Error("the configuration could not be written");
         return { name };
       },
     },
-    integration: {
-      listProfiles: async () => ({
-        cliAvailable: true,
-        profiles: changed
-          ? [{ ...site, siteUrl: "https://other.test" }]
-          : [site, { name: "unrelated", siteUrl: "https://unrelated.test" }],
-      }),
-      removeProfile: async (name) => {
-        calls.push(`site:${name}`);
-        return { kind: fail ? "failed" : "done" };
-      },
-    },
+    // Removing a hosting account touches hosting only: there is no inventory
+    // round and no site connection to ask about, so a call here is a bug.
     sites: {
-      list: async () => ({
-        groups: [{ profile: "hosting" }],
-        connections: {
-          cliAvailable: verified,
-          byKey: new Map([["env", { profiles: [site.name] }]]),
-        },
-        siteProfiles: { cliAvailable: verified, profiles: [site] },
-      }),
+      list: async () => {
+        calls.push("inventory");
+        throw new Error("removal must not list sites");
+      },
     },
   });
   const invoke = async (query) => {
@@ -56,49 +42,54 @@ function fixture({ verified = true, changed = false, fail = false } = {}) {
     });
     return markup;
   };
-  const review = async () => {
-    const markup = await invoke("profile=hosting");
+  const review = async (profile = "hosting") => {
+    const markup = await invoke(`profile=${profile}`);
     assert.deepEqual(calls, []);
     return { markup, id: markup.match(/confirmation=([a-f0-9-]+)/)?.[1] };
   };
   return { calls, invoke, review };
 }
 
-test("hosting removal previews linked sites and can preserve all site access", async () => {
+test("hosting removal is reviewed first and says that websites are not deleted", async () => {
   const f = fixture();
   const { markup, id } = await f.review();
-  assert.ok(markup.includes("manual-original"));
+  assert.ok(id, "the review mints a one-use confirmation");
   assert.ok(
     markup.includes("Your websites and installed plugins will not be deleted."),
   );
-  await f.invoke(`profile=hosting&confirmation=${id}&remove_sites=false`);
+  // The review is the whole first call: nothing is removed, nothing is listed.
+  assert.deepEqual(f.calls, []);
+  // The removed site-connection choice is not offered, and not accepted.
+  for (const gone of ["remove_sites", "linked sites", "this computer"])
+    assert.ok(!markup.includes(gone), gone);
+  await f.invoke(`profile=hosting&confirmation=${id}`);
   assert.deepEqual(f.calls, ["hosting:hosting"]);
 });
 
-test("confirmed removal removes only reviewed site connections before the account, once", async () => {
+test("a confirmation removes the account exactly once", async () => {
   const f = fixture();
   const { id } = await f.review();
-  const query = `profile=hosting&confirmation=${id}&remove_sites=true`;
+  const query = `profile=hosting&confirmation=${id}`;
   await f.invoke(query);
-  await f.invoke(query);
-  assert.deepEqual(f.calls, ["site:manual-original", "hosting:hosting"]);
+  const again = await f.invoke(query);
+  assert.deepEqual(f.calls, ["hosting:hosting"]);
+  assert.ok(again.length === 0 || !again.includes("removed."));
 });
 
-test("unverified or changed sites cannot be bulk removed", async () => {
-  for (const options of [{ verified: false }, { changed: true }]) {
-    const f = fixture(options);
-    const { id } = await f.review();
-    await f.invoke(`profile=hosting&confirmation=${id}&remove_sites=true`);
-    assert.deepEqual(f.calls, []);
-  }
+test("a confirmation cannot be replayed against another account", async () => {
+  const f = fixture();
+  const { id } = await f.review("hosting");
+  await f.invoke(`profile=other&confirmation=${id}`);
+  assert.deepEqual(f.calls, []);
+  // The mismatch burned it: even the right account needs a new review.
+  await f.invoke(`profile=hosting&confirmation=${id}`);
+  assert.deepEqual(f.calls, []);
 });
 
-test("a failed site removal keeps the hosting account", async () => {
+test("a failed removal reports the failure and is not retried", async () => {
   const f = fixture({ fail: true });
   const { id } = await f.review();
-  const markup = await f.invoke(
-    `profile=hosting&confirmation=${id}&remove_sites=true`,
-  );
-  assert.deepEqual(f.calls, ["site:manual-original"]);
-  assert.ok(markup.includes("The hosting account was kept"));
+  await f.invoke(`profile=hosting&confirmation=${id}`);
+  await f.invoke(`profile=hosting&confirmation=${id}`);
+  assert.deepEqual(f.calls, ["hosting:hosting"]);
 });

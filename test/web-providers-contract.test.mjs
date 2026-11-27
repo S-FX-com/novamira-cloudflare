@@ -151,30 +151,6 @@ async function fixture(options = {}) {
     },
     now: () => NOW,
     randomToken: () => TOKEN,
-    integration: {
-      // `/` asks the site CLI's listing once before showing first-run
-      // onboarding; this suite runs no site CLI and configures no site.
-      listProfiles: async () => ({ profiles: [] }),
-      connectionStates: async () => {
-        throw new Error("the providers page renders no connection state");
-      },
-      connect: async () => {
-        throw new Error("the providers page runs no site CLI");
-      },
-    },
-    doctor: async () => {
-      throw new Error("the providers page runs no doctor report");
-    },
-    updates: {
-      check: async () => {
-        throw new Error(
-          "the providers suite must not reach a package registry",
-        );
-      },
-      install: async () => {
-        throw new Error("the providers suite must not run a package manager");
-      },
-    },
     ...options.overrides,
   });
   servers.push(server);
@@ -287,16 +263,14 @@ test("1: only an empty root shows onboarding; Providers remains a section", asyn
   const { server } = await fixture();
   const markup = await page(server, "/");
   assert.ok(markup.includes('class="page onboarding"'));
-  assert.equal((markup.match(/class="onboard-card[ "]/g) ?? []).length, 2);
-  assert.ok(markup.includes("<h1>Add site</h1>"));
-  assert.ok(markup.includes("Then configure your AI client"));
+  // One way in: connect a hosting account. The site-by-URL card is gone.
+  assert.equal((markup.match(/class="onboard-card[ "]/g) ?? []).length, 1);
+  assert.ok(markup.includes("<h1>Add hosting account</h1>"));
+  assert.ok(markup.includes("Then set up Novamira on a site"));
   assert.ok(markup.includes("Connect a hosting account"));
-  assert.ok(markup.includes("<h2>Manually</h2>"));
-  assert.ok(
-    markup.indexOf("<h2>Manually</h2>") <
-      markup.indexOf("<h2>From a hosting account</h2>"),
-  );
-  assert.ok(markup.includes('href="/sites?new=cli"'));
+  assert.ok(markup.includes("<h2>From a hosting account</h2>"));
+  for (const manual of ["<h2>Manually</h2>", "new=cli", "Add site manually"])
+    assert.ok(!markup.includes(manual), manual);
   assert.ok(markup.includes('id="provider-flash"'));
   assert.ok(!markup.includes("nav-link active"));
   // The old credential-holding site form remains deleted.
@@ -309,39 +283,9 @@ test("1: only an empty root shows onboarding; Providers remains a section", asyn
   assert.ok(providers.includes("nav-link active"));
   assert.ok(!providers.includes('class="page onboarding"'));
 
-  const listing = {
-    profiles: [
-      {
-        name: "direct",
-        siteUrl: "https://direct.example.test",
-        origin: "https://direct.example.test",
-        state: "connected",
-      },
-    ],
-    checkedAt: NOW,
-    cliAvailable: true,
-  };
-  const snapshot = {
-    byKey: new Map(),
-    checkedAt: NOW,
-    cliAvailable: true,
-  };
-  const { server: withDirectSite } = await fixture({
-    overrides: {
-      integration: {
-        connectionStates: async () => snapshot,
-        siteInventory: async () => ({
-          connections: snapshot,
-          profiles: listing,
-        }),
-        listProfiles: async () => listing,
-        connect: async () => ({ kind: "connected" }),
-        logoutProfile: async () => ({ kind: "done" }),
-        removeProfile: async () => ({ kind: "done" }),
-      },
-    },
-  });
-  const populatedRoot = await page(withDirectSite, "/");
+  // Once a hosting account exists the root is the Sites inventory.
+  const { server: withAccount } = await fixture({ config: PROFILE_CONFIG });
+  const populatedRoot = await page(withAccount, "/");
   assert.ok(populatedRoot.includes("<h1>Sites</h1>"));
   assert.ok(!populatedRoot.includes('class="page onboarding"'));
 });
@@ -382,7 +326,7 @@ test("2: the form chooses a provider before requesting account details", async (
     ">Cancel</button>",
     'data-bind="providerForm.companyId"',
     'autocomplete="new-password"',
-    "Your hosting credentials are stored only on this computer.",
+    "Your hosting credentials are stored securely by Novamira HQ and are never shown again.",
   ])
     assert.ok(markup.includes(want), want);
   // Fields Go never had. `force` is set by Edit alone.
@@ -1049,7 +993,7 @@ test("10: remove deletes the profile, its secret and its check stamp", async () 
   const { recorder } = await sse(
     server,
     authorized(
-      `/_dashboard/providers/remove?profile=prod&confirmation=${confirmation}&remove_sites=false`,
+      `/_dashboard/providers/remove?profile=prod&confirmation=${confirmation}`,
       { body: JSON.stringify({ token: TOKEN }) },
     ),
   );

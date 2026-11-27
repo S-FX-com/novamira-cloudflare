@@ -196,25 +196,6 @@ async function fixture(options = {}) {
     },
     now: () => NOW,
     randomToken: () => TOKEN,
-    integration: {
-      connectionStates: async () => ({
-        byKey: new Map(),
-        checkedAt: NOW,
-        cliAvailable: true,
-      }),
-      connect: async () => ({ kind: "connected" }),
-    },
-    doctor: async () => {
-      throw new Error("the push pages run no doctor report");
-    },
-    updates: {
-      check: async () => {
-        throw new Error("the pushes suite must not reach a package registry");
-      },
-      install: async () => {
-        throw new Error("the pushes suite must not run a package manager");
-      },
-    },
   });
   servers.push(server);
   return { server, store, listCalls };

@@ -2,21 +2,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * The Sites page, `GET /_dashboard/sites` and `POST /_dashboard/connect`.
+ * The Sites page and `GET /_dashboard/sites`.
  *
  * This is the port of the sites half of Go's `server_test.go` — the toolbar, the
- * segmented control, the cache, the group and row markup, the push hint and
- * the setup CTA — re-expressed over the four-state `ConnectionResult` that
- * replaced Go's `site_profiles` hostname match, plus the assertions Go could not
- * make because it had no Connect action: that a failing login puts **no child
- * output** anywhere in the response, and that a malformed URL spawns nothing.
+ * cache, the group and row markup, the push hint and the Setup entry point —
+ * for a hosting-only inventory: HQ reports what the hosting providers say and
+ * holds no WordPress connection state, so there is no connection pill, no
+ * Connect button and no site-profile panel to test, and the assertions that
+ * matter are that none of them is rendered.
  *
  * Fully offline and socket-free. Pages come from `server.dispatch`; SSE handlers
  * run against a recording stream. Provider calls go to an injected registry
  * whose clients are local fakes and which counts its own invocations, so the
  * cache assertions are made against call counts rather than against timing, and
- * no provider endpoint is contacted, ever. The site CLI is an injected object;
- * nothing here spawns a process.
+ * no provider endpoint is contacted, ever. Nothing here spawns a process.
  */
 
 import assert from "node:assert/strict";
@@ -44,7 +43,6 @@ import { atomicWriteFile } from "../dist/config/atomic-write.js";
 import { ProfileLockManager } from "../dist/config/lock.js";
 import { platformPaths } from "../dist/config/paths.js";
 import { ConfigStore } from "../dist/config/profiles.js";
-import { SITE_CLI_INSTALL_HINT } from "../dist/connection-state.js";
 import { CliError } from "../dist/errors.js";
 import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import {
@@ -209,22 +207,6 @@ const WHM_SITES = [
 /* Fixture                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/**
- * A snapshot builder: every environment id in `states` gets that state, and
- * anything not listed is left out of the map (which the view reads as
- * `not_configured`).
- */
-function snapshotFor(queries, states, cliAvailable = true, profiles = {}) {
-  const byKey = new Map();
-  for (const query of queries) {
-    const envId = query.key.split("/").at(-1);
-    const state = states[envId];
-    if (state !== undefined)
-      byKey.set(query.key, { state, profiles: profiles[envId] ?? [] });
-  }
-  return { byKey, checkedAt: NOW, cliAvailable };
-}
-
 function deferred() {
   let resolve;
   const promise = new Promise((settle) => {
@@ -241,31 +223,6 @@ function serviceSite(label) {
     status: "live",
     primaryDomain: `${label.toLowerCase()}.example.com`,
     environments: [env("shared-env")],
-  };
-}
-
-function emptyInventory(profileName = undefined) {
-  return {
-    connections: {
-      byKey: new Map(),
-      checkedAt: NOW,
-      cliAvailable: true,
-    },
-    profiles: {
-      profiles:
-        profileName === undefined
-          ? []
-          : [
-              {
-                name: profileName,
-                siteUrl: `https://${profileName}.example.com`,
-                origin: `https://${profileName}.example.com`,
-                state: "connected",
-              },
-            ],
-      checkedAt: NOW,
-      cliAvailable: true,
-    },
   };
 }
 
@@ -321,14 +278,6 @@ async function fixture(options = {}) {
     env: environment,
   });
 
-  const connectCalls = [];
-  const renameCalls = [];
-  const inventoryCalls = [];
-  const listing = options.siteProfiles ?? {
-    profiles: [],
-    checkedAt: NOW,
-    cliAvailable: options.cliAvailable ?? true,
-  };
   const server = createDashboardServer({
     version: "0.1.0-test",
     paths,
@@ -343,59 +292,9 @@ async function fixture(options = {}) {
     },
     now: options.now ?? (() => NOW),
     randomToken: () => TOKEN,
-    integration: {
-      connectionStates: async (queries) =>
-        snapshotFor(
-          queries,
-          options.states ?? {},
-          options.cliAvailable ?? true,
-          options.profiles ?? {},
-        ),
-      siteInventory: async (queries) => {
-        inventoryCalls.push(queries);
-        return {
-          connections: snapshotFor(
-            queries,
-            options.states ?? {},
-            options.cliAvailable ?? true,
-            options.profiles ?? {},
-          ),
-          profiles: listing,
-        };
-      },
-      listProfiles: async () => listing,
-      connect: async (siteUrl, name) => {
-        connectCalls.push(name === undefined ? siteUrl : `${siteUrl} ${name}`);
-        return options.connect ?? { kind: "connected" };
-      },
-      logoutProfile: options.logoutProfile ?? (async () => ({ kind: "done" })),
-      renameProfile: async (name, newName) => {
-        renameCalls.push([name, newName]);
-        return options.rename ?? { kind: "done" };
-      },
-      removeProfile: async () => ({ kind: "done" }),
-    },
-    doctor: async () => {
-      throw new Error("the sites suite runs no doctor report");
-    },
-    updates: {
-      check: async () => {
-        throw new Error("the sites suite must not reach a package registry");
-      },
-      install: async () => {
-        throw new Error("the sites suite must not run a package manager");
-      },
-    },
   });
   servers.push(server);
-  return {
-    server,
-    store,
-    listCalls,
-    connectCalls,
-    renameCalls,
-    inventoryCalls,
-  };
+  return { server, store, listCalls };
 }
 
 function request(path, options = {}) {
@@ -491,8 +390,9 @@ test("1: the toolbar refreshes in background on mount and offers one Refresh act
     "Last updated: never",
     'class="spinner"',
     '<option value="__all__">All hosting accounts</option>',
-    '<option value="__manual__">Manually added sites</option>',
     ">prod (Kinsta)<",
+    // The one way to add anything is a hosting account.
+    'class="button primary" href="/hosting-accounts?new=host">Add hosting account</a>',
   ])
     assert.ok(markup.includes(want), want);
   assert.ok(markup.includes("data-init="));
@@ -504,6 +404,10 @@ test("1: the toolbar refreshes in background on mount and offers one Refresh act
     "Load Sites",
     "Include environments",
     "Add a site",
+    "Add site manually",
+    "Manually added sites",
+    "__manual__",
+    "new=cli",
     "site-name",
     "siteForm",
   ])
@@ -511,19 +415,19 @@ test("1: the toolbar refreshes in background on mount and offers one Refresh act
   assert.ok(!/application[-_ ]?password/i.test(markup));
 });
 
-test("2: status dropdown uses factual categories without counters", async () => {
+test("2: the toolbar has no connection filter: HQ holds no connection state", async () => {
   const { server } = await fixture();
   const markup = await page(server, "/sites");
-  for (const want of [
-    'class="sites-status-filter"',
-    'value="all"',
-    'value="saved"',
-    'value="missing"',
-    'value="attention"',
+  for (const gone of [
+    "sites-status-filter",
+    "<span>Connection</span>",
+    "All states",
+    "Connection saved",
+    "Needs attention",
+    "data-sf-count",
+    "seg-btn",
   ])
-    assert.ok(markup.includes(want), want);
-  assert.ok(!markup.includes("data-sf-count"));
-  assert.ok(!markup.includes('class="seg-btn'));
+    assert.ok(!markup.includes(gone), gone);
 });
 
 test("3: the search box is the selector sites-filter.js delegates on", async () => {
@@ -533,12 +437,9 @@ test("3: the search box is the selector sites-filter.js delegates on", async () 
   assert.ok(markup.includes('<div id="sites-result" class="results empty">'));
   assert.ok(markup.includes('<div id="sites-status" class="sites-status">'));
   assert.ok(!markup.includes('class="sites-filter-bar"'));
-  assert.ok(markup.includes("<span>Connection</span>"));
-  assert.ok(markup.includes('<option value="all">All states</option>'));
   const toolbar = markup.match(
     /<form class="toolbar sites-toolbar"[\s\S]*?<\/form>/,
   )?.[0];
-  assert.ok(toolbar?.includes('class="sites-status-filter"'));
   assert.ok(toolbar?.includes('class="show-hidden-sites"'));
   assert.ok(toolbar?.includes('<label class="search"><span>Search</span>'));
   assert.match(
@@ -599,15 +500,26 @@ test("5b: a provider mutation invalidates the cache, as Go's clearSitesCacheLock
   const { server, listCalls } = await fixture();
   await sse(server, sitesRequest());
   const before = listCalls.length;
-  await sse(
-    server,
-    authorized("/_dashboard/providers/remove?profile=plain", {
-      method: "POST",
-      body: JSON.stringify({ token: TOKEN }),
-    }),
-  );
+  const remove = (query) =>
+    sse(
+      server,
+      authorized(`/_dashboard/providers/remove?${query}`, {
+        method: "POST",
+        body: JSON.stringify({ token: TOKEN }),
+      }),
+    );
+  // The review lists nothing and invalidates nothing; the confirmed removal does.
+  const review = await remove("profile=plain");
+  assert.equal(listCalls.length, before, "the review made no provider call");
+  const id = review.recorder
+    .find("main")
+    .markup.match(/confirmation=([a-f0-9-]+)/)?.[1];
+  assert.ok(id);
   await sse(server, sitesRequest());
-  assert.ok(listCalls.length > before, "the cache was dropped");
+  assert.equal(listCalls.length, before, "the warm cache survived the review");
+  await remove(`profile=plain&confirmation=${id}`);
+  await sse(server, sitesRequest());
+  assert.ok(listCalls.length > before, "the removal dropped the cache");
 });
 
 test("5c: a failing provider is a group error, and the others still render", async () => {
@@ -631,7 +543,6 @@ test("5c: a failing provider is a group error, and the others still render", asy
 test("5c-2: one offline provider keeps its last sites while healthy providers refresh", async () => {
   let now = NOW;
   let round = 1;
-  const inventoryQueries = [];
   const service = createSitesService({
     store: {
       listHostingProfiles: async () => [
@@ -648,12 +559,6 @@ test("5c-2: one offline provider keeps its last sites while healthy providers re
           return [serviceSite(`${entry.name}-${round}`)];
         },
       }),
-    },
-    integration: {
-      siteInventory: async (queries) => {
-        inventoryQueries.push(queries);
-        return emptyInventory();
-      },
     },
     now: () => now,
   });
@@ -685,12 +590,6 @@ test("5c-2: one offline provider keeps its last sites while healthy providers re
     NOW,
     "the page timestamp does not claim the retained provider data is fresh",
   );
-  assert.ok(
-    inventoryQueries
-      .at(-1)
-      .some((query) => query.key === "plain/shared/shared-env"),
-    "CLI connection checks still include the retained environment",
-  );
   assert.equal(service.snapshot("__all__", true), refreshed);
 
   const markup = renderSitesResult({
@@ -703,9 +602,8 @@ test("5c-2: one offline provider keeps its last sites while healthy providers re
   assert.ok(markup.includes("prod-2"));
 });
 
-test("cached snapshots survive TTL without provider calls and connection checks are separate", async () => {
+test("cached snapshots survive TTL without provider calls", async () => {
   let calls = 0;
-  let checks = 0;
   let now = NOW;
   const service = createSitesService({
     store: {
@@ -721,28 +619,24 @@ test("cached snapshots survive TTL without provider calls and connection checks 
         },
       }),
     },
-    integration: {
-      siteInventory: async () => {
-        checks++;
-        return emptyInventory();
-      },
-    },
     now: () => now,
   });
+  // The service is provider-only: nothing in it can reach a site CLI.
+  assert.equal(service.verifyConnections, undefined);
+  assert.equal(service.refreshWarm, undefined);
   assert.equal(service.snapshot("__all__", true), undefined);
-  await service.verifyConnections("__all__", true);
-  assert.equal(calls, 0);
   await service.list({ profile: "__all__", includeEnvs: true, refresh: true });
   now += 600000;
-  const before = checks;
   assert.equal(
     service.snapshot("__all__", true).groups[0].sites[0].displayName,
     "Saved",
   );
-  assert.equal(checks, before);
-  await service.verifyConnections("__all__", true);
   assert.equal(calls, 1);
-  assert.equal(checks, before + 1);
+  assert.equal(
+    service.warm("__all__", true),
+    undefined,
+    "an expired inventory never serves the push pages",
+  );
   service.invalidate();
   assert.equal(service.snapshot("__all__", true), undefined);
 });
@@ -765,7 +659,6 @@ test("5d: invalidation supersedes an older in-flight provider load", async () =>
         },
       }),
     },
-    integration: { siteInventory: async () => emptyInventory() },
     now: () => NOW,
   });
   const request = {
@@ -803,46 +696,6 @@ test("5d: invalidation supersedes an older in-flight provider load", async () =>
   assert.equal(calls, 2, "the obsolete load did not repopulate the cache");
 });
 
-test("5e: invalidation discards a delayed warm CLI-profile refresh", async () => {
-  const delayedInventory = deferred();
-  let inventoryCalls = 0;
-  const service = createSitesService({
-    store: {
-      listHostingProfiles: async () => [
-        { name: "prod", profile: CONFIG.hostingProfiles.prod },
-      ],
-    },
-    hosting: {
-      clientFromEntry: async () => ({
-        listSites: async () => [serviceSite("Current")],
-      }),
-    },
-    integration: {
-      siteInventory: async () => {
-        inventoryCalls += 1;
-        return inventoryCalls === 1
-          ? emptyInventory()
-          : delayedInventory.promise;
-      },
-    },
-    now: () => NOW,
-  });
-  const request = {
-    profile: "__all__",
-    includeEnvs: true,
-    refresh: false,
-  };
-  await service.list(request);
-
-  const refresh = service.refreshWarm("__all__", true);
-  await Promise.resolve();
-  assert.equal(inventoryCalls, 2);
-  service.invalidate();
-  delayedInventory.resolve(emptyInventory("obsolete-profile"));
-  assert.equal(await refresh, undefined);
-  assert.equal(service.warm("__all__", true), undefined);
-});
-
 /* -------------------------------------------------------------------------- */
 /* 6-10: the result markup                                                    */
 /* -------------------------------------------------------------------------- */
@@ -873,96 +726,28 @@ test("6: a multi-environment site is a <details>, a single one a plain row", asy
   assert.ok(markup.includes('<span class="ui-item-count">3 sites</span>'));
 });
 
-test("7: every .site-row carries data-nm-state, and only the two frozen values", async () => {
-  const connected = await resultMarkup({
-    states: {
-      "env-a": "connected",
-      "env-b": "connected",
-      "env-c": "connected",
-      "env-p1": "connected",
-      "env-p2": "connected",
-    },
-  });
-  const values = [...connected.markup.matchAll(/data-nm-state="([^"]*)"/g)].map(
-    (match) => match[1],
-  );
-  assert.equal(values.length, 4, "one per site row");
-  for (const value of values)
-    assert.ok(["installed", "install"].includes(value), value);
-  // s1, s2 and p1 are fully connected; s3 has no environment at all.
-  assert.deepEqual(values.filter((value) => value === "installed").length, 3);
-  assert.deepEqual(values.filter((value) => value === "install").length, 1);
-
-  // One environment short of connected demotes the whole row.
-  const partial = await resultMarkup({
-    states: { "env-a": "connected", "env-c": "connected" },
-  });
-  const partialValues = [
-    ...partial.markup.matchAll(/data-nm-state="([^"]*)"/g),
-  ].map((match) => match[1]);
-  assert.deepEqual(partialValues.filter((v) => v === "installed").length, 1);
-});
-
-test("saved but unavailable connections are not classified as needing attention", async () => {
-  const { markup } = await resultMarkup({
-    states: { "env-a": "unavailable", "env-b": "unavailable" },
-    profiles: { "env-a": ["saved-profile"] },
-  });
-  assert.ok(markup.includes('data-connection-filter="saved unknown"'));
-  assert.ok(!markup.includes('data-connection-filter="attention"'));
-});
-
-test("8: the four connection states render their documented pill and actions", async () => {
-  const { markup } = await resultMarkup({
-    states: {
-      "env-a": "connected",
-      "env-b": "reconnect_required",
-      "env-c": "not_configured",
-      "env-p1": "unavailable",
-    },
-  });
-  assert.ok(markup.includes('data-connection-filter="saved attention"'));
-  assert.ok(markup.includes('data-connection-filter="missing"'));
-  assert.ok(markup.includes('data-connection-filter="unknown"'));
-  assert.ok(
-    markup.includes('<span class="connection-status">Connected</span>'),
-  );
-  assert.ok(
-    markup.includes(
-      '<span class="connection-status">Access renewal required</span>',
-    ),
-  );
-  assert.ok(!markup.includes('<span class="pill">Not connected</span>'));
-  assert.ok(markup.includes(">Connect</span>"));
-  assert.ok(markup.includes(">Connection not verified</span>"));
-  assert.ok(
-    markup.includes(
-      "novamira-hq site-cli auth login https://env-c.example.com",
-    ),
-  );
-  assert.ok(markup.includes("/_dashboard/connect?url="));
-  // `connected` offers nothing; the Setup CTA belongs to the two unconnected
-  // states only.
-  assert.ok(
-    !markup.includes(
-      "novamira-hq site-cli auth login https://env-a.example.com",
-    ),
-  );
-
-  // With the site CLI absent every cell is Unknown, every Connect is disabled,
-  // and the install hint is the only sentence on the page.
-  const absent = await resultMarkup({
-    cliAvailable: false,
-    states: { "env-a": "connected" },
-  });
-  assert.ok(!absent.markup.includes('class="connection-status">Connected'));
-  assert.equal(
-    absent.markup.split(">Connection not verified</span>").length - 1,
-    5,
-    "one per environment",
-  );
-  assert.ok(absent.markup.includes(SITE_CLI_INSTALL_HINT));
-  assert.equal(absent.markup.split(">Check connection</span>").length - 1, 5);
+test("7: no row or environment carries a connection state, attribute or action", async () => {
+  const { markup } = await resultMarkup();
+  for (const gone of [
+    "data-nm-state",
+    "data-connection-filter",
+    "connection-status",
+    "Connection not verified",
+    "Not connected",
+    "Check connection",
+    "Access renewal required",
+    ">Connect</",
+    "/_dashboard/connect",
+    "site-profiles",
+    "site-cli",
+    "novamira auth login",
+    "cli-sites",
+    "Manually added sites",
+    "Disconnect",
+  ])
+    assert.ok(!markup.includes(gone), gone);
+  // What stays is the inventory itself.
+  assert.equal(markup.split("data-hosting-site-key=").length - 1, 4);
 });
 
 test("9: Push from here appears on each environment of a push-capable multi-env site", async () => {
@@ -982,46 +767,68 @@ test("9: Push from here appears on each environment of a push-capable multi-env 
   assert.equal(markup.split(">Configure push…</a>").length - 1, 2);
 });
 
-test("10: supported hosting rows have one connect action with inspection context", async () => {
+/** The `Set up Novamira…` links in a rendered inventory, as parsed URLs. */
+function setupLinks(markup) {
+  return [
+    ...markup.matchAll(
+      /class="profile-menu-action" href="(\/novamira-setup\?[^"]*)"/g,
+    ),
+  ].map(
+    (match) => new URL(match[1].replaceAll("&amp;", "&"), "http://hq.test"),
+  );
+}
+
+test("10: supported hosting rows open Setup with their hosting target", async () => {
   const { markup } = await resultMarkup();
-  const links = [
-    ...markup.matchAll(/class="button link setup-cta" href="([^"]*)"/g),
-  ].map((match) => match[1]);
-  assert.equal(links.length, 0);
-  assert.equal((markup.match(/>Connect<\/(?:button|span)>/g) ?? []).length, 5);
-  assert.ok(!markup.includes('data-indicator="cliSites.loading"'));
-  const indicators = [
-    ...markup.matchAll(/data-indicator="(connecting_[^"]+)"/g),
-  ].map((match) => match[1]);
-  assert.ok(indicators.length > 1);
-  assert.equal(new Set(indicators).size, indicators.length);
-  assert.match(markup, /Connecting…/);
-  assert.equal(markup.split("hosting_profile=prod").length - 1, 3);
-  assert.ok(!markup.includes("hosting_profile=plain"));
+  const links = setupLinks(markup);
+  // Kinsta offers Setup on its three environments; Pantheon cannot be set up.
+  assert.equal(links.length, 3);
+  assert.equal(markup.split(">Set up Novamira…</a>").length - 1, 3);
+  for (const link of links) {
+    assert.equal(link.pathname, "/novamira-setup");
+    assert.equal(link.searchParams.get("profile"), "prod");
+    assert.match(link.searchParams.get("env"), /^env-[abc]$/);
+    assert.ok(link.searchParams.get("site"));
+    assert.ok(link.searchParams.get("envname"));
+  }
+  const first = links.find((link) => link.searchParams.get("env") === "env-a");
+  assert.equal(first.searchParams.get("site"), "Multi Site");
+  assert.equal(first.searchParams.get("envname"), "env-a display");
+  assert.ok(!markup.includes("profile=plain&amp;env="), "no Setup on Pantheon");
   assert.ok(!markup.includes("Install / check Novamira"));
   assert.ok(!markup.includes("Fix set up"));
   assert.ok(!markup.includes("connected-directly"));
 });
 
-test("a cPanel site offers Connect with its hosting target for Setup, Create backup, and no Restore", async () => {
+test("the Set up Novamira link is the entry to the Setup page for that target", async () => {
+  const { markup, server } = await resultMarkup();
+  const link = setupLinks(markup).find(
+    (candidate) => candidate.searchParams.get("env") === "env-c",
+  );
+  const setup = await page(server, link.pathname + link.search);
+  assert.ok(setup.includes("Novamira setup"));
+  assert.ok(setup.includes("Single Site"));
+  assert.ok(setup.includes("env-c display"));
+  // Setup starts a provider job; it is never reached through a connection form.
+  assert.ok(setup.includes("/_dashboard/setup/start"));
+  assert.ok(!setup.includes("/_dashboard/connect"));
+});
+
+test("a cPanel site offers Set up Novamira with its hosting target, Create backup, and no Restore", async () => {
   const { markup, listCalls } = await resultMarkup({
     config: CPANEL_CONFIG,
-    states: { "domain:wp.example.test": "not_configured" },
   });
   assert.deepEqual(
     listCalls.map(({ provider }) => provider),
     ["cpanel"],
   );
-  // Setup is reached through Connect: the hosting profile and the cPanel
-  // environment id travel with it, exactly as for the other setup providers.
-  const connect =
-    /<button[^>]*title="Check Novamira, then authorize[^>]*>/.exec(markup);
-  assert.ok(connect, "the Connect button");
-  const target = decodeURIComponent(connect[0]);
-  assert.ok(target.includes("hosting_profile=cp"), target);
-  assert.ok(target.includes("env=domain:wp.example.test"), target);
-  assert.ok(target.includes("url=https://wp.example.test"), target);
-  assert.doesNotMatch(connect[0], / disabled[ >]/);
+  // The hosting profile and the cPanel environment id travel with the link,
+  // exactly as for the other setup providers.
+  const [setup, ...others] = setupLinks(markup);
+  assert.equal(others.length, 0);
+  assert.equal(setup.searchParams.get("profile"), "cp");
+  assert.equal(setup.searchParams.get("env"), "domain:wp.example.test");
+  assert.equal(setup.searchParams.get("site"), "wp.example.test");
 
   const actions = [
     ...markup.matchAll(/class="profile-menu-action" href="([^"]*)"/g),
@@ -1038,23 +845,18 @@ test("a cPanel site offers Connect with its hosting target for Setup, Create bac
   assert.ok(!actions.some((href) => href.startsWith("/backup-restore")));
 });
 
-test("a WHM site offers Connect with its hosting target for Setup, Create backup, and no Restore", async () => {
+test("a WHM site offers Set up Novamira with its hosting target, Create backup, and no Restore", async () => {
   const { markup, listCalls } = await resultMarkup({
     config: WHM_CONFIG,
-    states: { "wptest:wp.example.test": "not_configured" },
   });
   assert.deepEqual(
     listCalls.map(({ provider }) => provider),
     ["whm"],
   );
-  // Setup is reached through Connect with the WHM environment id.
-  const connect =
-    /<button[^>]*title="Check Novamira, then authorize[^>]*>/.exec(markup);
-  assert.ok(connect, "the Connect button");
-  const target = decodeURIComponent(connect[0]);
-  assert.ok(target.includes("hosting_profile=srv"), target);
-  assert.ok(target.includes("env=wptest:wp.example.test"), target);
-  assert.doesNotMatch(connect[0], / disabled[ >]/);
+  const [setup, ...others] = setupLinks(markup);
+  assert.equal(others.length, 0);
+  assert.equal(setup.searchParams.get("profile"), "srv");
+  assert.equal(setup.searchParams.get("env"), "wptest:wp.example.test");
   const actions = [
     ...markup.matchAll(/class="profile-menu-action" href="([^"]*)"/g),
   ].map((match) => match[1]);
@@ -1069,618 +871,19 @@ test("a WHM site offers Connect with its hosting target for Setup, Create backup
   assert.ok(!actions.some((href) => href.startsWith("/backup-restore")));
 });
 
-/* -------------------------------------------------------------------------- */
-/* 11-13: connect                                                             */
-/* -------------------------------------------------------------------------- */
-
-function connectRequest(query) {
-  return authorized(`/_dashboard/connect?${query}`, {
-    method: "POST",
-    body: JSON.stringify({ token: TOKEN }),
-  });
-}
-
-test("11: a successful connect repaints the sites fragments and calls no provider", async () => {
-  const { server, listCalls, connectCalls } = await fixture({
-    states: { "env-a": "connected" },
-  });
-  await sse(server, sitesRequest());
-  const before = listCalls.length;
-
-  const { recorder } = await sse(
-    server,
-    connectRequest(
-      "url=https%3A%2F%2Fenv-a.example.com&profile=__all__&include_envs=true",
-    ),
-  );
-  assert.deepEqual(connectCalls, ["https://env-a.example.com"]);
-  assert.equal(listCalls.length, before, "the warm cache answered");
-  assert.deepEqual(recorder.order, [
-    "sites-status/inner",
-    "sites-result/outer",
-    "toast/outer",
-  ]);
-  assert.ok(
-    recorder
-      .find("toast")
-      .markup.includes("Authorization completed. https://env-a.example.com"),
-  );
-  assert.ok(
-    !recorder
-      .find("sites-result")
-      .markup.includes("Authorization completed. https://env-a.example.com"),
-  );
-});
-
-test("12: a failing connect patches only the toast, with a fixed hint and no child output", async () => {
-  const { server, connectCalls } = await fixture({
-    connect: { kind: "failed", reason: "cli_absent" },
-  });
-  const { recorder } = await sse(
-    server,
-    connectRequest("url=https%3A%2F%2Fenv-a.example.com&profile=__all__"),
-  );
-  assert.deepEqual(connectCalls, ["https://env-a.example.com"]);
-  assert.deepEqual(recorder.order, ["toast/outer"]);
-  const toast = recorder.find("toast").markup;
-  assert.ok(toast.includes("danger"));
-  assert.ok(toast.includes(SITE_CLI_INSTALL_HINT));
-  // The outcome union has nowhere to put child text, so none can appear.
-  for (const leak of ["stderr", "exit", "ENOENT", "spawn"])
-    assert.ok(!recorder.body.includes(leak), leak);
-});
-
-test("13: a malformed or insecure ?url= spawns nothing", async () => {
-  for (const raw of [
-    "",
-    "http%3A%2F%2Fexample.com",
-    "https%3A%2F%2Fadmin%3Apw%40example.com",
-    "https%3A%2F%2Fexample.com%2F%3Fa%3D1",
-    "ftp%3A%2F%2Fexample.com",
-  ]) {
-    const { server, connectCalls } = await fixture();
-    const { recorder } = await sse(server, connectRequest(`url=${raw}`));
-    assert.deepEqual(connectCalls, [], raw);
-    assert.deepEqual(recorder.order, ["toast/outer"], raw);
-    assert.ok(recorder.find("toast").markup.includes("danger"), raw);
-    // A rejected URL is never echoed with its userinfo.
-    assert.ok(!recorder.body.includes("admin:pw"), raw);
-  }
-});
-
-test("14: a connect whose cache entry has expired says so with the toast alone", async () => {
+test("15: the inventory route refuses a missing or wrong token", async () => {
   const { server, listCalls } = await fixture();
-  const { recorder } = await sse(
-    server,
-    connectRequest("url=https%3A%2F%2Fenv-a.example.com&profile=__all__"),
-  );
-  assert.deepEqual(recorder.order, ["toast/outer"]);
-  assert.ok(recorder.find("toast").markup.includes("Authorization completed."));
-  assert.equal(listCalls.length, 0, "connect never lists sites");
-});
-
-test("14b: connecting a hosting site that is already connected names the kept connection", async () => {
-  const { server } = await fixture({
-    connect: { kind: "connected", existingProfile: "manual-prod" },
-  });
-  const { recorder } = await sse(
-    server,
-    connectRequest("url=https%3A%2F%2Fenv-a.example.com&profile=__all__"),
-  );
-  const toast = recorder.find("toast").markup;
-  assert.ok(toast.includes("already connected as manual-prod"));
-  assert.ok(!toast.includes("Authorization completed."));
-});
-
-test("15: both routes refuse a missing or wrong token", async () => {
-  const { server, connectCalls, listCalls } = await fixture();
-  for (const [method, path] of [
-    ["GET", "/_dashboard/sites?include_envs=true"],
-    ["POST", "/_dashboard/connect?url=https%3A%2F%2Fexample.com"],
-  ]) {
-    for (const headers of [{}, { [TOKEN_HEADER]: "0".repeat(64) }]) {
-      const response = await server.dispatch(
-        request(path, { method, headers, body: "{}" }),
-      );
-      assert.equal(response.status, 403, `${path} ${JSON.stringify(headers)}`);
-      assert.equal(response.envelope.error.code, "usage_error");
-    }
+  for (const headers of [{}, { [TOKEN_HEADER]: "0".repeat(64) }]) {
+    const response = await server.dispatch(
+      request("/_dashboard/sites?include_envs=true", { headers, body: "{}" }),
+    );
+    assert.equal(response.status, 403, JSON.stringify(headers));
+    assert.equal(response.envelope.error.code, "usage_error");
   }
-  assert.deepEqual(connectCalls, []);
   assert.equal(listCalls.length, 0);
 });
 
-test("16: matched CLI profiles stay in the hosting row and CLI-only sites are separate", async () => {
-  const siteProfiles = {
-    profiles: [
-      {
-        name: "prod",
-        siteUrl: "https://env-a.example.com",
-        origin: "https://env-a.example.com",
-        state: "connected",
-      },
-      ...["staging", "staging-2"].map((name) => ({
-        name,
-        siteUrl: "https://env-c.example.com",
-        origin: "https://env-c.example.com",
-        state: "reconnect_required",
-      })),
-    ],
-    checkedAt: NOW,
-    cliAvailable: true,
-  };
-  const { server } = await fixture({
-    states: { "env-a": "connected", "env-c": "reconnect_required" },
-    profiles: { "env-a": ["prod"], "env-c": ["staging", "staging-2"] },
-    siteProfiles,
-  });
-  const recorder = fakeSseStream();
-  const response = await server.dispatch(
-    authorized("/_dashboard/sites?include_envs=true"),
-  );
-  await response.run(recorder.stream);
-  const markup = recorder.find("sites-result").markup;
-
-  // `ConnectionResult.profiles` has carried these names since 6a and no view
-  // rendered one until now: the cell said "Connected" without saying what was
-  // connected, which left two site listings with no visible relation.
-  assert.ok(
-    !markup.includes('<span class="cli-profile-actions"><strong>prod</strong>'),
-  );
-  // Hosting owns the display; duplicate CLI profiles do not duplicate actions.
-  assert.ok(!markup.includes("<strong>staging</strong>"));
-  assert.ok(!markup.includes("name=staging-2"));
-  assert.ok(
-    markup.includes("/_dashboard/connect?url=https%3A%2F%2Fenv-c.example.com"),
-  );
-  assert.ok(markup.includes("name=staging"));
-  assert.ok(markup.includes("hosting_profile=prod"));
-  assert.ok(markup.includes("env=env-c"));
-  assert.ok(markup.includes(">Disconnect</button>"));
-  assert.ok(
-    markup.includes(
-      '<details class="profile-rename"><summary class="button tiny quiet profile-menu-action">Rename</summary>',
-    ),
-  );
-  assert.ok(markup.includes(">Save name</button>"));
-  assert.ok(markup.includes("novamira sites rename prod &lt;new-name&gt;"));
-  assert.ok(
-    !markup.includes(">Remove from list</button>"),
-    "matched hosting profiles are not removable from inventory",
-  );
-  assert.ok(markup.includes(">Hide from list</button>"));
-
-  // A cell with no match renders no link — `not_configured` has no profile by
-  // definition, and inventing one would be worse than saying nothing.
-  const { server: bare } = await fixture({ states: { "env-a": "connected" } });
-  const cold = fakeSseStream();
-  const plain = await bare.dispatch(
-    authorized("/_dashboard/sites?include_envs=true"),
-  );
-  await plain.run(cold.stream);
-  assert.ok(!cold.find("sites-result").markup.includes("/site-profiles"));
-  assert.equal(
-    (markup.match(/class="profile-menu"/g) ?? []).length,
-    (cold.find("sites-result").markup.match(/class="profile-menu"/g) ?? [])
-      .length,
-    "matched profiles share the hosting menu instead of adding another ellipsis",
-  );
-});
-
-test("an environment matches WordPress only by its own address, never its site's", async () => {
-  // Kinsta and WP Engine report the first environment's domain as the site
-  // domain, and Plesk reports the hosting container: matching either would
-  // let one connected install lend its status and actions to another.
-  const { server, inventoryCalls } = await fixture({
-    kinstaSites: [
-      {
-        id: "k1",
-        name: "k1",
-        displayName: "Kinsta",
-        status: "live",
-        primaryDomain: "staging.example.com",
-        environments: [
-          env("staging", { primaryDomain: "staging.example.com" }),
-          env("live", { primaryDomain: "https://www.example.com" }),
-          env("bare", { primaryDomain: "  " }),
-          env("unset", { primaryDomain: undefined }),
-        ],
-      },
-    ],
-  });
-  const response = await server.dispatch(
-    authorized("/_dashboard/sites?include_envs=true"),
-  );
-  await response.run(fakeSseStream().stream);
-  const origins = Object.fromEntries(
-    inventoryCalls
-      .flat()
-      .filter(({ key }) => key.startsWith("prod/k1/"))
-      .map(({ key, origins }) => [key, origins]),
-  );
-  assert.deepEqual(origins, {
-    "prod/k1/staging": ["staging.example.com"],
-    "prod/k1/live": ["https://www.example.com"],
-    // Without an address of its own, an environment falls back to the site's.
-    "prod/k1/bare": ["staging.example.com"],
-    "prod/k1/unset": ["staging.example.com"],
-  });
-});
-
-test("hosting actions prefer an authorized duplicate and explicitly target its name", async () => {
-  for (const names of [
-    ["a-expired", "z-authorized"],
-    ["z-authorized", "a-expired"],
-  ]) {
-    const { server } = await fixture({
-      states: { "env-a": "connected" },
-      profiles: { "env-a": names },
-      siteProfiles: {
-        profiles: names.map((name) => ({
-          name,
-          siteUrl: "https://env-a.example.com",
-          origin: "https://env-a.example.com",
-          state: name === "z-authorized" ? "connected" : "reconnect_required",
-        })),
-        checkedAt: NOW,
-        cliAvailable: true,
-      },
-    });
-    const recorder = fakeSseStream();
-    const response = await server.dispatch(
-      authorized("/_dashboard/sites?include_envs=true"),
-    );
-    await response.run(recorder.stream);
-    const markup = recorder.find("sites-result").markup;
-    assert.ok(!markup.includes("name=a-expired"));
-    assert.ok(markup.includes("z-authorized"));
-    assert.ok(!markup.includes("Manually added sites"));
-  }
-});
-
-test("site source filter hides manual sites for hosting and excludes matched sites in manual-only mode", async () => {
-  const { server } = await fixture({
-    states: { "env-a": "connected" },
-    profiles: { "env-a": ["matched"] },
-    siteProfiles: {
-      profiles: [
-        {
-          name: "matched",
-          siteUrl: "https://env-a.example.com",
-          origin: "https://env-a.example.com",
-          state: "connected",
-        },
-        {
-          name: "manual-only",
-          siteUrl: "https://manual-only.example.com",
-          origin: "https://manual-only.example.com",
-          state: "connected",
-        },
-      ],
-      checkedAt: NOW,
-      cliAvailable: true,
-    },
-  });
-  for (const profile of ["prod", "__manual__", "__all__"]) {
-    const recorder = fakeSseStream();
-    const response = await server.dispatch(
-      authorized(`/_dashboard/sites?include_envs=true&profile=${profile}`),
-    );
-    await response.run(recorder.stream);
-    const markup = recorder.find("sites-result").markup;
-    assert.equal(
-      markup.includes("manual-only.example.com"),
-      profile !== "prod",
-    );
-    assert.equal(
-      markup.includes("env-a.example.com"),
-      profile !== "__manual__",
-    );
-    assert.equal(
-      markup.includes("Hosting account ·"),
-      profile !== "__manual__",
-    );
-  }
-});
-
-test("hide confirmation disconnect returns JSON only after success and requires the mutation token", async () => {
-  const calls = [];
-  const { server } = await fixture({
-    logoutProfile: async (name) => {
-      calls.push(name);
-      return name === "failed"
-        ? { kind: "failed", reason: "cli_timeout" }
-        : { kind: "done" };
-    },
-  });
-  const path = "/_dashboard/site-profiles/logout?response=json&name=chosen";
-  assert.equal(
-    (await server.dispatch(request(path, { method: "POST", body: "{}" })))
-      .status,
-    403,
-  );
-  assert.deepEqual(calls, []);
-  const success = await server.dispatch(
-    authorized(path, { method: "POST", body: "{}" }),
-  );
-  assert.equal(success.kind, "json");
-  assert.deepEqual(success.envelope.data, { disconnected: true });
-  assert.deepEqual(calls, ["chosen"]);
-  const failed = await server.dispatch(
-    authorized(path.replace("chosen", "failed"), {
-      method: "POST",
-      body: "{}",
-    }),
-  );
-  assert.equal(failed.envelope.ok, false);
-  const invalid = await server.dispatch(
-    authorized(path.replace("chosen", "--bad"), { method: "POST", body: "{}" }),
-  );
-  assert.equal(invalid.envelope.ok, false);
-  assert.deepEqual(calls, ["chosen", "failed"]);
-});
-
-test("18: the unified list renders unmatched CLI profiles as an inventory group", async () => {
-  const siteProfiles = {
-    profiles: [
-      {
-        name: "cli-prod",
-        siteUrl: "https://env-a.example.com",
-        origin: "https://env-a.example.com",
-        state: "connected",
-      },
-      {
-        name: "direct",
-        siteUrl: "https://direct.example.com",
-        origin: "https://direct.example.com",
-        state: "reconnect_required",
-      },
-    ],
-    checkedAt: NOW,
-    cliAvailable: true,
-  };
-  const { markup } = await resultMarkup({
-    states: { "env-a": "connected" },
-    profiles: { "env-a": ["cli-prod"] },
-    siteProfiles,
-  });
-  assert.ok(markup.includes('<section class="provider-sites cli-sites">'));
-  assert.ok(
-    markup.includes('class="inventory-group" open id="inventory-manual"'),
-  );
-  const groupIds = [
-    ...markup.matchAll(/<details class="inventory-group" open id="([^"]+)"/g),
-  ].map((match) => match[1]);
-  assert.ok(groupIds.length > 1);
-  assert.equal(new Set(groupIds).size, groupIds.length);
-  assert.ok(
-    !markup.includes('class="inventory-group" name='),
-    "groups collapse independently, not as an exclusive accordion",
-  );
-  assert.ok(markup.includes("<h2>Manually added sites</h2>"));
-  assert.ok(
-    markup.indexOf("<h2>Manually added sites</h2>") <
-      markup.indexOf("<p>Hosting account · "),
-  );
-  assert.ok(
-    markup.includes(
-      'class="inventory-group-heading"><h2>Manually added sites</h2>',
-    ),
-  );
-  assert.ok(markup.includes("<p>Hosting account · "));
-  assert.ok(!markup.includes('class="hosting-account-heading"'));
-  assert.ok(markup.includes("Sites not linked to a hosting account."));
-  assert.ok(markup.includes("direct.example.com"));
-  assert.ok(
-    markup.includes(
-      'data-nm-state="install"><strong class="cli-site-name">direct</strong>',
-    ),
-  );
-  assert.ok(!markup.includes("Reconnect required"));
-  assert.ok(markup.includes("name=direct"));
-  assert.equal(markup.split(">cli-prod<").length - 1, 0);
-});
-
-test("19: adding a CLI site sends the optional custom name", async () => {
-  const { server, connectCalls } = await fixture();
-  const { recorder } = await sse(
-    server,
-    authorized("/_dashboard/site-profiles/connect?unified=true", {
-      method: "POST",
-      body: JSON.stringify({
-        cliSites: { url: "https://example.com", name: "my-site" },
-        sites: { profile: "__all__", includeEnvs: true },
-      }),
-    }),
-  );
-  assert.deepEqual(connectCalls, ["https://example.com my-site"]);
-  assert.deepEqual(recorder.order, [
-    "toast/outer",
-    "main/outer",
-    "nav/outer",
-    "toast/outer",
-  ]);
-  assert.deepEqual(recorder.signals, [
-    { cliSites: { open: false, url: "", name: "", loading: false } },
-  ]);
-  const main = recorder.find("main").markup;
-  assert.ok(main.includes("Site connected"));
-  assert.ok(main.includes("my-site"));
-  assert.ok(main.includes("https://example.com"));
-  assert.ok(main.includes('href="/sites">Open Sites</a>'));
-  assert.ok(main.includes('href="/sites?new=cli">Connect another site</a>'));
-  assert.ok(!recorder.find("toast").markup.includes("Connected."));
-});
-
-test("adding a CLI site accepts a bare domain and connects over https", async () => {
-  const { server, connectCalls } = await fixture();
-  await sse(
-    server,
-    authorized("/_dashboard/site-profiles/connect?unified=true", {
-      method: "POST",
-      body: JSON.stringify({ cliSites: { url: "  shop.example.org  " } }),
-    }),
-  );
-  assert.deepEqual(connectCalls, ["https://shop.example.org"]);
-});
-
-test("a completed CLI login shows success without refreshing every site status", async () => {
-  const { server, connectCalls, inventoryCalls, listCalls } = await fixture();
-  await sse(server, sitesRequest());
-  const beforeInventory = inventoryCalls.length;
-  const beforeProviders = listCalls.length;
-
-  const { recorder } = await sse(
-    server,
-    authorized("/_dashboard/site-profiles/connect?unified=true", {
-      method: "POST",
-      body: JSON.stringify({ cliSites: { url: "https://example.com" } }),
-    }),
-  );
-  assert.deepEqual(connectCalls, ["https://example.com"]);
-  assert.ok(recorder.find("main").markup.includes("Site connected"));
-  assert.equal(inventoryCalls.length, beforeInventory);
-  assert.equal(listCalls.length, beforeProviders);
-
-  await sse(server, sitesRequest());
-  assert.equal(inventoryCalls.length, beforeInventory + 1);
-  assert.equal(
-    listCalls.length,
-    beforeProviders,
-    "the hosting cache stays warm",
-  );
-});
-
-test("a CLI profile on a site without a compatible Novamira setup is explicit", async () => {
-  const siteProfiles = {
-    profiles: [
-      {
-        name: "not-ready",
-        siteUrl: "https://direct.example.com",
-        origin: "https://direct.example.com",
-        state: "unknown",
-        reason: "site_incompatible",
-      },
-    ],
-    checkedAt: NOW,
-    cliAvailable: true,
-  };
-  const { markup } = await resultMarkup({ siteProfiles });
-  assert.ok(markup.includes("Connection not verified"));
-  assert.ok(markup.includes("plugin may be missing"));
-  assert.ok(markup.includes(">Check connection</span>"));
-  assert.ok(!markup.includes(">Renew access</span>"));
-  assert.ok(!markup.includes('class="status-action'));
-  assert.ok(!markup.includes(">Unknown</span>"));
-});
-
-test("reconnecting a site that is already connected says so instead of adding it twice", async () => {
-  const { renderSiteConnectSuccess } =
-    await import("../dist/web/views/site-profiles.js");
-  const reused = renderSiteConnectSuccess({
-    siteUrl: "https://example.com",
-    profileName: "prod",
-    alreadyConnected: true,
-  }).markup;
-  assert.ok(reused.includes("Site already connected"));
-  assert.ok(reused.includes("already connected as <strong>prod</strong>"));
-  const fresh = renderSiteConnectSuccess({
-    siteUrl: "https://example.com",
-  }).markup;
-  assert.ok(fresh.includes(">Site connected<"));
-  assert.ok(!fresh.includes("already connected"));
-});
-
-test("the not-ready hint names Setup Novamira only where Setup is offered", async () => {
-  const { unavailableHint } = await import("../dist/connection-state.js");
-  const { connectionView } = await import("../dist/web/views/types.js");
-  const result = {
-    state: "unavailable",
-    profiles: [],
-    reason: "site_incompatible",
-  };
-  for (const hint of [
-    unavailableHint("site_incompatible"),
-    connectionView(result, true).hint,
-    connectionView(result, true, false).hint,
-  ]) {
-    assert.ok(hint.includes("Is Novamira installed and active?"));
-    assert.ok(!hint.includes("Setup"), hint);
-  }
-  for (const hint of [
-    unavailableHint("site_incompatible", { setupAvailable: true }),
-    connectionView(result, true, true).hint,
-  ])
-    assert.ok(hint.includes("Use Setup Novamira"), hint);
-  assert.ok(
-    unavailableHint("site_unreachable").includes(
-      "Is Novamira installed and active?",
-    ),
-  );
-});
-
-test("20: renaming a CLI site posts the new name and uses only warm hosting inventory", async () => {
-  const siteProfiles = {
-    profiles: [
-      {
-        name: "prod",
-        siteUrl: "https://env-a.example.com",
-        origin: "https://env-a.example.com",
-        state: "connected",
-      },
-    ],
-    checkedAt: NOW,
-    cliAvailable: true,
-  };
-  const { server, listCalls, renameCalls } = await fixture({
-    states: { "env-a": "connected" },
-    profiles: { "env-a": ["prod"] },
-    siteProfiles,
-  });
-  await sse(server, sitesRequest());
-  const before = listCalls.length;
-  const renameSignal = "rename_" + Buffer.from("prod").toString("hex");
-
-  const { recorder } = await sse(
-    server,
-    authorized(
-      "/_dashboard/site-profiles/rename?name=prod&profile=__all__&include_envs=true&unified=true",
-      {
-        method: "POST",
-        body: JSON.stringify({ [renameSignal]: " production " }),
-      },
-    ),
-  );
-  assert.deepEqual(renameCalls, [["prod", "production"]]);
-  assert.equal(listCalls.length, before, "rename uses the warm provider cache");
-  assert.deepEqual(recorder.order, [
-    "sites-status/inner",
-    "sites-result/outer",
-    "toast/outer",
-  ]);
-  assert.ok(
-    recorder.find("toast").markup.includes("Renamed prod to production."),
-  );
-});
-
-test("21: invalid rename values spawn nothing", async () => {
-  for (const newName of ["", "--json", "prod", "a b"]) {
-    const { server, renameCalls } = await fixture();
-    const renameSignal = "rename_" + Buffer.from("prod").toString("hex");
-    const { recorder } = await sse(
-      server,
-      authorized("/_dashboard/site-profiles/rename?name=prod", {
-        method: "POST",
-        body: JSON.stringify({ [renameSignal]: newName }),
-      }),
-    );
-    assert.deepEqual(renameCalls, [], newName);
-    assert.deepEqual(recorder.order, ["toast/outer"], newName);
-    assert.ok(recorder.find("toast").markup.includes("danger"), newName);
-  }
-});
-
-test("Hostinger Agency Connect skips unsupported provisioning; classic setup stays available", async () => {
+test("Hostinger Agency environments offer no Setup; classic ones do", async () => {
   const config = {
     version: 1,
     hostingProfiles: {
@@ -1701,37 +904,10 @@ test("Hostinger Agency Connect skips unsupported provisioning; classic setup sta
       environments: [env(id, { primaryDomain: "wp.example.test" })],
     }),
   );
-  const { markup, server, connectCalls, listCalls } = await resultMarkup({
-    config,
-    hostingerSites,
-  });
-  const agencyButton = /<button[^>]*title="Hostinger Agency:[^>]*>/.exec(
-    markup,
-  )?.[0];
-  assert.ok(
-    agencyButton,
-    "Agency connection explains the manual installation step",
-  );
-  const agencyTarget = decodeURIComponent(agencyButton);
-  assert.match(agencyTarget, /url=https:\/\/wp.example.test/);
-  assert.doesNotMatch(agencyTarget, /hosting_profile=|[?&]env=/);
-  assert.match(markup, /hosting_profile=host/);
-  assert.equal(markup.split("hosting_profile=host").length - 1, 1);
-
-  // Dispatch the generated Agency action through the real dashboard handler.
-  // The fixture refuses credential-store access or outbound setup requests.
-  const action = /@post\(&quot;(.*?)&quot;/.exec(agencyButton)?.[1];
-  assert.ok(action, "Agency Connect has a dashboard action");
-  const target = JSON.parse('"' + action.replaceAll("&amp;", "&") + '"');
-  const before = listCalls.length;
-  const { recorder } = await sse(
-    server,
-    authorized(target, {
-      method: "POST",
-      body: JSON.stringify({ token: TOKEN }),
-    }),
-  );
-  assert.deepEqual(connectCalls, ["https://wp.example.test"]);
-  assert.equal(listCalls.length, before, "Connect uses the warm inventory");
-  assert.match(recorder.find("toast").markup, /Authorization completed/);
+  const { markup } = await resultMarkup({ config, hostingerSites });
+  const links = setupLinks(markup);
+  assert.equal(links.length, 1, "only the classic site can be set up");
+  assert.equal(links[0].searchParams.get("profile"), "host");
+  assert.equal(links[0].searchParams.get("env"), "classic.example.test");
+  assert.ok(!markup.includes("env=agency%3Aexample&amp;site"));
 });

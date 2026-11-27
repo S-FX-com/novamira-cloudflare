@@ -12,23 +12,25 @@ import { renderProviderForm } from "../dist/web/views/providers.js";
 import { renderAiLogo } from "../dist/web/views/ai-logos.js";
 import { renderSitesPage } from "../dist/web/views/sites.js";
 
-test("Sites header opens manual site entry directly without another menu", () => {
+test("Sites header and sidebar offer one direct way to add a hosting account", () => {
   const markup = renderHtml(renderSitesPage({ profiles: [], pushes: [] }));
   const header = markup.match(
     /<header class="page-head">(.*?)<\/header>/s,
   )?.[0];
   assert.ok(
     header.includes(
-      'class="button primary" href="/sites?new=cli">Add site manually</a>',
+      'class="button primary" href="/hosting-accounts?new=host">Add hosting account</a>',
     ),
   );
   assert.ok(!header.includes("<details"));
   assert.ok(!header.includes("data-on"));
+  // The removed site-connection entry points stay gone.
+  assert.ok(!markup.includes("new=cli"));
+  assert.ok(!markup.includes("Add site manually"));
   const sidebar = renderHtml(renderSidebar({}, "sites"));
-  assert.ok(sidebar.includes(">Add site</button>"));
-  assert.ok(
-    sidebar.indexOf(">Manually<") < sidebar.indexOf(">From a hosting account<"),
-  );
+  assert.ok(sidebar.includes(">Add hosting account</a>"));
+  assert.ok(!sidebar.includes("Manually"));
+  assert.ok(!sidebar.includes("new-pop"));
 });
 
 test("all AI client logos inherit the monochrome text color", () => {

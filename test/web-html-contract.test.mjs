@@ -89,8 +89,6 @@ import {
   renderNav,
   renderToast,
 } from "../dist/web/views/layout.js";
-import { renderDiagnosticsOutput } from "../dist/web/views/diagnostics.js";
-import { renderUpdateCard } from "../dist/web/views/updates.js";
 import { renderProviderFlash } from "../dist/web/views/providers.js";
 import {
   renderSetupWork,
@@ -160,24 +158,6 @@ async function dashboard() {
     },
     now: () => 1_700_000_000_000,
     randomToken: () => TOKEN,
-    integration: {
-      connectionStates: async () => {
-        throw new Error("the conventions test must not detect connections");
-      },
-    },
-    doctor: async () => {
-      throw new Error("the conventions test must not run the doctor");
-    },
-    updates: {
-      check: async () => {
-        throw new Error(
-          "the conventions test must not reach a package registry",
-        );
-      },
-      install: async () => {
-        throw new Error("the conventions test must not run a package manager");
-      },
-    },
   });
   openServers.push(server);
   return server;
@@ -202,24 +182,16 @@ async function page(server, path) {
 const CORPUS_PATHS = [
   "/providers",
   "/history",
-  "/mcp",
   "/about",
   "/hosting-activity",
-  "/configure-ai",
   "/",
   "/hosting-accounts",
   "/hosting-accounts?new=host",
   "/sites",
-  "/sites?new=site",
   "/how-to-use",
   "/push",
   "/push/new",
   "/novamira-setup?profile=dev&env=env-1",
-  "/diagnostics",
-  "/updates",
-  "/settings",
-  "/settings?tab=updates",
-  "/settings?tab=uninstall",
 ];
 
 let corpusCache;
@@ -312,7 +284,6 @@ function routeContext(overrides = {}) {
       profiles: [],
       pushes: [],
       version: "0.0.0-test",
-      configFile: "/dev/null",
     }),
     token: TOKEN,
     now: () => 1_700_000_000_000,
@@ -332,10 +303,8 @@ function routeContext(overrides = {}) {
         storedAt: null,
         expiresAt: null,
         groups: [],
-        connections: null,
       }),
       warm: () => undefined,
-      refreshWarm: async () => undefined,
       invalidate: () => undefined,
       envResolver:
         () =>
@@ -345,27 +314,6 @@ function routeContext(overrides = {}) {
     pushes: {
       upsert: async () => "x",
       remove: async () => "x",
-    },
-    integration: {
-      connectionStates: async () => {
-        throw new Error("the conventions test must not detect connections");
-      },
-      connect: async () => {
-        throw new Error("the conventions test must not run the site CLI");
-      },
-    },
-    doctor: async () => {
-      throw new Error("the conventions test must not run the doctor");
-    },
-    updates: {
-      check: async () => {
-        throw new Error(
-          "the conventions test must not reach a package registry",
-        );
-      },
-      install: async () => {
-        throw new Error("the conventions test must not run a package manager");
-      },
     },
     environment: {},
     ...overrides,
@@ -777,7 +725,6 @@ test("20: sites.search is producible and is what sites-filter.js selects on", as
     "providerForm.companyId",
     "sites.search",
     "sites.profile",
-    "diagnostics.profile",
     "pushForm.name",
     "pushForm.sourceEnvId",
     "pushForm.targetEnvId",
@@ -976,6 +923,27 @@ test("26: the deleted site-profile routes appear nowhere", async () => {
   // Nor may the word "application password" or a site token reach the markup.
   assert.ok(!/application[-_ ]?password/i.test(body));
   assert.ok(!body.includes("siteForm"));
+  // The hosted build removed the site-connection and local-machine surface for
+  // good: no rendered page links to, posts to or loads any of it.
+  for (const removed of [
+    "/_dashboard/connect",
+    "/_dashboard/site-profiles/",
+    "/_dashboard/agents/",
+    "/_dashboard/pro/",
+    "/_dashboard/read-mode/",
+    "/_dashboard/mcp/",
+    "/_dashboard/updates/",
+    "/_dashboard/diagnostics/",
+    "/configure-ai",
+    "/diagnostics",
+    "/settings",
+    "/updates",
+    "/novamira-pro",
+    "/read-mode",
+    "novamira-hq.mcpb",
+    "new=cli",
+  ])
+    assert.ok(!body.includes(removed), `${removed} in rendered output`);
 });
 
 /* -------------------------------------------------------------------------- */
@@ -1023,23 +991,11 @@ const FRAGMENT_RENDERERS = {
   "sites-status/inner": () => renderSitesStatus(1_700_000_000_000),
   "sites-result/outer": () =>
     renderSitesResult({
-      profile: "__all__",
-      includeEnvs: true,
       groups: [],
-      connections: null,
       notice: { level: "neutral", message: "" },
     }),
   "setup-work/outer": () => renderSetupWork(SETUP_VIEW),
   "setup-work/inner": () => renderSetupWorkBody(SETUP_VIEW),
-  "diagnostics-output/outer": () =>
-    renderDiagnosticsOutput({ level: "neutral", message: "" }, "body"),
-  "updates-card/outer": () =>
-    renderUpdateCard({
-      checked: true,
-      current: "0.1.0",
-      latest: "0.2.0",
-      updateAvailable: true,
-    }),
 };
 
 function fragmentKey(fragment) {
@@ -1052,10 +1008,9 @@ test("27: the catalog is non-empty and every selector id is a legal target", () 
     assert.match(fragment.selectorId, /^[a-z][a-z0-9-]*$/);
     assert.ok(["outer", "inner"].includes(fragment.mode), fragment.mode);
   }
-  // A row lands with its renderer. 6b-3 closed the Phase-6 catalog with
-  // `setup-work` in both modes and `diagnostics-output/outer`; 7-2 added the
-  // last row, `updates-card`, with `views/updates.ts`'s card and its two
-  // routes. The catalog is now closed: no phase is holding a row back.
+  // A row lands with its renderer. 6b-3 closed the catalog with `setup-work`
+  // in both modes; `diagnostics-output` and `updates-card` left it with the
+  // Diagnostics and updates pages they belonged to.
   assert.deepEqual(SSE_PATCH_FRAGMENTS.map(fragmentKey), [
     "main/outer",
     "nav/outer",
@@ -1065,8 +1020,6 @@ test("27: the catalog is non-empty and every selector id is a legal target", () 
     "sites-result/outer",
     "setup-work/outer",
     "setup-work/inner",
-    "diagnostics-output/outer",
-    "updates-card/outer",
   ]);
 });
 
@@ -1090,9 +1043,8 @@ test("28: every catalogued fragment is rendered by a shipped view", async () => 
 
 test("29: every routed page carries main, nav and toast", async () => {
   const server = await dashboard();
-  // Go's rule-1 table. 6b-3 added the `setup-work` and `diagnostics-output`
-  // rows; 7-2 added `updates-card` to `/settings`. Extend the `ids` column,
-  // never the assertion.
+  // Go's rule-1 table. 6b-3 added the `setup-work` row. Extend the `ids`
+  // column, never the assertion.
   const pages = [
     { path: "/", ids: ["main", "nav", "toast"] },
     {
@@ -1108,16 +1060,6 @@ test("29: every routed page carries main, nav and toast", async () => {
     {
       path: "/novamira-setup?profile=dev&env=env-1",
       ids: ["main", "nav", "toast", "setup-work"],
-    },
-    {
-      path: "/diagnostics",
-      ids: ["main", "nav", "toast", "diagnostics-output"],
-    },
-    { path: "/updates", ids: ["main", "nav", "toast", "updates-card"] },
-    { path: "/settings", ids: ["main", "nav", "toast"] },
-    {
-      path: "/settings?tab=updates",
-      ids: ["main", "nav", "toast", "updates-card"],
     },
     { path: "/how-to-use", ids: ["main", "nav", "toast"] },
   ];
@@ -1264,23 +1206,23 @@ function rootSignals(markup) {
 
 test("33: the root signal object carries exactly the declared keys, and no siteForm", async () => {
   const signals = rootSignals(await page(await dashboard(), "/sites?new=site"));
-  // `cliSites` is the site-profile panel's subtree — a site URL box and a
-  // loading flag. It is *not* Go's `siteForm`, which held a WordPress
-  // Application Password; the assertion below still pins that one absent.
+  // The site-profile panel (`cliSites`), the Diagnostics profile picker, the
+  // Pro licence form and the update card went with their pages; Go's
+  // `siteForm`, which held a WordPress Application Password, is still pinned
+  // absent.
   assert.deepEqual(Object.keys(signals).sort(), [
-    "cliSites",
-    "diagnostics",
     "hostingTools",
-    "proForm",
     "providerForm",
     "pushForm",
     "restoreForm",
     "setup",
     "sites",
     "token",
-    "updates",
   ]);
   assert.ok(!("siteForm" in signals));
+  for (const gone of ["cliSites", "diagnostics", "proForm", "updates"])
+    assert.ok(!(gone in signals), gone);
+  assert.ok(!("newMenuOpen" in signals.sites));
 });
 
 test("34: signals.token is the server's token", async () => {
@@ -1312,58 +1254,21 @@ test("35: ?new=host opens the provider form; ?new=site opens nothing", async () 
   );
 });
 
-test("35b: ?new=cli opens the custom CLI-site form", async () => {
+test("35b: ?new=cli opens nothing: there is no site-by-URL form any more", async () => {
   const server = await dashboard();
   const markup = await page(server, "/sites?new=cli");
-  assert.ok(
-    markup.includes(
-      '<form class="panel form-panel ds-toggle cli-site-form open"',
-    ),
-  );
-  assert.ok(markup.includes("Custom name"));
-  assert.ok(markup.includes('data-bind="cliSites.name"'));
-  assert.ok(markup.includes("<h1>Connect site by URL</h1>"));
-  assert.ok(markup.includes('href="/sites">Back to Sites</a>'));
-  assert.ok(!markup.includes('id="sites-result"'));
-  assert.ok(!markup.includes("Search by name or domain"));
-});
-
-test("the manual Site URL field accepts a bare domain instead of demanding a scheme", async () => {
-  const server = await dashboard();
-  const field = /<input[^>]*cliSites\.url[^>]*>/.exec(
-    await page(server, "/sites?new=cli"),
-  )?.[0];
-  assert.ok(field, "the manual form has a Site URL field");
-  assert.match(field, /type="text"/);
-  assert.match(field, /placeholder="example\.com"/);
-  assert.match(field, /required/);
-});
-
-test("AI connection links prefill only validated public URLs and never trigger a connection", async () => {
-  const server = await dashboard();
-  const form = await page(
+  assert.ok(markup.includes('id="sites-result"'));
+  assert.ok(markup.includes("Search by name or domain"));
+  for (const gone of ["cli-site-form", "Custom name", "Connect site by URL"])
+    assert.ok(!markup.includes(gone), gone);
+  assert.ok(!("cliSites" in rootSignals(markup)));
+  // A prefilled URL is ignored in silence, never reflected.
+  const prefilled = await page(
     server,
     "/sites?new=cli&site_url=" +
-      encodeURIComponent("https://example.test/blog"),
+      encodeURIComponent("https://example.test/?t=s"),
   );
-  assert.equal(rootSignals(form).cliSites.url, "https://example.test/blog");
-  for (const url of [
-    "https://user:secret@example.test",
-    "https://example.test/?token=secret",
-    "javascript:secret",
-  ]) {
-    const markup = await page(
-      server,
-      "/sites?new=cli&site_url=" + encodeURIComponent(url),
-    );
-    assert.equal(rootSignals(markup).cliSites.url, "");
-    assert.equal(markup.includes("secret"), false);
-  }
-  assert.equal(
-    rootSignals(await page(server, "/sites?site_url=https://example.test"))
-      .cliSites.url,
-    "",
-  );
+  assert.equal(prefilled.includes("example.test"), false);
 });
 
 test("36: the site browser defaults to every provider, environments included", async () => {
@@ -1375,9 +1280,14 @@ test("36: the site browser defaults to every provider, environments included", a
   assert.equal(signals.sites.search, "");
 });
 
-test("37: diagnostics.profile is empty — no implicit provider selection", async () => {
-  const signals = rootSignals(await page(await dashboard(), "/diagnostics"));
-  assert.equal(signals.diagnostics.profile, "");
+test("37: no signal selects a provider implicitly", async () => {
+  const signals = rootSignals(
+    await page(await dashboard(), "/hosting-accounts"),
+  );
+  // The account name starts empty and the site browser asks for every account:
+  // nothing is preselected on the operator's behalf.
+  assert.equal(signals.providerForm.profile, "");
+  assert.equal(signals.sites.profile, ALL_PROFILES_SENTINEL);
 });
 
 test("38: explicit existing-site activation defaults to false", async () => {
@@ -1392,7 +1302,7 @@ test("39: the rendered data-signals round-trips to defaultDashboardSignals", asy
   // page handler now passes it, so the provider <select>, the metadata
   // expressions and the reset expression all start on the same kind.
   assert.deepEqual(
-    rootSignals(await page(server, "/settings")),
+    rootSignals(await page(server, "/sites")),
     defaultDashboardSignals(server.token, { firstProviderKind: "kinsta" }),
   );
   assert.deepEqual(
@@ -1411,7 +1321,6 @@ test("39: the rendered data-signals round-trips to defaultDashboardSignals", asy
     "credentialEnv",
     "apiBaseUrl",
     "force",
-    "installing",
   ])
     assert.ok(raw.includes(`"${key}"`), key);
 });

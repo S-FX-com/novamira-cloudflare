@@ -8,7 +8,8 @@
  * The port of Go's setup cases in `internal/dashboard/server_test.go`, plus the
  * boundary-rule assertions Go could not make: the page never says "application
  * password" or "site profile", the result block renders the `novamira auth
- * login` handoff instead of a saved credential, and the failure block renders
+ * login` handoff — text for the developer's own computer, never a button that
+ * runs it — instead of a saved credential, and the failure block renders
  * `code: message` without `CliError.details`.
  *
  * Fully offline and socket-free. The provider is a recording fake keyed by
@@ -89,85 +90,6 @@ test("setup waiting state shows elapsed time only while running", () => {
 
 const roots = [];
 const servers = [];
-
-test("unified connect uses public readiness, then asks approval before provider setup", async () => {
-  for (const ready of [true, false]) {
-    let logins = 0;
-    const { server, client } = await fixture({
-      fetch: ready ? fakeFetch() : async () => httpResponse({ status: 404 }),
-      connect: async (siteUrl, name) => {
-        assert.equal(siteUrl, "https://example.com");
-        assert.equal(name, "my-existing-site");
-        logins++;
-        return { kind: "connected" };
-      },
-    });
-    client.action = async (request) => {
-      assert.fail(
-        `Connect must not run provider WP-CLI: ${request.body.wp_command}`,
-      );
-    };
-    const { recorder } = await sse(
-      server,
-      authorized(
-        "/_dashboard/connect?url=https%3A%2F%2Fexample.com&hosting_profile=dev&env=env-1&name=my-existing-site",
-        { method: "POST", body: JSON.stringify({ token: TOKEN }) },
-      ),
-    );
-    assert.equal(logins, ready ? 1 : 0);
-    if (!ready) {
-      assert.ok(
-        recorder.find("main").markup.includes("I understand and approve"),
-      );
-      assert.ok(recorder.find("main").markup.includes("disabled"));
-    }
-  }
-});
-
-test("InstaWP Connect preflight uses site metadata without provider inspection", async () => {
-  const client = fakeClient();
-  client.provider = "instawp";
-  const fetch = fakeFetch();
-  const service = createSetupJobService({
-    hosting: { clientFromProfile: async () => client },
-    environment: {},
-    fetch,
-    now: () => START,
-    randomId: () => "a".repeat(32),
-  });
-  const ready = await service.readyForConnection(
-    "dev",
-    "env-1",
-    new AbortController().signal,
-    SITE_URL,
-  );
-  assert.equal(ready, true);
-  assert.deepEqual(fetch.calls, [`GET ${SITE_URL}${PROTECTED_RESOURCE_PATH}`]);
-  assert.deepEqual(client.commands, []);
-  await service.shutdown();
-});
-
-test("Connect preflight falls through to explicit Setup when metadata is unavailable", async () => {
-  const client = fakeClient();
-  const service = createSetupJobService({
-    hosting: { clientFromProfile: async () => client },
-    environment: {},
-    fetch: async () => httpResponse({ status: 404 }),
-    now: () => START,
-    randomId: () => "a".repeat(32),
-  });
-  assert.equal(
-    await service.readyForConnection(
-      "dev",
-      "env-1",
-      new AbortController().signal,
-      SITE_URL,
-    ),
-    false,
-  );
-  assert.deepEqual(client.commands, []);
-  await service.shutdown();
-});
 
 test.after(async () => {
   for (const server of servers) await server.close();
@@ -379,25 +301,6 @@ async function fixture(options = {}) {
     ...(options.setupPollMs === undefined
       ? {}
       : { setupPollMs: options.setupPollMs }),
-    integration: {
-      connectionStates: async () => ({
-        byKey: new Map(),
-        checkedAt: START,
-        cliAvailable: true,
-      }),
-      connect: options.connect ?? (async () => ({ kind: "connected" })),
-    },
-    doctor: async () => {
-      throw new Error("the setup suite runs no doctor report");
-    },
-    updates: {
-      check: async () => {
-        throw new Error("the setup suite must not reach a package registry");
-      },
-      install: async () => {
-        throw new Error("the setup suite must not run a package manager");
-      },
-    },
   });
   servers.push(server);
   return { server, client, gate, fetch: fetchDouble };
@@ -554,9 +457,11 @@ test("2: the page carries none of the deleted site-profile surface", async () =>
   ])
     assert.ok(!forbidden.test(markup), String(forbidden));
   // The action panel says what the run actually does, and says the connect
-  // step is a separate one run with the site CLI.
-  assert.ok(markup.includes("After setup, choose Authorize access"));
-  assert.ok(markup.includes("Authorize access to finish adding this site"));
+  // step is a separate one the developer runs with their own Novamira CLI.
+  assert.ok(markup.includes("Setup does not authorize your AI client"));
+  assert.ok(!markup.includes("Authorize access"));
+  assert.ok(!markup.includes("/_dashboard/site-profiles"));
+  assert.ok(!markup.includes("/_dashboard/connect"));
 });
 
 /* -------------------------------------------------------------------------- */
@@ -969,14 +874,17 @@ test("9: a finished job renders the handoff and no site credential", async () =>
     "enabled · locked to example.com",
     "supported · WordPress 6.9 · Novamira 1.11.1 · REST v1",
     "<dt>Ready</dt><dd>yes</dd>",
-    "Authorize access",
-    "/_dashboard/site-profiles/connect",
+    // The handoff is text for the developer's own computer.
+    "<h3>Connect your AI client</h3>",
+    "<pre>novamira auth login https://example.com</pre>",
     ">done</span>",
   ])
     assert.ok(markup.includes(want), want);
   for (const forbidden of [
-    "Connect manually with Novamira CLI",
-    "novamira auth login https://example.com",
+    "Authorize access",
+    "/_dashboard/site-profiles",
+    "/_dashboard/connect",
+    "novamira-hq site-cli",
     "REST URL",
     "<dt>Username</dt>",
     "<dt>Credential</dt>",
@@ -986,21 +894,15 @@ test("9: a finished job renders the handoff and no site credential", async () =>
     assert.ok(!markup.includes(forbidden), forbidden);
   assert.ok(!markup.includes("Setup in progress"));
   assert.ok(
-    markup.indexOf("Authorize access</button>") <
-      markup.indexOf("<h2>Target</h2>"),
+    markup.indexOf("novamira auth login") < markup.indexOf("<h2>Target</h2>"),
   );
   assert.ok(
-    markup.indexOf("Authorize access</button>") <
-      markup.indexOf("<h2>Progress</h2>"),
+    markup.indexOf("novamira auth login") < markup.indexOf("<h2>Progress</h2>"),
   );
   assert.ok(
     markup.includes(
       '<details class="setup-detail"><summary>Technical details</summary>',
     ),
-  );
-  assert.match(
-    markup,
-    /<p class="field-help" hidden[^>]*data-attr[^>]*>Complete authorization in your browser if prompted\. Finishing and saving the connection may take a moment\./,
   );
 });
 

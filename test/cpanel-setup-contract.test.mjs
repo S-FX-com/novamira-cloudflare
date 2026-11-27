@@ -820,7 +820,7 @@ test("setup on an unknown domain or without WP Toolkit changes nothing", async (
   await assert.rejects(setup(bare.client), {
     code: "confirmation_required",
     message:
-      "This cPanel account has no WP Toolkit. Novamira HQ can upload Novamira and a temporary installer that removes itself after one run. Ask the user to approve the temporary installer: in the dashboard tick the approval on the setup page; from the CLI add --temporary-installer; through MCP pass allowTemporaryInstaller only after the user approves. Or install Novamira from WordPress → Plugins.",
+      "This cPanel account has no WP Toolkit. Novamira HQ can upload Novamira and a temporary installer that removes itself after one run. Ask the user to approve the temporary installer: in the dashboard tick the approval on the setup page; through MCP pass allowTemporaryInstaller only after the user approves. Or install Novamira from WordPress → Plugins.",
   });
   assert.ok(bare.calls.every((call) => call.method === "GET"));
 });

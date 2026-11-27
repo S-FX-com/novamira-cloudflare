@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderHtml } from "../dist/web/html.js";
 import { renderNav } from "../dist/web/views/layout.js";
-import { renderDiagnosticsPage } from "../dist/web/views/diagnostics.js";
 import { renderHistoryPage } from "../dist/web/views/history.js";
 
 test("account activity filters requests, attention and the copyable report", () => {
@@ -46,8 +45,6 @@ test("hosting history belongs to Hosting accounts rather than the main navigatio
   const nav = renderHtml(renderNav("history"));
   assert.doesNotMatch(nav, /href="\/history"/);
   assert.equal(nav, renderHtml(renderNav("providers")));
-  const diagnostics = renderHtml(renderDiagnosticsPage({ profiles: [] }));
-  assert.doesNotMatch(diagnostics, /href="\/history"/);
   const history = renderHtml(renderHistoryPage([]));
   assert.match(history, /Hosting history/);
   assert.match(history, /href="\/hosting-accounts">Hosting accounts/);

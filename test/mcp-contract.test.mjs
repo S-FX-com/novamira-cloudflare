@@ -2,10 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import assert from "node:assert/strict";
-import { Readable } from "node:stream";
 import test from "node:test";
-import { runMcpServer } from "../dist/mcp/index.js";
-import { createSiteOperations } from "../dist/integration/operations.js";
+import { createMcpServer } from "../dist/mcp/server.js";
 import { CliError } from "../dist/errors.js";
 
 function request(id, method, params) {
@@ -114,74 +112,51 @@ async function session(lines, overrides = {}) {
     },
     ...overrides.client,
   };
-  await runMcpServer(
-    {
-      version: "1.2.3",
-      ...(overrides.onboarding ? { onboarding: overrides.onboarding } : {}),
-      store: {
-        listPushes: async () => [savedRoute],
-        requireSavedPush: async (name) => {
-          assert.equal(name, savedRoute.name);
-          return savedRoute;
-        },
-        getSavedPush: async () => savedRoute,
-        withSavedPushLock: async (_name, operation) => operation(),
-        ...overrides.store,
-        listHostingProfiles: async () => [
-          {
-            name: "production",
-            profile: {
-              provider: "kinsta",
-              credential: { type: "env", name: "KINSTA_API_KEY" },
-              companyId: "company-1",
-            },
+  const server = createMcpServer({
+    version: "1.2.3",
+    store: {
+      listPushes: async () => [savedRoute],
+      requireSavedPush: async (name) => {
+        assert.equal(name, savedRoute.name);
+        return savedRoute;
+      },
+      getSavedPush: async () => savedRoute,
+      withSavedPushLock: async (_name, operation) => operation(),
+      ...overrides.store,
+      listHostingProfiles: async () => [
+        {
+          name: "production",
+          profile: {
+            provider: "kinsta",
+            credential: { type: "env", name: "KINSTA_API_KEY" },
+            companyId: "company-1",
           },
-        ],
-      },
-      hosting: {
-        clientFromProfile: async (profile) => {
-          calls.push(profile);
-          return client;
         },
-      },
-      history: { list: async () => [] },
-      ...(overrides.siteOperations
-        ? { siteOperations: overrides.siteOperations }
-        : {}),
-      executeCli: async (argv) => {
-        calls.push(argv);
-        return (
-          overrides.executeCli?.(argv) ?? {
-            exitCode: 0,
-            stdout: '{"ok":true,"data":{"handoff":"novamira auth login"}}\n',
-            stderr: "",
-          }
-        );
-      },
-      ...(overrides.createPushConfirmationId === undefined
-        ? {}
-        : { createPushConfirmationId: overrides.createPushConfirmationId }),
-      ...(overrides.createRestoreConfirmationId === undefined
-        ? {}
-        : {
-            createRestoreConfirmationId: overrides.createRestoreConfirmationId,
-          }),
-      ...(overrides.now === undefined ? {} : { now: overrides.now }),
+      ],
     },
-    {
-      input: Readable.from(`${lines.join("\n")}\n`),
-      output: { write: (chunk) => output.push(chunk) },
+    hosting: {
+      clientFromProfile: async (profile) => {
+        calls.push(profile);
+        return client;
+      },
     },
-  );
-  return {
-    messages: output
-      .join("")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map(JSON.parse),
-    calls,
-  };
+    history: { list: async () => [] },
+    ...(overrides.createPushConfirmationId === undefined
+      ? {}
+      : { createPushConfirmationId: overrides.createPushConfirmationId }),
+    ...(overrides.createRestoreConfirmationId === undefined
+      ? {}
+      : {
+          createRestoreConfirmationId: overrides.createRestoreConfirmationId,
+        }),
+    ...(overrides.now === undefined ? {} : { now: overrides.now }),
+  });
+  // One frame at a time, as a transport would hand them over.
+  for (const line of lines) {
+    const answer = await server.handle(line);
+    if (answer !== undefined) output.push(answer);
+  }
+  return { messages: output, calls };
 }
 
 const initialize = request(1, "initialize", {
@@ -300,130 +275,6 @@ test("typed inspection MCP tools dispatch bounded reads and cache mutations", as
   assert.ok(!JSON.stringify(messages).includes("private-token-value"));
 });
 
-test("MCP onboarding accepts only public URLs or an empty hosting request", async () => {
-  const opened = [];
-  const { messages } = await session(
-    [
-      initialize,
-      initialized,
-      request(2, "tools/call", {
-        name: "novamira_hq_site_connect",
-        arguments: { url: "https://example.test" },
-      }),
-      request(3, "tools/call", {
-        name: "novamira_hq_hosting_connect",
-        arguments: {},
-      }),
-      request(4, "tools/call", {
-        name: "novamira_hq_hosting_connect",
-        arguments: { apiKey: "never-reflect-this" },
-      }),
-      request(5, "tools/call", {
-        name: "novamira_hq_site_connect",
-        arguments: { url: "https://example.test/?token=never-reflect-this" },
-      }),
-      request(6, "tools/call", {
-        name: "novamira_hq_site_connect",
-        arguments: {
-          url: "https://example.test",
-          password: "never-reflect-this",
-        },
-      }),
-    ],
-    {
-      onboarding: {
-        open: async (target) => {
-          opened.push(target);
-          return {
-            status: "awaiting_user_action",
-            browserOpened: true,
-            url: "http://127.0.0.1:1234/providers?new=host",
-          };
-        },
-      },
-    },
-  );
-  assert.equal(opened.length, 2);
-  assert.equal(opened[0].kind, "site");
-  assert.equal(opened[1].kind, "hosting");
-  for (const id of [4, 5, 6])
-    assert.equal(
-      messages.find((message) => message.id === id).result.isError,
-      true,
-    );
-  assert.equal(JSON.stringify(messages).includes("never-reflect-this"), false);
-  assert.match(
-    JSON.stringify(messages.find((message) => message.id === 2)),
-    /awaiting_user_action/,
-  );
-});
-
-test("WordPress MCP delegates structured operations to the optional site CLI", async () => {
-  const seen = [];
-  const { messages } = await session(
-    [
-      initialize,
-      initialized,
-      request(2, "tools/call", {
-        name: "wordpress_run",
-        arguments: {
-          site: "example",
-          ability: "novamira/test",
-          input: { value: 1 },
-        },
-      }),
-      request(3, "tools/call", {
-        name: "wordpress_run",
-        arguments: {
-          site: "example",
-          ability: "novamira/test",
-          input: {},
-          approveDestructive: "yes",
-        },
-      }),
-    ],
-    {
-      siteOperations: {
-        execute: async (operation) => {
-          seen.push(operation);
-          return { done: true };
-        },
-      },
-    },
-  );
-  assert.deepEqual(seen, [
-    {
-      kind: "run",
-      site: "example",
-      ability: "novamira/test",
-      input: { value: 1 },
-      approveDestructive: false,
-    },
-  ]);
-  assert.equal(messages[2].result.isError, true);
-});
-
-test("MCP clients can read built-in guidance and inventory without an installed skill", async () => {
-  const { messages } = await session([
-    initialize,
-    initialized,
-    request(2, "tools/call", { name: "novamira_hq_guide", arguments: {} }),
-    request(3, "tools/call", { name: "novamira_hq_sites_list", arguments: {} }),
-  ]);
-  const guide = JSON.parse(messages[1].result.content[0].text);
-  assert.equal(guide.version, "1.2.3");
-  assert.match(guide.guide, /Claude Desktop, Claude Code/);
-  assert.match(
-    guide.guide,
-    /On cPanel \(directly or through WHM\) without WP Toolkit, setup needs a separate explicit approval for a temporary installer \(allowTemporaryInstaller\)/,
-  );
-  const inventory = JSON.parse(messages[2].result.content[0].text);
-  assert.equal(inventory.complete, false);
-  assert.equal(inventory.sources[0].source, "wordpress");
-  assert.equal(inventory.sources[0].status, "unavailable");
-  assert.equal(inventory.sources[1].status, "ok");
-});
-
 test("MCP negotiates lifecycle and exposes the complete typed surface", async () => {
   const { messages } = await session([
     initialize,
@@ -437,12 +288,15 @@ test("MCP negotiates lifecycle and exposes the complete typed surface", async ()
     version: "1.2.3",
   });
   const tools = messages[1].result.tools;
-  assert.equal(
-    tools.find((tool) => tool.name === "novamira_hq_guide").title,
-    "Read the Novamira HQ guide",
+  // HQ's MCP surface is hosting-only: no WordPress ability, no site connection.
+  assert.match(
+    messages[0].result.instructions,
+    /never holds WordPress site credentials/,
   );
-  assert.match(messages[0].result.instructions, /novamira_hq_guide/);
-  assert.match(messages[0].result.instructions, /novamira_hq_sites_list/);
+  assert.doesNotMatch(
+    messages[0].result.instructions,
+    /novamira_hq_|wordpress_/,
+  );
   assert.equal(
     tools.find((tool) => tool.name === "hosting_profiles_list").title,
     "List hosting accounts",
@@ -458,16 +312,6 @@ test("MCP negotiates lifecycle and exposes the complete typed surface", async ()
   assert.deepEqual(
     tools.map((tool) => tool.name),
     [
-      "novamira_hq_site_connect",
-      "novamira_hq_hosting_connect",
-      "novamira_hq_guide",
-      "novamira_hq_sites_list",
-      "wordpress_sites_list",
-      "wordpress_doctor",
-      "wordpress_discover",
-      "wordpress_describe",
-      "wordpress_skill",
-      "wordpress_run",
       "hosting_history_list",
       "hosting_profiles_list",
       "hosting_provider_validate",
@@ -483,7 +327,6 @@ test("MCP negotiates lifecycle and exposes the complete typed surface", async ()
       "hosting_cache_clear",
       "hosting_inspection_options",
       "hosting_backup_create",
-      "hosting_novamira_setup",
       "hosting_push_routes_list",
       "hosting_environment_push_plan",
       "hosting_environment_push_apply",
@@ -498,7 +341,7 @@ test("MCP negotiates lifecycle and exposes the complete typed surface", async ()
     tools.every(
       (tool) =>
         tool.annotations.openWorldHint ===
-        !["hosting_history_list", "novamira_hq_guide"].includes(tool.name),
+        (tool.name !== "hosting_history_list"),
     ),
   );
   assert.equal(
@@ -593,7 +436,7 @@ test("MCP reads hide credentials and operations outside HQ's surface", async () 
   );
 });
 
-test("maintenance and provisioning are fixed typed mutations", async () => {
+test("backup creation is a fixed typed mutation", async () => {
   const { messages, calls } = await session([
     initialize,
     initialized,
@@ -603,15 +446,6 @@ test("maintenance and provisioning are fixed typed mutations", async () => {
         profile: "production",
         environmentId: "env-target",
         tag: "before upgrade",
-      },
-    }),
-    request(3, "tools/call", {
-      name: "hosting_novamira_setup",
-      arguments: {
-        profile: "production",
-        environmentId: "env-target",
-        url: "https://example.test",
-        enableAiAbilities: true,
       },
     }),
   ]);
@@ -624,82 +458,8 @@ test("maintenance and provisioning are fixed typed mutations", async () => {
       // An MCP call never blocks on a provider that waits (cPanel, WHM).
       wait: false,
     },
-    [
-      "--profile",
-      "production",
-      "--json",
-      "--quiet",
-      "hosting",
-      "novamira",
-      "setup",
-      "--env",
-      "env-target",
-      "--url",
-      "https://example.test",
-      "--ai-abilities",
-    ],
   ]);
   assert.equal(messages[1].result.isError, undefined);
-  assert.equal(messages[2].result.isError, undefined);
-});
-
-test("the temporary installer approval is a separate optional MCP argument mapped to its CLI flag", async () => {
-  const { messages, calls } = await session([
-    initialize,
-    initialized,
-    request(2, "tools/list", {}),
-    request(3, "tools/call", {
-      name: "hosting_novamira_setup",
-      arguments: {
-        profile: "production",
-        environmentId: "domain:wp.example.test",
-        enableAiAbilities: true,
-        allowTemporaryInstaller: true,
-      },
-    }),
-  ]);
-  const tool = messages[1].result.tools.find(
-    (entry) => entry.name === "hosting_novamira_setup",
-  );
-  assert.equal(
-    tool.inputSchema.properties.allowTemporaryInstaller.type,
-    "boolean",
-  );
-  assert.ok(!tool.inputSchema.required.includes("allowTemporaryInstaller"));
-  // WHM reaches the same accounts, so the tools name it where they name cPanel.
-  assert.match(
-    tool.inputSchema.properties.allowTemporaryInstaller.description,
-    /^cPanel \(directly or through WHM\) accounts without WP Toolkit only\./,
-  );
-  assert.match(
-    messages[1].result.tools.find(
-      (entry) => entry.name === "hosting_backup_create",
-    ).description,
-    /such as cPanel \(directly or through WHM\), only starts it/,
-  );
-  assert.deepEqual(calls.at(-1).slice(-2), [
-    "--ai-abilities",
-    "--temporary-installer",
-  ]);
-});
-
-test("AI setup requires positive approval before any CLI or provider call", async () => {
-  for (const approval of [undefined, false]) {
-    const { messages, calls } = await session([
-      initialize,
-      initialized,
-      request(2, "tools/call", {
-        name: "hosting_novamira_setup",
-        arguments: {
-          profile: "production",
-          environmentId: "env-target",
-          ...(approval === undefined ? {} : { enableAiAbilities: approval }),
-        },
-      }),
-    ]);
-    assert.deepEqual(calls, []);
-    assert.ok(messages.at(-1).error || messages.at(-1).result?.isError);
-  }
 });
 
 test("push uses a one-use plan and invokes only the provider-native push", async () => {
@@ -885,17 +645,27 @@ test("generic and unknown tools are not callable even by name", async () => {
         name: "unknown_tool",
         arguments: {},
       }),
+      // Tools of the removed WordPress and site-connection surface stay gone,
+      // and so does setup until it returns as a job-backed tool.
+      ...[
+        "wordpress_run",
+        "novamira_hq_site_connect",
+        "novamira_hq_hosting_connect",
+        "novamira_hq_guide",
+        "novamira_hq_sites_list",
+        "hosting_novamira_setup",
+      ].map((name, index) =>
+        request(index + 4, "tools/call", { name, arguments: {} }),
+      ),
     ],
     {},
   );
-  assert.deepEqual(messages[1].error, {
-    code: -32602,
-    message: "Unknown tool",
-  });
-  assert.deepEqual(messages[2].error, {
-    code: -32602,
-    message: "Unknown tool",
-  });
+  assert.equal(messages.length, 9);
+  for (const message of messages.slice(1))
+    assert.deepEqual(message.error, {
+      code: -32602,
+      message: "Unknown tool",
+    });
   assert.deepEqual(calls, []);
 });
 
@@ -922,58 +692,4 @@ test("MCP preserves framing and expected argument failures are tool results", as
     code: -32601,
     message: "Method not found",
   });
-});
-
-test("upload grants preserve only the root token through CLI integration and MCP", async () => {
-  const grant = {
-    upload_url: "https://example.test/wp-json/novamira/v1/upload",
-    upload_token: "temporary-upload.grant",
-    access_token: "private-oauth-value",
-    password: "private-password-value",
-    nested: { upload_token: "nested-private-value" },
-  };
-  const siteOperations = createSiteOperations({
-    environment: {},
-    resolve: async () => ({ command: "novamira", prefixArgs: [] }),
-    spawn: async () => ({
-      kind: "exited",
-      code: 0,
-      stdout: JSON.stringify({ ok: true, data: grant }),
-      stderr: "",
-    }),
-  });
-  const { messages } = await session(
-    [
-      initialize,
-      initialized,
-      ...[
-        ["wordpress_run", "novamira/create-upload-link"],
-        ["wordpress_run", "novamira/other"],
-        ["wordpress_describe", "novamira/create-upload-link"],
-      ].map(([name, ability], index) =>
-        request(index + 2, "tools/call", {
-          name,
-          arguments: {
-            site: "example",
-            ability,
-            ...(name === "wordpress_run" ? { input: {} } : {}),
-          },
-        }),
-      ),
-    ],
-    { siteOperations },
-  );
-  for (const id of [2, 3, 4]) {
-    const result = messages.find((message) => message.id === id).result;
-    assert.notEqual(result.isError, true);
-    const { data } = JSON.parse(result.content[0].text);
-    assert.equal(
-      data.upload_token,
-      id === 2 ? grant.upload_token : "[REDACTED]",
-    );
-    assert.equal(data.access_token, "[REDACTED]");
-    assert.equal(data.password, "[REDACTED]");
-    assert.equal(data.nested.upload_token, "[REDACTED]");
-    assert.equal(data.upload_url, grant.upload_url);
-  }
 });

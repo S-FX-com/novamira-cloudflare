@@ -1319,20 +1319,17 @@ function keysDeep(value, into = new Set()) {
   return into;
 }
 
-test("the handoff is the site CLI's login command and nothing else", () => {
-  // 73 and 74.
+test("the handoff is the public Novamira CLI's login command and nothing else", () => {
+  // 73 and 74. The developer runs it on their own computer; HQ never does.
   const handoff = connectHandoff(SITE_URL);
   assert.deepEqual(handoff.command, [
     SITE_CLI_EXECUTABLE,
-    "site-cli",
     "auth",
     "login",
     SITE_URL,
   ]);
-  assert.equal(
-    handoff.commandLine,
-    `novamira-hq site-cli auth login ${SITE_URL}`,
-  );
+  assert.equal(SITE_CLI_EXECUTABLE, "novamira");
+  assert.equal(handoff.commandLine, `novamira auth login ${SITE_URL}`);
   // Profile naming belongs to the site CLI; opening a browser is the
   // operator's call. Neither flag may creep back in.
   assert.equal(handoff.command.includes("--name"), false);
@@ -1368,9 +1365,9 @@ test("the boundary rule holds in the emitted data: no site credential, ever", ()
 
   assert.equal(data.ready, true);
   assert.deepEqual(data.next_step, {
-    tool: "novamira-hq",
-    command: ["novamira-hq", "site-cli", "auth", "login", SITE_URL],
-    command_line: `novamira-hq site-cli auth login ${SITE_URL}`,
+    tool: "novamira",
+    command: ["novamira", "auth", "login", SITE_URL],
+    command_line: `novamira auth login ${SITE_URL}`,
   });
   assert.equal(data.compatibility.status, "supported");
   assert.equal(data.plugin.network_activated, false);
@@ -1425,7 +1422,7 @@ test("a skipped compatibility check nulls every derived field", () => {
     [
       `Novamira installed and activated on ${SITE_URL}`,
       "  Compatibility not checked (--no-compat-check).",
-      `  Connect your agent:  novamira-hq site-cli auth login ${SITE_URL}`,
+      `  Connect your agent:  novamira auth login ${SITE_URL}`,
     ].join("\n"),
   );
 });
@@ -1435,7 +1432,7 @@ test("the ready human block names the verified plugin version", () => {
     handoffHuman(setupResult()),
     [
       `Novamira 1.11.1 installed and activated on ${SITE_URL}`,
-      `  Connect your agent:  novamira-hq site-cli auth login ${SITE_URL}`,
+      `  Connect your agent:  novamira auth login ${SITE_URL}`,
     ].join("\n"),
   );
 });

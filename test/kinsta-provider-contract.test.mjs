@@ -21,7 +21,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import { SecretValue } from "../dist/credentials/store.js";
-import { renderRaw } from "../dist/cli/print.js";
+import { redact } from "../dist/output/redact.js";
 import {
   wpCliOutputObservable,
   wpCliResultsObservable,
@@ -542,7 +542,7 @@ test("raw reads redact provider credentials echoed under ordinary keys", async (
         envId: "env-1",
       });
       assert.equal(requests[0].authorization, `Bearer ${API_KEY}`);
-      const output = JSON.stringify(renderRaw(value));
+      const output = JSON.stringify({ data: redact(value ?? null) });
       assert.equal(output.includes(API_KEY), false, output);
       assert.match(output, /\[REDACTED\]/);
     },
