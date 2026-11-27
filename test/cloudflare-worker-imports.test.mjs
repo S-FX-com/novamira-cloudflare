@@ -140,16 +140,7 @@ test("the Worker package never reads process.env or writes to the console", () =
   }
 });
 
-/**
- * The relative-import closure of the pipeline and the core. The known edge
- * `config/schema.js -> credentials/store.js` (the file-backed credential shim,
- * owned by the config/credentials package, which still re-exports the desktop
- * backend) is cut; it disappears when `schema.ts` imports `credentials/neutral.js`.
- */
-const CUT_EDGES = new Set([
-  `${join(DIST, "config", "schema.js")} -> ${join(DIST, "credentials", "store.js")}`,
-]);
-
+/** The relative-import closure of the pipeline and the core: no edge is cut. */
 function violations(entries) {
   const seen = new Set();
   const found = [];
@@ -173,7 +164,6 @@ function violations(entries) {
         continue;
       }
       const target = resolve(dirname(file), specifier);
-      if (CUT_EDGES.has(`${file} -> ${target}`)) continue;
       visit(target, [...chain, file]);
     }
   };

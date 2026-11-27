@@ -18,7 +18,7 @@ import test from "node:test";
 
 import { createDoReceiptStore } from "../dist/cloudflare/do/receipt-store.js";
 import { storedCredential } from "../dist/config/schema.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import { CompletedActions } from "../dist/hosting/operation-receipts.js";
 import { observeOperation } from "../dist/hosting/operations.js";

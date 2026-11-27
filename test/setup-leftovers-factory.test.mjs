@@ -18,7 +18,7 @@ import {
 } from "../dist/cloudflare/jobs/runners/cleanup.js";
 import { guardCleanupClient } from "../dist/cloudflare/jobs/guarded-client.js";
 import { storedCredential } from "../dist/config/schema.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import { PROVIDER_REGISTRY } from "../dist/hosting/providers/index.js";
 import { createCpanelClientWith } from "../dist/hosting/providers/cpanel.js";
