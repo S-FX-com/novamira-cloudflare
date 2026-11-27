@@ -33,7 +33,14 @@ export function createNodeSqliteStore(
       ...bindings: SqlValue[]
     ): SqlCursor<T> {
       const statement = db.prepare(query);
-      const rows = statement.all(...(bindings as never[])) as unknown as T[];
+      // node:sqlite binds an ArrayBuffer as NULL without complaint, while the
+      // Durable Object SQL API (the production target) takes exact-length
+      // ArrayBuffers for BLOBs. Convert here so the test adapter behaves like
+      // production instead of silently storing NULL.
+      const bound = bindings.map((value) =>
+        value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+      );
+      const rows = statement.all(...(bound as never[])) as unknown as T[];
       const changes = Number(
         (db.prepare("SELECT changes() AS c").get() as { c: number | bigint }).c,
       );

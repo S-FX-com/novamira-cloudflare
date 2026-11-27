@@ -13,10 +13,10 @@ import { runMigrations } from "../dist/cloudflare/do/sql.js";
 import { createCoreStores } from "../dist/cloudflare/do/stores/core-stores.js";
 
 /**
- * The stores bind BLOBs as ArrayBuffer (the type Durable Object SQL documents).
- * `node:sqlite` silently binds an ArrayBuffer as NULL, so the test adapter must
- * convert. The schema's NOT NULL / length CHECKs on every BLOB column make a
- * missed conversion fail loudly (see the "bare adapter" test).
+ * Wraps a store with a fault-injection hook. The stores bind BLOBs as
+ * ArrayBuffer (the type Durable Object SQL documents); `createNodeSqliteStore`
+ * now converts those itself, and this wrapper only keeps its own conversion so
+ * hook-observed bindings are the same shape either way.
  */
 export function convertingSql(raw, hook) {
   const convert = (value) =>

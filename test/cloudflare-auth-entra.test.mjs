@@ -572,6 +572,23 @@ test("only positive evidence classifies a refresh as invalid_grant", async () =>
   });
   assert.equal(interaction.status, "invalid_grant");
 
+  // A user who must sign in again (MFA, Conditional Access, expired session)
+  // cannot be refreshed silently: the MCP client has to restart authorisation,
+  // so these revoke instead of answering 503 forever.
+  for (const [error, codes] of [
+    ["interaction_required", [50076]],
+    ["interaction_required", [50079]],
+    ["interaction_required", [53003]],
+    ["login_required", [50132]],
+    ["consent_required", []],
+  ]) {
+    const result = await refreshWithEntra(h.config, token, {
+      fetch: async () =>
+        Response.json({ error, error_codes: codes }, { status: 400 }),
+    });
+    assert.equal(result.status, "invalid_grant", `${error} ${String(codes)}`);
+  }
+
   // An unrecognised refresh token is invalid_grant from Entra.
   h.mock.state.refreshMode = "ok";
   const unknown = await refreshWithEntra(
@@ -616,7 +633,6 @@ test("outages and our own faults are transient: they must never revoke", async (
     [400, { error: "invalid_scope" }, "rejected"],
     [400, { error: "unsupported_grant_type" }, "rejected"],
     [403, { error: "access_denied", error_codes: [530032] }, "rejected"],
-    [400, { error: "interaction_required", error_codes: [50076] }, "rejected"],
     [400, "not json at all", "response_invalid"],
   ]) {
     const result = await refreshWithEntra(h.config, token, {

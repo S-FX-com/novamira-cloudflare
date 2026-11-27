@@ -394,6 +394,26 @@ export async function exchangeAuthorizationCode(
  */
 export const REFRESH_INVALID_GRANT_CODES: ReadonlySet<number> = new Set([
   50057, 50173, 70043, 700082, 70008, 50105,
+  // The user must sign in interactively again: MFA required (50072, 50074,
+  // 50076, 50079), external security challenge (50158), password expired
+  // (50055), session expired or revoked (50132, 50133), or Conditional Access
+  // now blocks the sign-in (53003). A grant that can no longer refresh silently
+  // must answer the MCP client with invalid_grant so it restarts authorisation
+  // in a browser, where the user can complete the challenge; a 503 here would
+  // make the client retry forever without ever prompting anyone.
+  50072, 50074, 50076, 50079, 50158, 50055, 50132, 50133, 53003,
+]);
+
+/**
+ * OAuth error names that are definite answers ("this grant cannot continue
+ * without the user"), never an outage. Outages are 5xx, throttling or
+ * `temporarily_unavailable`, which stay transient.
+ */
+const REFRESH_INVALID_GRANT_ERRORS: ReadonlySet<string> = new Set([
+  "invalid_grant",
+  "interaction_required",
+  "login_required",
+  "consent_required",
 ]);
 
 export type RefreshTransientReason =
@@ -432,7 +452,8 @@ export type RefreshResult =
  * Use a stored refresh token and classify the answer.
  *
  * `invalid_grant` is returned only when Entra says so (`error=invalid_grant`,
- * or one of {@link REFRESH_INVALID_GRANT_CODES}) because that result revokes
+ * `interaction_required`, `login_required`, `consent_required`, or one of
+ * {@link REFRESH_INVALID_GRANT_CODES}) because that result revokes
  * the grant and every token under it. Everything else that is not a success,
  * including `invalid_client` from an expired client secret and every
  * unrecognised error, is `transient`: the refresh is refused, nothing is
@@ -495,7 +516,8 @@ export async function refreshWithEntra(
     return { status: "transient", reason: "response_invalid", diagnostics };
   }
   if (
-    diagnostics.oauthError === "invalid_grant" ||
+    (diagnostics.oauthError !== undefined &&
+      REFRESH_INVALID_GRANT_ERRORS.has(diagnostics.oauthError)) ||
     (diagnostics.aadstsCodes ?? []).some((code) =>
       REFRESH_INVALID_GRANT_CODES.has(code),
     )

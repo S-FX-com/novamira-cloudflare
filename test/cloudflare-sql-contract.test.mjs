@@ -155,3 +155,14 @@ test("BLOB round-trips through the adapter", () => {
     [9, 8, 7],
   );
 });
+
+test("an ArrayBuffer binding is stored as a BLOB, never silently as NULL", () => {
+  // The Durable Object SQL API takes exact-length ArrayBuffers; node:sqlite
+  // binds them as NULL. The adapter must behave like production.
+  const sql = createNodeSqliteStore();
+  sql.exec("CREATE TABLE b (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
+  const buffer = new Uint8Array([5, 6, 7]).buffer;
+  sql.exec("INSERT INTO b VALUES ('k', ?)", buffer);
+  const stored = sql.exec("SELECT v FROM b WHERE k = 'k'").one().v;
+  assert.deepEqual([...toBytes(stored)], [5, 6, 7]);
+});

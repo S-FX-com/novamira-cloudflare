@@ -723,16 +723,15 @@ test("no thrown error carries a secret, a record, or key material", async () => 
 
 /* ------------------------------ wiring / schema --------------------------- */
 
-test("a bare node:sqlite adapter fails loudly instead of storing NULL blobs", async () => {
-  // node:sqlite binds an ArrayBuffer as NULL; the NOT NULL / length CHECKs on
-  // every BLOB column turn that into an error.
+test("the bare node:sqlite adapter round-trips exact-length ArrayBuffer BLOBs", async () => {
+  // The adapter converts ArrayBuffer binds (node:sqlite would store NULL), so no
+  // test-side conversion is needed to behave like the Durable Object runtime.
   const raw = createNodeSqliteStore();
   runMigrations(raw, [core]);
   const backend = new SqlCredentialBackend(raw, await keyRing([1]), "ws-test");
-  await assert.rejects(backend.replace(ID, PLACEHOLDER), {
-    code: "integration_unavailable",
-  });
-  assert.equal(raw.exec("SELECT COUNT(*) AS n FROM credentials").one().n, 0);
+  await backend.replace(ID, PLACEHOLDER);
+  assert.equal(raw.exec("SELECT COUNT(*) AS n FROM credentials").one().n, 1);
+  assert.equal(await backend.read(ID), PLACEHOLDER);
 });
 
 test("the credentials table constrains ids, IV and ciphertext sizes", async () => {

@@ -79,7 +79,10 @@ hardening). Endpoints are **tenant-pinned**:
 
 1. alg == `RS256` only; key chosen by `kid` from the tenant JWKS
    (`/{tid}/discovery/v2.0/keys`); unknown kid → one forced refresh, floored at
-   once per 5 min; keep last-known-good keys on refresh failure.
+   once per 5 min; keep last-known-good keys on refresh failure. The cache is
+   **per isolate** (module scope), not persisted: a cold isolate refetches the JWKS
+   once, and the 5-minute floor resets on recycle. Acceptable because ID tokens
+   are validated only at sign-in and at upstream refresh.
 2. `iss === https://login.microsoftonline.com/{tid}/v2.0`; `tid === ENTRA_TENANT_ID`;
    `aud === ENTRA_CLIENT_ID`; `ver === "2.0"`; `exp`/`nbf`/`iat` valid (60 s skew);
    `nonce` equals the login transaction's; `oid` is a GUID.
@@ -333,8 +336,11 @@ them (`node:timers/promises`, `node:crypto`, `node:zlib`, `node:async_hooks`,
   an assistant gets read-only unless the human ticks the write scopes.
 - **Offboarding.** Access token 15 min; refresh re-checks Entra with the stored
   (library-encrypted) Entra refresh token in `tokenExchangeCallback` (Entra
-  `invalid_grant` ⇒ revoke the grant; network/5xx ⇒ `temporarily_unavailable`, never
-  revoke on outage); absolute grant age 30 days; admin kill-switch (§3) for
+  `invalid_grant`, `interaction_required`, `login_required`, `consent_required` or a
+  listed AADSTS code such as MFA-required/Conditional-Access-blocked ⇒ revoke the
+  grant, so the client restarts authorisation in a browser where the user can
+  complete the challenge; network/5xx/throttling/our own `invalid_client` ⇒
+  `temporarily_unavailable`, never revoke on outage); absolute grant age 30 days; admin kill-switch (§3) for
   immediate effect on mutating tools (strongly-consistent DO check) and
   KV-propagation-bounded for reads.
 - **Tools.** The hosting tools of `src/mcp/server.ts` (≈21), dropping the
@@ -381,9 +387,15 @@ route, `assets.run_worker_first:true`, DO binding `WORKSPACE`, KV `OAUTH_KV`,
 | `MASTER_KEY_V1` (…) | secret | 32 bytes base64, versioned key ring |
 
 Entra app registration (single tenant, Web platform): redirect URIs
-`/auth/callback` and `/oauth/entra/callback` (exact), optional ID-token claim
-`acct`, implicit/hybrid **off**, `signInAudience=AzureADMyOrg`. Enterprise app:
-*Assignment required* recommended. See `docs/hosted/DEPLOY.md`.
+`/auth/callback`, `/oauth/entra/callback` **and `/auth/signed-out`** (exact and
+case-sensitive; Entra requires `post_logout_redirect_uri` to match a registered
+redirect URI), optional ID-token claims `acct` (required by default) and
+`login_hint` (used as the `prompt=none` hint and `logout_hint`; without it silent
+re-auth still works when the browser holds a single Entra session), implicit/hybrid
+**off**, `signInAudience=AzureADMyOrg`. Enterprise app: *Assignment required*
+recommended. The client secret must be stored without a trailing newline
+(`parseAuthConfig` refuses it); only client-secret authentication is implemented
+(no certificate / `private_key_jwt`). See `docs/hosted/DEPLOY.md`.
 
 ## 12. Verification strategy
 
