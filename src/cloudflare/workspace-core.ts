@@ -67,6 +67,7 @@ import {
 import type { RandomBytes } from "./auth/encoding.js";
 import { SESSION_TOUCH_INTERVAL_MS } from "./do/stores/sessions.js";
 import { AuthConfigError } from "./auth/errors.js";
+import { McpConfigError } from "./mcp/config.js";
 import type {
   CreateSessionResult,
   DashboardAppPort,
@@ -294,7 +295,7 @@ export async function bootWorkspace(
       reason:
         error instanceof CredentialCryptoError
           ? error.reason
-          : error instanceof AuthConfigError
+          : error instanceof AuthConfigError || error instanceof McpConfigError
             ? error.problems.join(" | ")
             : null,
     });

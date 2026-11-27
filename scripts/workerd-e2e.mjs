@@ -1050,6 +1050,13 @@ async function main() {
       { before: putsBeforeReset, after: await putCount() },
     );
 
+    const far = await rpc("e2eFarAlarm");
+    check(
+      "the runtime (wrangler dev) accepts an alarm 400 days out: the audit retention wake (production limit not verifiable here)",
+      far.accepted === true,
+      far,
+    );
+
     /* ---- logs, errors, secrets -------------------------------------------- */
     const workerLogs = JSON.stringify(
       await (await fetch(`${base}/__e2e/logs`)).json(),

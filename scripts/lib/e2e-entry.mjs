@@ -175,6 +175,17 @@ export class Workspace extends BaseWorkspace {
     return logs;
   }
 
+  /** Does the runtime accept an alarm 400 days out (the audit retention's wake time)? */
+  async e2eFarAlarm() {
+    const previous = await this.ctx.storage.getAlarm();
+    const at = Date.now() + 400 * 24 * 60 * 60 * 1000;
+    await this.ctx.storage.setAlarm(at);
+    const read = await this.ctx.storage.getAlarm();
+    if (previous === null) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(previous);
+    return { accepted: read === at };
+  }
+
   e2eInstanceId() {
     this.e2eInstance ??= crypto.randomUUID();
     return this.e2eInstance;
@@ -206,6 +217,7 @@ const RPC = new Set([
   "e2ePollsBeforeDone",
   "e2eAlarmAt",
   "e2eLogs",
+  "e2eFarAlarm",
   "e2eInstanceId",
   "e2eAbort",
 ]);
