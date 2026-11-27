@@ -1367,38 +1367,26 @@ test("40: dynamicSignalPath is injective — Go's a-b/ab collision cannot recur"
     );
 });
 
-test("41: the four non-Datastar helpers emit exactly their frozen attributes", async () => {
+test("41: the non-Datastar helpers emit exactly their frozen attributes", async () => {
   assert.equal(
     renderAttr(ds.checkedAt(1_700_000_000_000)),
     ' data-checked-at="1700000000000"',
   );
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 1.5, 2 ** 60])
     assert.throws(() => ds.checkedAt(bad), isInternalError, String(bad));
-  assert.equal(
-    renderAttr(ds.novamiraState("installed")),
-    ' data-nm-state="installed"',
-  );
-  assert.equal(
-    renderAttr(ds.novamiraState("install")),
-    ' data-nm-state="install"',
-  );
-  assert.equal(
-    renderAttr(ds.sitesFilterStatus("without")),
-    ' data-sf-status="without"',
-  );
-  assert.equal(
-    renderAttr(ds.sitesFilterCount("with")),
-    ' data-sf-count="with"',
-  );
+  // The site connection-state attributes (`data-nm-state`, `data-sf-*`,
+  // `data-connection-filter`) went with the Connect surface: no helper emits
+  // them and no page renders them.
+  for (const gone of [
+    "novamiraState",
+    "connectionFilter",
+    "sitesFilterStatus",
+    "sitesFilterCount",
+  ])
+    assert.equal(ds[gone], undefined, gone);
 
-  // The values are a contract with two frozen assets, so pin them from the
-  // asset side too: change the markup, never the script.
-  const filter = await readFile(
-    new URL("../src/web/static/sites-filter.js", import.meta.url),
-    "utf8",
-  );
-  for (const literal of ["data-connection-filter", ".sites-status-filter"])
-    assert.ok(filter.includes(literal), literal);
+  // The value is a contract with a frozen asset, so pin it from the asset side
+  // too: change the markup, never the script.
   const relative = await readFile(
     new URL("../src/web/static/relative-time.js", import.meta.url),
     "utf8",

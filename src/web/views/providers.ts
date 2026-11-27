@@ -407,7 +407,7 @@ export interface ProvidersPageModel {
   readonly ready?: ProviderReadyView;
   readonly view: ConfigView;
   readonly notice: DashboardNotice;
-  /** True only for `/` when neither hosting nor the site CLI has any sites. */
+  /** True only for `/` when no hosting account has been connected yet. */
   readonly onboarding: boolean;
   /** The rendered `open` class, so an opened form does not flash shut on paint. */
   readonly formOpen: boolean;

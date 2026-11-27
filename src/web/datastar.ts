@@ -32,14 +32,13 @@
  * always emits `data-on:submit__prevent`. The colon separator lives here, in one
  * place, so `data-on-click` cannot be typed at all.
  *
- * **Not Datastar, but still one helper per attribute.** `data-checked-at`,
- * `data-nm-state`, `data-sf-status` and `data-sf-count` are read by HQ's own
- * shipped JS (`relative-time.js`, `sites-filter.js`), not by Datastar. 6b added
- * them in the banner-separated section at the bottom of this file rather than
- * letting a view reach for `attr("data-nm-state", …)`, because each one's value
- * set is a contract with a frozen asset: every value is a closed union, never a
- * `string`, so a typo is a compile error instead of a row that silently stops
- * being filterable.
+ * **Not Datastar, but still one helper per attribute.** `data-checked-at` and
+ * the job-time attributes are read by HQ's own shipped JS (`relative-time.js`),
+ * not by Datastar. They live in the banner-separated section at the bottom of
+ * this file rather than letting a view reach for `attr("data-checked-at", …)`,
+ * because each one's value set is a contract with a frozen asset. (The site
+ * connection-state attributes that `sites-filter.js` used to read went with the
+ * Connect surface; the script works without them.)
  */
 
 import { CliError } from "../errors.js";
@@ -217,42 +216,6 @@ export function jobStartedAt(millis: number): Attr {
 }
 export function jobFinishedAt(millis: number | null): Attr {
   return attr("data-job-finished-at", millis === null ? "" : String(millis));
-}
-
-/**
- * `data-nm-state` — whether a site row already has Novamira installed.
- *
- * `sites-filter.js:28-33` compares the value against the literals `"installed"`
- * and (implicitly) anything-else, and drives the segmented control's two
- * counters from it. Go derived the value from a `site_profiles` lookup
- * (`novamiraRowState`, views.go:1090-1100); HQ derives it from the site CLI's
- * `ConnectionResult` per environment — see 6b-2's `views/sites.ts`.
- */
-export type NovamiraRowState = "installed" | "install";
-
-export function novamiraState(state: NovamiraRowState): Attr {
-  return attr("data-nm-state", state);
-}
-
-/** Factual connection categories; multiple environments may match different filters. */
-export function connectionFilter(
-  states: readonly ("saved" | "missing" | "attention" | "unknown")[],
-): Attr {
-  return attr("data-connection-filter", [...new Set(states)].join(" "));
-}
-
-/** `data-sf-status` — the segmented control's three buttons. */
-export type SitesFilterStatus = "all" | "with" | "without";
-
-export function sitesFilterStatus(status: SitesFilterStatus): Attr {
-  return attr("data-sf-status", status);
-}
-
-/** `data-sf-count` — the two live counters `sites-filter.js` writes into. */
-export type SitesFilterCount = "with" | "without";
-
-export function sitesFilterCount(bucket: SitesFilterCount): Attr {
-  return attr("data-sf-count", bucket);
 }
 
 /** Stable non-secret identity for browser-local visibility preferences. */

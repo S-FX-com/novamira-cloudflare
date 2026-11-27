@@ -514,15 +514,6 @@ export function parseHostingProfile(
   };
 }
 
-export function isHostingProfile(value: unknown): value is HostingProfile {
-  try {
-    parseHostingProfile(value, "hostingProfile");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Parse a push. `name` may be omitted, in which case the map key is
  * used; when present it must match the key, so the record can never disagree
@@ -578,15 +569,6 @@ export function parseSavedPush(
     pushFiles: optionalBoolean(record, "pushFiles", path),
     searchReplace: optionalBoolean(record, "searchReplace", path),
   };
-}
-
-export function isSavedPush(value: unknown): value is SavedPush {
-  try {
-    parseSavedPush(value, "push");
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function parseRecordOf<T>(

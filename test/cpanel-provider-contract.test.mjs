@@ -8,6 +8,7 @@ import { createHttpClient } from "../dist/hosting/http-client.js";
 import { createInMemoryReceiptStore } from "../dist/hosting/operation-receipts.js";
 import { renderHtml } from "../dist/web/html.js";
 import { renderBackupCreate } from "../dist/web/views/backup-create.js";
+import { renderRestore } from "../dist/web/views/restore.js";
 import { waitForNewBackup } from "../dist/hosting/providers/cpanel-backups.js";
 import { discoverWordPress } from "../dist/hosting/providers/cpanel-sites.js";
 import {
@@ -1157,20 +1158,29 @@ test("the dashboard backup page names the cPanel account backup and its disk-quo
   );
   assert.doesNotMatch(page, /files and database/);
   assert.doesNotMatch(page, /Backup label/);
+  // A job page is `renderRestore`'s: the finished backup links to where the
+  // backups of this provider are listed.
+  const finished = (job) => ({
+    status: "succeeded",
+    message: "",
+    startedAt: 1,
+    finishedAt: 2,
+    ...job,
+  });
   const done = renderHtml(
-    renderBackupCreate({
+    renderRestore({
       create: true,
       target,
-      job: { review, status: "completed" },
+      job: finished({ review }),
     }),
   );
   assert.match(done, /href="\/hosting-tools\?[^"]*"[^>]*>View backups</);
   assert.doesNotMatch(done, /backup-restore/);
   const other = renderHtml(
-    renderBackupCreate({
+    renderRestore({
       create: true,
       target,
-      job: { review: { ...review, provider: "kinsta" }, status: "completed" },
+      job: finished({ review: { ...review, provider: "kinsta" } }),
     }),
   );
   assert.match(other, /href="\/backup-restore\?[^"]*"[^>]*>View backups</);

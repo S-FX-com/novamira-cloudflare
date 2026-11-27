@@ -1094,6 +1094,27 @@ test("nothing under src/web reads process.env, uses Buffer or process, or listen
   }
 });
 
+test("no user-facing text under src/web describes a desktop app", async () => {
+  // The hosted service is a team tool on the web. These phrases belonged to a
+  // program that ran on one person's computer, and would now be untrue. (The
+  // setup handoff does say "your own computer": that is where the Novamira CLI,
+  // which holds site tokens, runs by design.)
+  const desktop = [
+    /this computer/i,
+    /keep (novamira hq|this window|the app) open/i,
+    /localhost|127\.0\.0\.1|loopback/i,
+    /keychain|credential manager|secret service/i,
+    /\bdesktop\b/i,
+    /environment variable/i,
+    /config\.(json|toml)/i,
+    /NOVAMIRA_HQ_/,
+    /close (this|the) (app|window)/i,
+  ];
+  for (const file of await webTypeScript())
+    for (const pattern of desktop)
+      assert.doesNotMatch(file.code, pattern, `${file.relative}: ${pattern}`);
+});
+
 test("the loopback server and its guards are gone", async () => {
   const web = await import("../dist/web/index.js");
   for (const gone of [
