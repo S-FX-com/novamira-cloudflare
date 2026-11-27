@@ -557,9 +557,32 @@ test("the alarm slot services job polls while a long tick holds it", () => {
 /* -------------------------------------------------------------------------- */
 
 const STORES = new URL("../src/cloudflare/do/stores/", import.meta.url);
-const sources = readdirSync(STORES)
+
+/**
+ * The runtime stores this work package owns. The directory also holds other
+ * packages' stores (the credential store is legitimately async: WebCrypto), so
+ * the whole-file checks name their files; only the transactionSync callback
+ * check runs over every file in the directory.
+ */
+const OWN_FILES = [
+  "acknowledgements.ts",
+  "audit.ts",
+  "confirmations.ts",
+  "inventory.ts",
+  "jobs.ts",
+  "ledger.ts",
+  "principals.ts",
+  "receipts.ts",
+  "runtime-maintenance.ts",
+  "runtime-stores.ts",
+  "runtime-util.ts",
+  "sessions.ts",
+];
+const read = (name) => [name, readFileSync(new URL(name, STORES), "utf8")];
+const sources = OWN_FILES.map(read);
+const everySource = readdirSync(STORES)
   .filter((name) => name.endsWith(".ts"))
-  .map((name) => [name, readFileSync(new URL(name, STORES), "utf8")]);
+  .map(read);
 
 /** The text of the callback passed to every `transactionSync(` call in `source`. */
 function transactionCallbacks(source) {
@@ -587,7 +610,7 @@ const stripComments = (source) =>
   source.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/(^|[^:])\/\/.*$/gmu, "$1");
 
 test("the stores contain no async code at all: nothing can await inside a transaction", () => {
-  assert.ok(sources.length >= 12);
+  assert.equal(sources.length, OWN_FILES.length);
   for (const [name, source] of sources) {
     const code = stripComments(source);
     assert.ok(!/\bawait\b/u.test(code), `${name} awaits`);
@@ -597,7 +620,7 @@ test("the stores contain no async code at all: nothing can await inside a transa
 
 test("no store awaits, spawns async work or throws inside a transactionSync callback", () => {
   let seen = 0;
-  for (const [name, source] of sources) {
+  for (const [name, source] of everySource) {
     for (const body of transactionCallbacks(stripComments(source))) {
       seen += 1;
       assert.ok(

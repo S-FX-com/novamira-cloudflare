@@ -175,24 +175,31 @@ export class InventoryCache {
    * listing. Snapshots stay (they are the stale fallback). Returns the new epoch.
    */
   invalidate(): number {
-    return this.#sql.transactionSync((): number => {
-      this.#sql.exec("DELETE FROM inventory_cache WHERE kind = 'cache'");
-      return int(
-        this.#sql
-          .exec<{ epoch: number }>(
-            "UPDATE inventory_state SET epoch = epoch + 1 WHERE id = 1 RETURNING epoch",
-          )
-          .one().epoch,
-      );
-    });
+    return this.#sql.transactionSync((): number => this.#bumpEpoch());
   }
 
   /** A profile was removed: drop its cache and snapshots (and bump the epoch). */
   forget(profile: string): number {
     return this.#sql.transactionSync((): number => {
       this.#sql.exec("DELETE FROM inventory_cache WHERE profile = ?", profile);
-      return this.invalidate();
+      return this.#bumpEpoch();
     });
+  }
+
+  /**
+   * The epoch bump shared by {@link invalidate} and {@link forget}. Deliberately
+   * not transactional: it is only called inside a transaction, and transactions
+   * are never nested (nesting inside a Durable Object was not probed).
+   */
+  #bumpEpoch(): number {
+    this.#sql.exec("DELETE FROM inventory_cache WHERE kind = 'cache'");
+    return int(
+      this.#sql
+        .exec<{ epoch: number }>(
+          "UPDATE inventory_state SET epoch = epoch + 1 WHERE id = 1 RETURNING epoch",
+        )
+        .one().epoch,
+    );
   }
 
   sweepExpired(now: number = this.#now()): number {
