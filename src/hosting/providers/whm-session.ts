@@ -17,6 +17,7 @@ import { asRecord } from "../../json.js";
 import { redactText } from "../../output/redact.js";
 import type { ProviderClientContext } from "../factory.js";
 import type { HttpClient } from "../http-client.js";
+import type { TemporaryEvidence } from "../setup-run.js";
 import {
   type CpanelApi,
   PANEL_REACHABILITY,
@@ -52,6 +53,8 @@ const LOGOUT_TIMEOUT_MS = 15_000;
 const LOGIN_TIMEOUT_MS = 15_000;
 /** Each logout attempt's own limit, leaving room for the second one. */
 const LOGOUT_ATTEMPT_MS = 7_000;
+/** The read that shows whether a logged-out session is really gone. */
+const PROBE_TIMEOUT_MS = 10_000;
 
 interface OpenSession {
   /** `/cpsess<N>`. */
@@ -146,8 +149,35 @@ function refused(error: unknown): boolean {
 }
 
 /**
+ * An answer that proves a cookie no longer opens a session: cPanel's 401 or 403,
+ * or its login page (a successful answer that is not JSON). A 404, a transport
+ * failure or a JSON answer proves nothing, or the opposite.
+ */
+function sessionGone(error: unknown): boolean {
+  if (!(error instanceof CliError)) return false;
+  const status = error.details?.status;
+  return (
+    status === 401 ||
+    status === 403 ||
+    (typeof status === "number" &&
+      status >= 200 &&
+      status < 300 &&
+      error.cause instanceof SyntaxError)
+  );
+}
+
+/**
  * `uploads` for `createAccountApi`: the first `multipart` opens the session,
- * later ones reuse it, `close()` logs it out (best effort) and forgets it.
+ * later ones reuse it, `close()` logs it out and READS whether it is gone.
+ *
+ * `close()` answers what that read showed, as evidence for the cleanup ledger:
+ * `never_placed` (no session was ever opened, or WHM refused to),
+ * `removed_verified` (after the logout the cookie opens nothing) or
+ * `unverified` (a session may still exist: the login never produced a cookie,
+ * the logout could not be read back, or the transport failed). WHM offers no
+ * way to list or end a session without its cookie, so an `unverified` session
+ * cannot be found again later: it ends by itself after 15 minutes of
+ * inactivity and the operator decides.
  */
 export function sessionUploads(
   context: ProviderClientContext,
@@ -161,6 +191,9 @@ export function sessionUploads(
     });
     let opening: Promise<OpenSession> | undefined;
     let closed = false;
+    let report: TemporaryEvidence = "never_placed";
+    /** Whether WHM itself refused to create the session: nothing exists then. */
+    let refusedByWhm = false;
     const isClosed = (): boolean => closed;
 
     async function open(signal: AbortSignal | undefined): Promise<OpenSession> {
@@ -172,8 +205,10 @@ export function sessionUploads(
           { signal },
         );
       } catch (error) {
-        if (permissionDenied(error))
+        if (permissionDenied(error)) {
+          refusedByWhm = true;
           throw new CliError("provider_error", SESSION_DENIED);
+        }
         throw error;
       }
       const target = loginTarget(created);
@@ -264,18 +299,38 @@ export function sessionUploads(
       }
     };
 
-    async function close(): Promise<void> {
-      if (closed) return;
+    /** Whether the cookie still opens a session. A read; it changes nothing. */
+    async function endedAfterLogout(state: OpenSession): Promise<boolean> {
+      try {
+        const response = await http.request({
+          path: `${whm.cpanelOrigin}${state.prefix}/execute/Variables/get_user_information`,
+          headers: { cookie: `cpsession=${state.cookie}` },
+          secrets: secretsOf(state),
+          anonymous: true,
+          redirect: "return",
+          idempotent: true,
+          retry: { maxAttempts: 1 },
+          signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+        });
+        return response.status >= 300 && response.status < 400;
+      } catch (error) {
+        return sessionGone(error);
+      }
+    }
+
+    async function close(): Promise<TemporaryEvidence> {
+      if (closed) return report;
       closed = true;
       const pending = opening;
       opening = undefined;
       let state: OpenSession;
       try {
-        if (pending === undefined) return;
+        if (pending === undefined) return (report = "never_placed");
         state = await pending;
       } catch {
-        // A session that never opened has no cookie to log out.
-        return;
+        // No cookie to log out. Whether a session exists is unknown unless WHM
+        // itself refused to create one.
+        return (report = refusedByWhm ? "never_placed" : "unverified");
       }
       try {
         await http.request({
@@ -297,9 +352,12 @@ export function sessionUploads(
           totalTimeoutMs: LOGOUT_TIMEOUT_MS,
         });
       } catch {
-        // Best effort: the logout page is HTML (not JSON, so it lands here as
-        // an error while the logout worked), and the session expires anyway.
+        // The logout page is HTML (not JSON, so it lands here as an error while
+        // the logout worked): the read below decides, not this.
       }
+      return (report = (await endedAfterLogout(state))
+        ? "removed_verified"
+        : "unverified");
     }
 
     return { multipart, close };

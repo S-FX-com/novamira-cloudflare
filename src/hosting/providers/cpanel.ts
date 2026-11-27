@@ -7,8 +7,10 @@ import { CliError } from "../../errors.js";
 import {
   type ActionRequest,
   type ListSitesOptions,
+  type NovamiraInspection,
   type ProviderClient,
   type ReadRequest,
+  type SetupCleanupInput,
   unsupportedActionRequest,
   unsupportedReadRequest,
 } from "../client.js";
@@ -45,6 +47,10 @@ import {
   defaultSleep,
   dispatchSetup,
 } from "./cpanel-client-support.js";
+import {
+  cleanupInstallerSetup,
+  inspectCpanelNovamira,
+} from "./cpanel-installer-setup.js";
 import { type CpanelApi, createCpanelApi } from "./cpanel-uapi.js";
 
 const PROVIDER = "cpanel" as const;
@@ -218,6 +224,25 @@ class CpanelClient implements ProviderClient {
 
   operationStatus(operationId: string): Promise<OperationStatus> {
     return this.#completed.status(operationId);
+  }
+
+  /**
+   * Removes the cPanel installer a setup run left, found by its run id, and
+   * resolves only when a read afterwards shows it gone (see
+   * `cleanupInstallerSetup`).
+   */
+  async cleanupSetupLeftovers(input: SetupCleanupInput): Promise<void> {
+    const site = await this.#site(domainFromEnvId(input.envId), input.signal);
+    await cleanupInstallerSetup(this.#api, site, input, { now: Date.now });
+  }
+
+  /** Read-only: is Novamira installed on this account's WordPress? */
+  async inspectNovamira(input: {
+    readonly envId: string;
+    readonly signal?: AbortSignal;
+  }): Promise<NovamiraInspection> {
+    const site = await this.#site(domainFromEnvId(input.envId), input.signal);
+    return inspectCpanelNovamira(this.#api, site, input.signal);
   }
 
   wpCliResultsObservable(): boolean {

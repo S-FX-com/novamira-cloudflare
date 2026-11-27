@@ -18,8 +18,20 @@ import {
   SITE_REQUEST_USER_AGENT,
 } from "../../provisioning/compatibility.js";
 import { compareSemverStrings, isSemver } from "../../semver.js";
-import type { ActionRequest } from "../client.js";
+import type {
+  ActionRequest,
+  NovamiraInspection,
+  SetupCleanupInput,
+} from "../client.js";
 import { downloadNovamiraArchive } from "../novamira-archive.js";
+import {
+  createPlacementTracker,
+  SETUP_SLUG,
+  setupSlug,
+  stampSetupError,
+  type PlacementTracker,
+  type TemporaryEvidence,
+} from "../setup-run.js";
 import type { ActionResult } from "../types.js";
 import { cpanelInstaller } from "./cpanel-installer.js";
 import {
@@ -39,8 +51,7 @@ export interface InstallerSetupDependencies {
   readonly now: () => number;
 }
 
-const SLUG =
-  /^novamira-hq-setup-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SLUG = SETUP_SLUG;
 /** Seconds a generated leftover counts as belonging to a live run. */
 const TEN_MINUTES = 600;
 /**
@@ -211,6 +222,136 @@ export async function removeLeftovers(
   ])
     if (await remove(api, path, signal)) removed.push(path);
   return removed;
+}
+
+interface Leftover {
+  readonly path: string;
+  readonly kind: "installer" | "directory";
+  readonly mtime: number | undefined;
+}
+
+/**
+ * What of ONE run's generated artefacts is on the site, by exact name: the
+ * must-use installer (`<slug>.php`, or its `.part`) and the working directory.
+ * Nothing else is ever matched.
+ */
+async function installerLeftovers(
+  api: CpanelApi,
+  content: string,
+  slug: string,
+  signal?: AbortSignal,
+): Promise<Leftover[]> {
+  if (!SLUG.test(slug)) throw new Error("invalid installer slug");
+  const muPlugins = `${content}/mu-plugins`;
+  const installers = (await entries(api, muPlugins, "file", signal)).filter(
+    (entry) =>
+      entry.name === `${slug}.php` || entry.name === `${slug}.php.part`,
+  );
+  const directories = (await entries(api, content, "dir", signal)).filter(
+    (entry) => entry.name === slug,
+  );
+  return [
+    ...installers.map((entry) => ({
+      path: `${muPlugins}/${entry.name}`,
+      kind: "installer" as const,
+      mtime: entry.mtime,
+    })),
+    ...directories.map((entry) => ({
+      path: `${content}/${entry.name}`,
+      kind: "directory" as const,
+      mtime: entry.mtime,
+    })),
+  ];
+}
+
+/**
+ * `ProviderClient.cleanupSetupLeftovers` for the cPanel installer: finds this
+ * run's installer and working directory by the slug its run id maps to,
+ * removes the installer first (so nothing new can start), removes the working
+ * directory, then READS the site again. It resolves only when that read shows
+ * both gone (or they never were there); otherwise it rejects and the caller
+ * keeps its obligation.
+ *
+ * A working directory whose run took its lock or began extracting and has not
+ * reported yet may still be in use: it is left alone and the attempt rejects,
+ * to be retried once the installer's lifetime is over.
+ */
+export async function cleanupInstallerSetup(
+  api: CpanelApi,
+  site: CpanelWordPress,
+  input: SetupCleanupInput,
+  deps: { readonly now: () => number },
+): Promise<void> {
+  if (input.kind !== "cpanel-installer")
+    throw new CliError(
+      "usage_error",
+      `The cPanel setup has no temporary "${input.kind}" to clean up.`,
+    );
+  const slug = setupSlug(input.runId, () => {
+    throw new CliError("usage_error", "A cleanup needs the setup run id.");
+  });
+  const signal = AbortSignal.any([
+    ...(input.signal === undefined ? [] : [input.signal]),
+    AbortSignal.timeout(120_000),
+  ]);
+  const content = `${site.documentRoot}/wp-content`;
+  const present = await installerLeftovers(api, content, slug, signal);
+  if (present.length === 0) return;
+
+  for (const entry of present)
+    if (entry.kind === "installer") await remove(api, entry.path, signal);
+
+  const directory = present.find((entry) => entry.kind === "directory");
+  if (directory !== undefined) {
+    const files = await entries(api, directory.path, "file", signal);
+    const subdirectories = await entries(api, directory.path, "dir", signal);
+    const started =
+      files.some((entry) => entry.name === "lock") ||
+      subdirectories.some((entry) => entry.name === "payload");
+    const finished = files.some((entry) => entry.name === "status.json");
+    const age =
+      directory.mtime === undefined
+        ? undefined
+        : Math.floor(deps.now() / 1000) - directory.mtime;
+    if (started && !finished && (age === undefined || age < INSTALLER_TTL + 30))
+      throw new CliError("conflict", RUN_STILL_ACTIVE_MESSAGE);
+    await remove(api, directory.path, signal);
+  }
+
+  const left = await installerLeftovers(api, content, slug, signal);
+  if (left.length > 0)
+    throw new CliError(
+      "provider_error",
+      `The temporary installer files are still on the site: ${left.map((entry) => entry.path).join(", ")}.`,
+    );
+}
+
+const RUN_STILL_ACTIVE_MESSAGE =
+  "The temporary installer may still be running. Its working directory is left alone and this cleanup is retried.";
+
+/**
+ * `ProviderClient.inspectNovamira` for cPanel and WHM, read-only: the plugin
+ * directory says whether Novamira is installed (and its version). Whether it is
+ * ACTIVE cannot be read from files, so a present plugin is `installed`.
+ */
+export async function inspectCpanelNovamira(
+  api: CpanelApi,
+  site: CpanelWordPress,
+  signal?: AbortSignal,
+): Promise<NovamiraInspection> {
+  const [row, ...rest] = await novamiraPluginRowsFromFiles(
+    api,
+    site.documentRoot,
+    signal,
+  );
+  if (row === undefined) return { plugin: "absent" };
+  const version = row.version;
+  return {
+    plugin: "installed",
+    ...(rest.length === 0 && typeof version === "string" && isSemver(version)
+      ? { version }
+      : {}),
+  };
 }
 
 /** The supported existing Novamira's version, or `undefined` when absent. */
@@ -404,12 +545,55 @@ function interruption(
   );
 }
 
+/**
+ * Every error leaves through one exit that stamps `details.placed` (whether a
+ * request that could change the site was sent) and the adapter's verdict on the
+ * installer in `details.temporary`; a success carries the same verdict in
+ * `raw.temporary`. See `../setup-run.ts`.
+ */
 export async function setupWithInstaller(
   api: CpanelApi,
   fetcher: typeof fetch,
   site: CpanelWordPress,
   request: SetupRequest,
   deps: InstallerSetupDependencies,
+): Promise<ActionResult> {
+  const tracker = createPlacementTracker();
+  const evidence: { installer: TemporaryEvidence } = {
+    installer: "never_placed",
+  };
+  try {
+    const done = await runInstallerSetup(
+      api,
+      fetcher,
+      site,
+      request,
+      deps,
+      tracker,
+      evidence,
+    );
+    return {
+      ...done,
+      raw: {
+        ...asRecord(done.raw),
+        temporary: { "cpanel-installer": evidence.installer },
+      },
+    };
+  } catch (error) {
+    throw stampSetupError(error, tracker.state, {
+      "cpanel-installer": evidence.installer,
+    });
+  }
+}
+
+async function runInstallerSetup(
+  api: CpanelApi,
+  fetcher: typeof fetch,
+  site: CpanelWordPress,
+  request: SetupRequest,
+  deps: InstallerSetupDependencies,
+  tracker: PlacementTracker,
+  evidence: { installer: TemporaryEvidence },
 ): Promise<ActionResult> {
   if (request.allowTemporaryInstaller !== true)
     throw new CliError("confirmation_required", CONSENT_MESSAGE);
@@ -468,7 +652,9 @@ export async function setupWithInstaller(
       : undefined;
   signal.throwIfAborted();
 
-  const slug = `novamira-hq-setup-${deps.uuid()}`;
+  // The job's run id names every artefact of this run, so a later cleanup finds
+  // them by that id alone; without one the adapter's own uuid is used.
+  const slug = setupSlug(request.runId, deps.uuid);
   if (!SLUG.test(slug))
     throw new CliError("internal_error", "Invalid setup directory name.");
   const workDir = `${content}/${slug}`;
@@ -482,31 +668,27 @@ export async function setupWithInstaller(
     // The working directory first, closed to web requests before anything
     // else lands in it, then the ZIP (none when Novamira is already present),
     // the installer last: it never runs without them.
-    await upload(
-      api,
+    // Each upload may create the working directory or a file in it even if its
+    // answer is lost, so it counts as sent before the request goes out.
+    const place = async (
+      dir: string,
+      filename: string,
+      bytes: Uint8Array,
+      contentType: string,
+    ): Promise<void> => {
+      tracker.sending();
+      await upload(api, dir, filename, bytes, contentType, signal);
+      tracker.landed();
+    };
+    await place(
       workDir,
       ".htaccess",
       new TextEncoder().encode(DENY_ALL),
       "text/plain",
-      signal,
     );
-    await upload(
-      api,
-      workDir,
-      "index.php",
-      new Uint8Array(),
-      "application/x-php",
-      signal,
-    );
+    await place(workDir, "index.php", new Uint8Array(), "application/x-php");
     if (archive !== undefined)
-      await upload(
-        api,
-        workDir,
-        "novamira.zip",
-        archive,
-        "application/zip",
-        signal,
-      );
+      await place(workDir, "novamira.zip", archive, "application/zip");
     // A cancellation that arrived during the uploads stops before the
     // installer exists anywhere.
     signal.throwIfAborted();
@@ -525,14 +707,7 @@ export async function setupWithInstaller(
     );
     // WordPress loads only `*.php` must-use plugins, so a partial `.part` is
     // inert; the same-directory rename makes the installer appear whole.
-    await upload(
-      api,
-      muPlugins,
-      `${slug}.php.part`,
-      installer,
-      "application/x-php",
-      signal,
-    );
+    await place(muPlugins, `${slug}.php.part`, installer, "application/x-php");
     placed = true;
     await api.uapi(
       "Fileman",
@@ -591,6 +766,31 @@ export async function setupWithInstaller(
     }
   }
   await removeOrWarn(workDir);
+  if (tracker.state !== false) {
+    // A removal is only believed when a read afterwards shows the paths gone:
+    // the ledger clears this run's obligation on exactly that evidence.
+    try {
+      const left = await installerLeftovers(
+        api,
+        content,
+        slug,
+        AbortSignal.timeout(30_000),
+      );
+      evidence.installer =
+        left.length === 0 ? "removed_verified" : "unverified";
+      warnings.length = 0;
+      for (const entry of left)
+        warnings.push(
+          `Novamira HQ could not remove ${entry.path} from the site. Delete it in cPanel → File Manager.`,
+        );
+    } catch {
+      evidence.installer = "unverified";
+      if (warnings.length === 0)
+        warnings.push(
+          `Novamira HQ could not confirm that the temporary installer files are gone. Check ${content} in cPanel → File Manager.`,
+        );
+    }
+  }
 
   // Paths that could not be removed travel with the error, in its message and
   // in `details.warnings`, so the user can delete them by hand. Anything that
