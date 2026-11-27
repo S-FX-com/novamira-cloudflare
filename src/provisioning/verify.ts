@@ -47,8 +47,6 @@ export interface VerifyNovamiraDependencies {
   readonly client: ProviderClient;
   readonly hostingProfile: string;
   readonly envId: string;
-  /** Whether the setup asked to enable AI Abilities (it proves more then). */
-  readonly aiAbilities: boolean;
   readonly fetch: HttpFetch;
   readonly signal?: AbortSignal;
   readonly metadataTimeoutMs?: number;
@@ -78,11 +76,15 @@ async function readiness(
   }
 }
 
+/**
+ * What a finished setup would have stored, built from the readiness document
+ * the site serves now. The document exists only while Novamira is active and AI
+ * Abilities are enabled for this domain, so it proves both.
+ */
 function activeResult(
   dependencies: VerifyNovamiraDependencies,
   site: NormalizedSite,
-  block: ServerCompatibility | undefined,
-  version: string | null,
+  block: ServerCompatibility,
 ): NovamiraSetupResult {
   return {
     hostingProfile: dependencies.hostingProfile,
@@ -91,43 +93,27 @@ function activeResult(
     plugin: {
       slug: "novamira",
       source: NOVAMIRA_SOURCE,
-      version: block?.plugin_version ?? version,
+      version: block.plugin_version,
       activated: true,
       networkActivated: false,
     },
-    aiAbilities: {
-      enabled: block !== undefined,
-      domain: block === undefined ? null : site.host,
+    aiAbilities: { enabled: true, domain: site.host },
+    compatibility: {
+      status: "supported",
+      metadataUrl: metadataUrl(site.siteUrl),
+      pluginVersion: block.plugin_version,
+      restApiVersion: block.rest_api_version,
+      wordpressVersion: block.wordpress_version,
+      minimumWordpressVersion: block.minimum_wordpress_version,
+      features: block.features,
     },
-    compatibility:
-      block === undefined
-        ? {
-            status: "skipped",
-            metadataUrl: null,
-            pluginVersion: null,
-            restApiVersion: null,
-            wordpressVersion: null,
-            minimumWordpressVersion: null,
-            features: null,
-          }
-        : {
-            status: "supported",
-            metadataUrl: metadataUrl(site.siteUrl),
-            pluginVersion: block.plugin_version,
-            restApiVersion: block.rest_api_version,
-            wordpressVersion: block.wordpress_version,
-            minimumWordpressVersion: block.minimum_wordpress_version,
-            features: block.features,
-          },
-    ready: block === undefined ? null : true,
+    ready: true,
     handoff: connectHandoff(site.siteUrl),
     warnings: [
       {
         code: "setup_settled_by_read",
         message:
-          block === undefined
-            ? "The setup run did not report a result. The provider shows Novamira active; AI Abilities settings were preserved and site readiness was not checked."
-            : "The setup run did not report a result. Afterwards a read of the site showed Novamira active and ready.",
+          "The setup run did not report a result. Afterwards a read of the site showed Novamira active and ready.",
       },
     ],
   };
@@ -198,29 +184,11 @@ export async function verifyNovamiraByRead(
           : NO_READ,
     };
 
+  // Active only on POSITIVE evidence from the site itself. A provider that says
+  // "active" is not enough: a finished setup is not called ready without the
+  // readiness document either, and settlement never accepts less than the run.
   if (block !== undefined)
-    return {
-      state: "active",
-      result: activeResult(
-        dependencies,
-        site,
-        block,
-        inspection?.version ?? null,
-      ),
-    };
-
-  // Active according to the provider alone: enough only when AI Abilities were
-  // not asked for (the readiness document is what proves them).
-  if (inspection?.plugin === "active" && !dependencies.aiAbilities)
-    return {
-      state: "active",
-      result: activeResult(
-        dependencies,
-        site,
-        undefined,
-        inspection.version ?? null,
-      ),
-    };
+    return { state: "active", result: activeResult(dependencies, site, block) };
 
   return {
     state: "unproven",

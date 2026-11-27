@@ -233,8 +233,7 @@ export async function runCleanup(
   // and the job judged by a read, after a short quiet period: until then the
   // obligation stays and is looked at again (the adapter starts with a read, so
   // the second look costs nothing). This is a deferral, not a failure.
-  const owner =
-    obligation.jobId === null ? undefined : world.jobs.get(obligation.jobId);
+  const owner = world.jobs.get(obligation.jobId);
   if (owner?.status === "needs_verification") {
     const wait = owner.updatedAt + SETTLE_QUIET_MS - world.now();
     if (wait > 0) throw new QuietPeriodError(wait);

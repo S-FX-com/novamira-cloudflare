@@ -27,6 +27,7 @@ async function jobWithObligations(
   world,
   kinds = ["whm-session"],
   status = "needs_verification",
+  attempted = true,
 ) {
   const started = await world.ops.startSetup(ALICE, INPUT);
   const id = started.jobId;
@@ -43,6 +44,10 @@ async function jobWithObligations(
         payload: new Uint8Array([1, 2, 3]),
       }).id,
   );
+  // HQ always tries first: an obligation can only be ended by hand once it has.
+  if (attempted)
+    for (const obligation of ids)
+      world.runtime.ledger.recordAttempt(obligation, "HQ tried and failed");
   if (status !== "running")
     world.runtime.jobs.finish(id, {
       status: "needs_verification",
@@ -204,6 +209,29 @@ test("the MCP channel can never resolve one: not_found, nothing changes, no deci
   assert.ok(world.runtime.ledger.get(ids[0]));
 });
 
+test("HQ always tries first: an obligation it has not attempted cannot be ended by hand", async () => {
+  const world = await jobsWorld();
+  const { id, ids } = await jobWithObligations(
+    world,
+    ["whm-session"],
+    "needs_verification",
+    false,
+  );
+  const error = await rejection(
+    world.ops.resolveCleanupObligation(ALICE, ids[0], { note: "checked" }),
+  );
+  assert.equal(error.code, "conflict");
+  assert.match(error.message, /has not tried/);
+  assert.ok(world.runtime.ledger.get(ids[0]));
+  assert.equal(resolvedAudit(world).length, 0);
+  // After HQ's first attempt it can.
+  world.runtime.ledger.recordAttempt(ids[0], "cannot do this by itself");
+  const done = await world.ops.resolveCleanupObligation(ALICE, ids[0], {
+    note: "checked",
+  });
+  assert.equal(done.jobId, id);
+});
+
 test("a setup that is still running removes its own files: the operator is told to wait", async () => {
   const world = await jobsWorld();
   const { ids } = await jobWithObligations(world, ["whm-session"], "running");
@@ -260,7 +288,7 @@ test("the job detail lists an open obligation with its attempts and a redacted e
   assert.equal(entry.id, ids[0]);
   assert.equal(entry.kind, "whm-session");
   assert.equal(entry.provider, "whm");
-  assert.equal(entry.attempts, 1);
+  assert.equal(entry.attempts, 2, "the helper's own attempt plus the deferral");
   assert.equal(entry.manual, true);
   assert.equal(JSON.stringify(entry).includes("LEAKYTOKEN999"), false);
   assert.deepEqual(Object.keys(entry).sort(), [

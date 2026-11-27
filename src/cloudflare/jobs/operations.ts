@@ -202,8 +202,8 @@ export interface DashboardHostingOperations extends HostingOperations {
    * itself (`cleanup.manual_required`) is gone, by hand. Dashboard only, a
    * note is required, nothing happens on the provider: the obligation is ended
    * and the decision is audited with the actor and the (redacted) note.
-   * Unknown, already ended, or still-running-job obligations and any
-   * non-dashboard caller are refused.
+   * Unknown, already ended, still-running-job and not-yet-attempted obligations
+   * (HQ always tries first) and any non-dashboard caller are refused.
    */
   resolveCleanupObligation(
     actor: Actor,
@@ -978,6 +978,16 @@ export function createHostingOperations(
         new CliError(
           "conflict",
           "This setup is still running; it removes its own temporary files. Try again when it has ended.",
+        ),
+      );
+    // HQ always tries first: an obligation it has not yet attempted is worked by
+    // the alarm within moments, and a person asserting it gone before that has
+    // checked nothing HQ could not have checked itself.
+    if (obligation.attempts === 0)
+      return Promise.reject(
+        new CliError(
+          "conflict",
+          "Novamira HQ has not tried to remove these files yet; it does so automatically within moments. If this is still listed afterwards, mark it resolved then.",
         ),
       );
     // The decision is on record BEFORE the obligation goes away; if it cannot

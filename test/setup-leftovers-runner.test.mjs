@@ -16,7 +16,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { SETTLE_QUIET_MS } from "../dist/cloudflare/jobs/runners/settle.js";
+import {
+  SETTLE_QUIET_MS,
+  settleSetupByRead,
+} from "../dist/cloudflare/jobs/runners/settle.js";
 import { CliError } from "../dist/errors.js";
 import {
   cleanupHostingerSetup,
@@ -498,16 +501,138 @@ test("settled by read: active and ready on the site => succeeded, with a result 
   assert.equal(settled.detail.via, "read");
 });
 
-test("settled by read: nothing is sent to prove it (every provider and site request is a read)", async () => {
-  const account = fakeHostinger({ activationHalf: true });
+/**
+ * Settlement on its own, against a `needs_verification` setup with no
+ * obligations left, through a client that records every method it is asked to
+ * run and refuses everything but the read-only look.
+ */
+async function standaloneSettlement({ account, web, inspect }) {
+  const calls = [];
+  const real = hostingerClient(account);
+  const watched = new Proxy(real, {
+    get(target, key) {
+      const value = target[key];
+      if (typeof value !== "function") return value;
+      return (...args) => {
+        calls.push(String(key));
+        if (String(key) !== "inspectNovamira")
+          throw new Error(`settlement must not call ${String(key)}`);
+        return inspect === undefined
+          ? value.apply(target, args)
+          : inspect(...args);
+      };
+    },
+  });
+  const world = await jobsWorld({
+    fetch: web.fetch,
+    provider: around(watched),
+  });
+  const started = await world.ops.startSetup(ALICE, HOSTINGER_INPUT);
+  assert.ok(world.runtime.jobs.claim(started.jobId));
+  world.runtime.jobs.finish(started.jobId, {
+    status: "needs_verification",
+    message: "unconfirmed",
+  });
+  const before = account.calls.length;
+  const settled = await settleSetupByRead(
+    {
+      jobs: world.runtime.jobs,
+      ledger: world.runtime.ledger,
+      audit: world.runtime.audit,
+      hosting: world.hosting,
+      fetch: web.fetch,
+    },
+    started.jobId,
+    new AbortController().signal,
+  );
+  return {
+    world,
+    id: started.jobId,
+    settled,
+    calls,
+    added: account.calls.slice(before),
+  };
+}
+
+test("settled by read: nothing is sent to prove it (the client is asked to inspect and nothing else; every request is a GET)", async () => {
+  for (const [served, plugin, expected] of [
+    [true, "active", "succeeded"],
+    [false, "absent", "failed"],
+  ]) {
+    const account = fakeHostinger(
+      plugin === "active"
+        ? { existing: { version: "1.12.4", status: "active" } }
+        : {},
+    );
+    const web = site({ served });
+    const run = await standaloneSettlement({ account, web });
+    assert.equal(run.settled.outcome, expected, plugin);
+    assert.deepEqual(run.calls, ["inspectNovamira"]);
+    assert.ok(run.added.length > 0, "it did read");
+    assert.ok(onlyReads(run.added), "every provider request is a GET");
+    assert.ok(
+      web.requests.every(
+        (request) =>
+          request.method === "GET" &&
+          request.url === `${SITE}${PROTECTED_RESOURCE_PATH}`,
+      ),
+      "the only site request is the public readiness document",
+    );
+    assert.equal(job(run.world, run.id).status, expected);
+  }
+});
+
+test("settled by read: it never settles a job that is not waiting, nor one with obligations left", async () => {
+  const account = fakeHostinger({
+    existing: { version: "1.12.4", status: "active" },
+  });
   const web = site();
-  const { world } = await settleScenario({ account, web });
-  const afterSetup = account.calls.length;
-  // Re-running the settlement path adds reads only.
-  const added = account.calls.slice(afterSetup);
-  assert.ok(onlyReads(added));
-  assert.ok(web.requests.every((request) => request.method === "GET"));
-  assert.ok(world);
+  const run = await standaloneSettlement({ account, web });
+  assert.equal(run.settled.outcome, "succeeded");
+  const again = await settleSetupByRead(
+    {
+      jobs: run.world.runtime.jobs,
+      ledger: run.world.runtime.ledger,
+      audit: run.world.runtime.audit,
+      hosting: run.world.hosting,
+      fetch: web.fetch,
+    },
+    run.id,
+    new AbortController().signal,
+  );
+  assert.equal(again.outcome, "not_waiting", "already settled");
+
+  const pending = await jobsWorld({
+    fetch: web.fetch,
+    provider: around(hostingerClient(fakeHostinger())),
+  });
+  const started = await pending.ops.startSetup(ALICE, HOSTINGER_INPUT);
+  pending.runtime.jobs.claim(started.jobId);
+  pending.runtime.ledger.record({
+    jobId: started.jobId,
+    provider: "hostinger",
+    kind: "hostinger-helper",
+    profile: "main",
+    subject: "123",
+  });
+  pending.runtime.jobs.finish(started.jobId, {
+    status: "needs_verification",
+    message: "unconfirmed",
+  });
+  const blocked = await settleSetupByRead(
+    {
+      jobs: pending.runtime.jobs,
+      ledger: pending.runtime.ledger,
+      audit: pending.runtime.audit,
+      hosting: pending.hosting,
+      fetch: web.fetch,
+    },
+    started.jobId,
+    new AbortController().signal,
+  );
+  assert.equal(blocked.outcome, "unproven");
+  assert.match(blocked.message, /not yet confirmed removed/);
+  assert.equal(job(pending, started.jobId).status, "needs_verification");
 });
 
 test("settled by read: active with AI Abilities requested but no readiness document is NOT proven; the operator is told precisely", async () => {
@@ -525,22 +650,42 @@ test("settled by read: active with AI Abilities requested but no readiness docum
   assert.ok(!auditKinds(world).includes("job.settled"));
 });
 
-test("settled by read: active with AI Abilities left alone is enough on the provider's word", async () => {
+test("settled by read: the provider saying 'active' is not enough without the site's readiness document, whatever AI Abilities were asked for", async () => {
+  for (const aiAbilities of [true, false]) {
+    const account = fakeHostinger({
+      existing: { version: "1.12.4", status: "active" },
+    });
+    const { world, id } = await settleScenario({
+      account,
+      web: site({ served: false }),
+      aiAbilities,
+    });
+    // (The run's own readiness check failed, so the job is `failed` outright;
+    // settlement only ever concerns a job whose outcome was unknown.)
+    assert.equal(job(world, id).status, "failed", String(aiAbilities));
+  }
   const account = fakeHostinger({
-    activationHalf: true,
     existing: { version: "1.12.4", status: "active" },
   });
-  const { world, id } = await settleScenario({
+  const run = await standaloneSettlement({
     account,
     web: site({ served: false }),
-    aiAbilities: false,
   });
-  // Existing active Novamira with AI left alone: nothing to place, plain success.
-  assert.equal(
-    job(world, id).status,
-    "failed",
-    "the readiness check of the run itself failed",
-  );
+  assert.equal(run.settled.outcome, "unproven");
+  assert.match(run.settled.message, /does not serve its readiness document/);
+  assert.equal(job(run.world, run.id).status, "needs_verification");
+});
+
+test("settled by read: a provider that says 'inactive' is never called active, even when the site serves the document", async () => {
+  const account = fakeHostinger({
+    existing: { version: "1.12.4", status: "inactive" },
+  });
+  const run = await standaloneSettlement({
+    account,
+    web: site({ served: true }),
+  });
+  assert.equal(run.settled.outcome, "unproven");
+  assert.equal(job(run.world, run.id).status, "needs_verification");
 });
 
 test("settled by read: installed but inactive stays with the operator and says so", async () => {

@@ -68,7 +68,6 @@ export async function settleSetupByRead(
       client,
       hostingProfile: input.profile,
       envId: input.envId,
-      aiAbilities: input.aiAbilities,
       fetch: world.fetch,
       signal,
     });
