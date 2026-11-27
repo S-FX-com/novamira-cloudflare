@@ -14,7 +14,21 @@
   ],
   "workers_dev": false,
   "preview_urls": false,
+  // The custom domain the service is served on. workers.dev and preview URLs are
+  // off, so WITHOUT a route nothing can reach the Worker. Uncomment this, replace
+  // hq.<your-domain> with the host of vars.PUBLIC_ORIGIN (the domain must be a
+  // Cloudflare zone of your account), and keep the two in step: `bun run deploy`
+  // refuses to deploy while they disagree or while a placeholder below remains.
+  // "routes": [{ "pattern": "hq.<your-domain>", "custom_domain": true }],
+  //
+  // The assets directory is GENERATED: `bun run build:assets` (also run by
+  // `bun run deploy`) assembles public/assets from src/web/static and the third
+  // party notices. The Worker serves it only after the session check
+  // (run_worker_first), never publicly.
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true },
+  // The one Workspace Durable Object (idFromName("s-fx")). It is declared through
+  // `exports` (the legacy `migrations` / `new_sqlite_classes` form cannot be mixed
+  // with it); schema changes are the Durable Object's own SQL migrations.
   "durable_objects": { "bindings": [{ "name": "WORKSPACE", "class_name": "Workspace" }] },
   "exports": { "Workspace": { "type": "durable-object", "storage": "sqlite" } },
   // Owned exclusively by @cloudflare/workers-oauth-provider (MCP grants and
@@ -27,19 +41,33 @@
   "kv_namespaces": [{ "binding": "OAUTH_KV" }],
   // wrangler's source: `wrangler deploy` refuses to deploy while one of these is
   // not set on the Worker (a first deploy needs `--secrets-file`); `wrangler dev`
-  // warns. MASTER_KEY_V2...
-  // (rotation) are optional and deliberately not listed. Note: once `secrets` is
-  // defined, `wrangler dev` drops .dev.vars keys that are neither `vars` nor listed
-  // here, so a LOCAL rotation test must list MASTER_KEY_V2 temporarily.
+  // warns. MASTER_KEY_V2... (rotation) are optional and deliberately not listed.
+  // Note: once `secrets` is defined, `wrangler dev` drops .dev.vars keys that are
+  // neither `vars` nor listed here, so a LOCAL rotation test must list
+  // MASTER_KEY_V2 temporarily.
   "secrets": { "required": ["ENTRA_CLIENT_SECRET", "SESSION_SIGNING_KEY", "MASTER_KEY_V1"] },
+  // Workers Paid is required (the Free plan is 10 ms CPU and 50 subrequests).
+  // cpu_ms 300000 is the platform maximum: a setup copies the plugin archive
+  // several times, and one alarm may run up to 14 minutes (the platform allows
+  // 15). There is no cron trigger on purpose: the job scheduler is the Durable
+  // Object alarm, armed whenever work is due.
   "limits": { "cpu_ms": 300000, "subrequests": 10000 },
+  // Workers Logs collects the one JSON line per event the Worker writes
+  // (src/cloudflare/worker.ts installs the sink). Events carry no secret.
   "observability": { "enabled": true, "head_sampling_rate": 1 },
+  // PLACEHOLDERS: PUBLIC_ORIGIN, ENTRA_TENANT_ID and ENTRA_CLIENT_ID below are
+  // obvious fakes. Set all three (and the route above) before deploying;
+  // `bun run deploy` refuses while any of them is still a placeholder.
   "vars": {
     "PUBLIC_ORIGIN": "https://hq.example.com",
     "ENTRA_TENANT_ID": "00000000-0000-0000-0000-000000000000",
     "ENTRA_CLIENT_ID": "00000000-0000-0000-0000-000000000000",
     "ALLOWED_UPN_DOMAINS": "s-fx.com",
     "ENTRA_REQUIRE_ACCT": "true",
+    // Comma-separated Entra object ids (GUIDs) of the administrators who may use
+    // /admin to offboard people. Empty switches the admin routes off.
+    "ADMIN_OIDS": "",
+    // The AGPL section 13 source link shown on the About page.
     "SOURCE_URL": "https://github.com/s-fx-com/novamira-cloudflare"
   }
 }
