@@ -31,7 +31,10 @@
  *
  * Limits and validation: POST only, `Content-Type: application/json`, a body
  * cap (default 128 KiB, `413`), strict UTF-8 and JSON, strict JSON-RPC (no
- * unknown members, no `null` id), and an `Origin` allow-list (`403`).
+ * unknown members, no `null` id), and an `Origin` allow-list (`403`). With a
+ * `toolRateLimiter` each grant also has a call budget (reads and writes
+ * separately; a retryable `rate_limited` tool error), spent only by a call that
+ * already passed the scope and grant checks.
  *
  * **Scopes.** Every tool declares one required scope (`tools/index.ts` holds
  * the matrix). A `tools/call` whose grant lacks it is answered **before

@@ -17,8 +17,8 @@
  *    so a retry of the kill finds it again.
  *
  * As a safety net after step 3 the library's own listing for the user is swept
- * too, which also revokes grants the index never knew (it is a superset in the
- * other direction: grants created before an index row was written). Revoking an
+ * too, which also revokes any grant the index does not know (a registration that
+ * never reached the Durable Object, an index row lost to a reset). Revoking an
  * unknown or already-revoked grant is a no-op in the library.
  *
  * A failure to revoke one grant never stops the others; the result lists the
