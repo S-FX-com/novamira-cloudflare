@@ -53,8 +53,10 @@ import { clearCookie, readCookie, setCookie } from "../auth/cookies.js";
 import {
   defaultClock,
   defaultRandomBytes,
+  hexEncode,
   randomToken,
   timingSafeEqualText,
+  utf8Encode,
   type Clock,
   type RandomBytes,
 } from "../auth/encoding.js";
@@ -89,8 +91,21 @@ import { emitEvent, type McpOAuthEventSink } from "./events.js";
 import type { GrantProps } from "./props.js";
 import type { McpEnv } from "./types.js";
 
-/** The sealed cookie that holds the upstream PKCE verifier and nonce. */
-export const MCP_UPSTREAM_COOKIE = "__Host-hq_mcp_up";
+/**
+ * The sealed cookie that holds the upstream PKCE verifier and nonce. One cookie
+ * per transaction (the name carries a hash prefix of the Entra `state`), as the
+ * library does for its own binding cookies: a second authorization started in
+ * the same browser (another tab, another client) must not overwrite the first
+ * one's.
+ */
+export const MCP_UPSTREAM_COOKIE_PREFIX = "__Host-hq_mcp_up";
+
+export async function upstreamCookieName(state: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", utf8Encode(state)),
+  );
+  return `${MCP_UPSTREAM_COOKIE_PREFIX}-${hexEncode(digest).slice(0, 16)}`;
+}
 export const MCP_UPSTREAM_SEAL_LABEL =
   "novamira-hq/mcp-upstream-transaction/v1";
 const UPSTREAM_TTL_MS = 10 * 60 * 1000;
@@ -429,7 +444,11 @@ export async function handleAuthorizePost(
     );
     upstream.headers.append(
       "Set-Cookie",
-      setCookie(MCP_UPSTREAM_COOKIE, sealed, UPSTREAM_TTL_MS / 1000),
+      setCookie(
+        await upstreamCookieName(upstream.state),
+        sealed,
+        UPSTREAM_TTL_MS / 1000,
+      ),
     );
     return redirectResponse(
       buildMcpUpstreamAuthorizeUrl(deps.auth, {
@@ -453,7 +472,13 @@ async function openUpstreamSeal(
   state: string | null,
   deps: McpAuthorizeDependencies,
 ): Promise<UpstreamSeal> {
-  const sealed = readCookie(request.headers.get("cookie"), MCP_UPSTREAM_COOKIE);
+  const sealed =
+    state === null
+      ? null
+      : readCookie(
+          request.headers.get("cookie"),
+          await upstreamCookieName(state),
+        );
   if (sealed === null) {
     throw new AuthDenied("login_expired", "login_cookie_missing");
   }
@@ -478,22 +503,28 @@ export async function handleUpstreamCallback(
   deps: McpAuthorizeDependencies,
 ): Promise<Response> {
   const params = new URL(request.url).searchParams;
+  const state = single(params, "state");
+  const cookieName = state === null ? null : await upstreamCookieName(state);
   const oauth = helpersOf(env);
   let resumed: Awaited<ReturnType<typeof oauth.finishUpstream>>;
   try {
     resumed = await oauth.finishUpstream(request);
   } catch (error) {
     const headers = new Headers();
-    headers.append("Set-Cookie", clearCookie(MCP_UPSTREAM_COOKIE));
+    if (cookieName !== null) {
+      headers.append("Set-Cookie", clearCookie(cookieName));
+    }
     return failureResponse(error, deps, "resume", headers);
   }
   const { request: original } = resumed;
   // Every response from here on clears both transaction cookies.
   const cookies = resumed.headers;
-  cookies.append("Set-Cookie", clearCookie(MCP_UPSTREAM_COOKIE));
+  if (cookieName !== null) {
+    cookies.append("Set-Cookie", clearCookie(cookieName));
+  }
 
   try {
-    const seal = await openUpstreamSeal(request, single(params, "state"), deps);
+    const seal = await openUpstreamSeal(request, state, deps);
 
     if (params.getAll("error").length > 0) {
       // Cancelled or refused at Microsoft. Only the OAuth `error` literal is

@@ -17,6 +17,10 @@ import {
   signInAndExchange,
 } from "./cloudflare-mcp-support.mjs";
 
+/** The per-transaction sealed upstream cookie in a jar (its name carries a hash of the state). */
+const upstreamName = (jar) =>
+  [...jar.keys()].find((name) => name.startsWith("__Host-hq_mcp_up-"));
+
 /* ------------------------------ consent ------------------------------- */
 
 async function tokenScopes(harness, options) {
@@ -429,7 +433,7 @@ for (const [label, claims, status, pattern] of MEMBER_FAILURES) {
     );
     assert.doesNotMatch(harness.kv.dump(), /^grant:/mu);
     // The transaction cookies are cleared on the failure.
-    assert.ok(!browser.cookies.has("__Host-hq_mcp_up"));
+    assert.equal(upstreamName(browser.cookies), undefined);
     assert.ok(
       harness.events.some((event) => event.type === "upstream_denied"),
       "the failure is observable",
@@ -481,10 +485,10 @@ test("the upstream transaction is bound to the browser, single-use and tamper-ev
 
   // The library's cookie is right but the sealed verifier cookie is missing or forged.
   const mutations = [
-    (jar) => jar.delete("__Host-hq_mcp_up"),
-    (jar) => jar.set("__Host-hq_mcp_up", `${jar.get("__Host-hq_mcp_up")}x`),
-    (jar) => jar.set("__Host-hq_mcp_up", "v1.AAAA.BBBB"),
-    (jar) => jar.set("__Host-hq_mcp_up", "garbage"),
+    (jar) => jar.delete(upstreamName(jar)),
+    (jar) => jar.set(upstreamName(jar), `${jar.get(upstreamName(jar))}x`),
+    (jar) => jar.set(upstreamName(jar), "v1.AAAA.BBBB"),
+    (jar) => jar.set(upstreamName(jar), "garbage"),
   ];
   for (const mutate of mutations) {
     const victim = createBrowser(harness);
@@ -535,7 +539,10 @@ test("the upstream callback binds the ID token to this transaction's nonce and t
   const first = await start();
   const second = await start();
   const jar = new Map(first.browser.cookies);
-  jar.set("__Host-hq_mcp_up", second.browser.cookies.get("__Host-hq_mcp_up"));
+  jar.set(
+    upstreamName(first.browser.cookies),
+    second.browser.cookies.get(upstreamName(second.browser.cookies)),
+  );
   first.browser.cookies = jar;
   const swapped = await first.browser.get(
     harness.mock.authorize(first.location),
@@ -574,6 +581,44 @@ test("the sealed upstream cookie expires after ten minutes even if the library's
       (event) =>
         event.type === "upstream_denied" && event.reason === "login_expired",
     ),
+  );
+});
+
+test("two authorizations in flight in one browser do not clobber each other", async (t) => {
+  const harness = await createHarness(t);
+  const browser = createBrowser(harness);
+  const begin = async () => {
+    const pair = await pkce();
+    const page = await browser.get(
+      authorizeUrl({
+        challenge: pair.challenge,
+        state: `state-${pair.challenge.slice(0, 6)}`,
+      }),
+    );
+    const posted = await browser.post(`${ORIGIN}/authorize`, {
+      handle: consentHandle(await page.text()),
+      decision: "approve",
+      scope: "hq:read",
+    });
+    return { pair, location: posted.headers.get("location") };
+  };
+  const first = await begin();
+  const second = await begin();
+  const names = [...browser.cookies.keys()].filter((name) =>
+    name.startsWith("__Host-hq_mcp_up-"),
+  );
+  assert.equal(names.length, 2, "one sealed cookie per transaction");
+  // Finish them out of order.
+  const secondDone = await browser.get(harness.mock.authorize(second.location));
+  const firstDone = await browser.get(harness.mock.authorize(first.location));
+  for (const done of [secondDone, firstDone]) {
+    assert.equal(done.status, 302);
+    assert.ok(new URL(done.headers.get("location")).searchParams.get("code"));
+  }
+  assert.equal(
+    upstreamName(browser.cookies),
+    undefined,
+    "each transaction cleared its own cookie",
   );
 });
 

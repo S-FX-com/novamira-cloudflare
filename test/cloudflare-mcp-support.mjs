@@ -18,7 +18,7 @@
  * loaded lazily by `loadMcp()`.
  */
 
-import { registerHooks } from "node:module";
+import * as nodeModule from "node:module";
 
 import {
   authEnv,
@@ -34,17 +34,35 @@ globalThis.Cloudflare = {
   compatibilityFlags: { global_fetch_strictly_public: true },
 };
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
+const WORKERS_STUB =
+  "data:text/javascript,export class WorkerEntrypoint {}; export class DurableObject {}";
+
+if (
+  typeof nodeModule.registerHooks === "function" &&
+  process.env.NOVAMIRA_TEST_ASYNC_HOOKS !== "1"
+) {
+  // Node 22.15+: synchronous, in-thread hooks.
+  nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "cloudflare:workers") {
+        return { url: WORKERS_STUB, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+} else {
+  // Node 22.0 - 22.14 (the repo says ">=22"): the older, asynchronous loader hooks.
+  const loader = `export async function resolve(specifier, context, nextResolve) {
     if (specifier === "cloudflare:workers") {
-      return {
-        url: "data:text/javascript,export class WorkerEntrypoint {}; export class DurableObject {}",
-        shortCircuit: true,
-      };
+      return { url: ${JSON.stringify(WORKERS_STUB)}, shortCircuit: true };
     }
     return nextResolve(specifier, context);
-  },
-});
+  }`;
+  nodeModule.register(
+    `data:text/javascript,${encodeURIComponent(loader)}`,
+    import.meta.url,
+  );
+}
 
 export const ORIGIN = "https://hq.s-fx.com";
 export const RESOURCE = `${ORIGIN}/mcp`;

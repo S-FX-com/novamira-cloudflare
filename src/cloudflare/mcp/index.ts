@@ -18,7 +18,8 @@
 
 export { createMcpApiHandler, originAllowed } from "./api-handler.js";
 export {
-  MCP_UPSTREAM_COOKIE,
+  MCP_UPSTREAM_COOKIE_PREFIX,
+  upstreamCookieName,
   handleAuthorizeGet,
   handleAuthorizePost,
   handleUpstreamCallback,
