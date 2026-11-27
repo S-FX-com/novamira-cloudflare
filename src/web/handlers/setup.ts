@@ -46,7 +46,6 @@ import {
   JOB_STREAM_MAX_MS,
   runJobStream,
   streamRev,
-  type ActorRouteContext,
 } from "./job-stream.js";
 
 /** The prefix the job route is mounted on, and the one it strips. */
@@ -224,13 +223,8 @@ export function createSetupJobHandler(context: RouteContext): RouteHandler {
         404,
       );
     }
-    // No signed-in user means no job is visible: the same 404 as an unknown id.
-    const actor = (context as ActorRouteContext).actor;
-    const known =
-      actor === undefined
-        ? undefined
-        : await context.setupJobs.getFor(actor, parsed.id);
-    if (actor === undefined || known === undefined) {
+    const known = await context.setupJobs.getFor(context.actor, parsed.id);
+    if (known === undefined) {
       return jsonFailure(
         new CliError("not_found", "Setup job not found."),
         404,
@@ -261,7 +255,7 @@ export function createSetupJobHandler(context: RouteContext): RouteHandler {
             now: context.now,
             pollMs,
             maxMs: JOB_STREAM_MAX_MS,
-            read: () => context.setupJobs.getFor(actor, parsed.id),
+            read: () => context.setupJobs.getFor(context.actor, parsed.id),
             signature: setupSignature,
             wantsStream: (job) => isActiveStatus(job.status),
             paint: (job, nextRev) => {

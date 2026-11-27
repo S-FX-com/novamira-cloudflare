@@ -39,7 +39,6 @@
  * browser was run.
  */
 
-import { CliError } from "../../errors.js";
 import type { Actor } from "../../cloudflare/actor.js";
 import type { DashboardRequest } from "../request.js";
 import type { RouteContext } from "../routes.js";
@@ -50,21 +49,9 @@ export { JOB_STREAM_MAX_MS };
 /** Default gap between two reads of a job row while a stream is open. */
 export const JOB_STREAM_POLL_MS = 1_000;
 
-/** The route context plus the signed-in user the Worker handed to the Durable Object. */
-export type ActorRouteContext = RouteContext & { readonly actor?: Actor };
-
-/**
- * The signed-in user of this request. Fails closed: a handler that reaches a job
- * operation without one is a wiring bug, never an anonymous caller.
- */
+/** The signed-in user of this request (the route context always carries one). */
 export function actorOf(context: RouteContext): Actor {
-  const actor = (context as ActorRouteContext).actor;
-  if (actor === undefined)
-    throw new CliError(
-      "internal_error",
-      "This request has no signed-in user. Sign in again.",
-    );
-  return actor;
+  return context.actor;
 }
 
 /** `?rev=` of a stream request: a small non-negative integer, else 0. */

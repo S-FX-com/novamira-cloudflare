@@ -19,9 +19,6 @@ import {
 } from "../guarded-client.js";
 import type { JobWorld } from "../world.js";
 
-/** `historyClient`'s history parameter, whichever nominal type it declares. */
-type HistoryParameter = Parameters<typeof historyClient>[2];
-
 export interface JobClients {
   /** The undecorated client: reads that must not be journalled, cleanup. */
   readonly raw: ProviderClient;
@@ -59,7 +56,7 @@ export async function buildJobClients(
   const client = historyClient(
     guarded ?? raw,
     profile,
-    world.history as unknown as HistoryParameter,
+    world.history,
     currentJobChannel,
   );
   return { raw, guarded, client };

@@ -273,6 +273,11 @@ const DENIED_PAGES: Readonly<Record<AuthDeniedCode, DeniedPage>> = {
     heading: "The request could not be verified",
     body: `Go back to the app and start again.`,
   },
+  principal_disabled: {
+    status: 403,
+    heading: "Access has been disabled",
+    body: "An administrator has disabled your access to Novamira HQ. Ask an administrator to re-enable it, then start again.",
+  },
   internal_error: {
     status: 500,
     heading: "Something went wrong",
