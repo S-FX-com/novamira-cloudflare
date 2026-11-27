@@ -15,6 +15,10 @@ import { redactAssociatedText } from "../output/redact.js";
 import type { ProviderClient } from "./client.js";
 import { redactOperationText, releaseOperationSecrets } from "./redaction.js";
 import type { OperationStatus } from "./types.js";
+// An intentional import cycle: `verified-action.ts` needs this module's polling
+// and failure mapping, and the one-shot observer below needs its completion
+// predicate. Both sides only call each other at run time, never at load time.
+import { hasVerifiedCompletion } from "./verified-action.js";
 
 export interface WaitForOperationOptions {
   readonly intervalSeconds: number;
@@ -150,4 +154,50 @@ export function operationFailure(status: OperationStatus): CliError {
       },
     },
   );
+}
+
+/**
+ * What one read-only look at a provider operation shows. The resumable jobs
+ * (DESIGN section 6) poll an accepted push or restore with this instead of
+ * holding one process open for up to 24 hours: each call is a single
+ * `operationStatus` read, never a re-send.
+ *
+ * `inconclusive` is deliberately not `failed`. A response about some other
+ * operation, a synthetic `done` without evidence, or a state HQ cannot act on
+ * says nothing about whether the provider applied the change, and telling an
+ * operator it failed invites a second write over one that may have succeeded.
+ */
+export type OperationObservation =
+  | { readonly state: "completed"; readonly status: OperationStatus }
+  | { readonly state: "failed"; readonly status: OperationStatus }
+  | { readonly state: "pending"; readonly status: OperationStatus }
+  | {
+      readonly state: "inconclusive";
+      readonly reason: "unverified_response" | "unknown_state";
+    };
+
+/**
+ * Read the provider's status for `operationId` once and classify it with the
+ * same positive-evidence rule `waitForVerifiedAction` applies. A transport
+ * failure rejects; the caller treats it as "could not check", never as "failed".
+ */
+export async function observeOperation(
+  client: ProviderClient,
+  operationId: string,
+): Promise<OperationObservation> {
+  const status = await client.operationStatus(operationId);
+  if (
+    status.provider !== client.provider ||
+    status.operationId !== operationId ||
+    status.raw == null
+  )
+    return { state: "inconclusive", reason: "unverified_response" };
+  if (hasVerifiedCompletion(status, client.provider, operationId))
+    return { state: "completed", status };
+  if (status.failed) return { state: "failed", status };
+  // Neither completed nor failed, yet the provider says it is done or answered
+  // outside 2xx: the answer does not describe a state we can act on.
+  if (status.done || status.status < 200 || status.status >= 300)
+    return { state: "inconclusive", reason: "unknown_state" };
+  return { state: "pending", status };
 }

@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   backupCatalogContains,
+  dispatchBackupRestore,
   executeBackupRestore,
+  pollBackupRestore,
   prepareBackupRestore,
 } from "../dist/hosting/backup-restore.js";
 
@@ -200,6 +202,63 @@ test("restore works without create capability and never creates a backup", async
     },
     { operationStatus: "restore-backup" },
   ]);
+});
+
+test("restore dispatch re-verifies the catalog, sends one restore and never polls", async () => {
+  const provider = client();
+  const plan = await prepareBackupRestore(provider, SELECTION);
+  provider.calls.length = 0;
+  const dispatched = await dispatchBackupRestore(provider, plan);
+  assert.equal(dispatched.restore.operationId, "restore-backup");
+  assert.deepEqual(provider.calls, [
+    { kind: "capabilities" },
+    { kind: "backups", envId: "target" },
+    {
+      kind: "restore-backup",
+      targetEnvId: "target",
+      body: { backup_id: 42, notified_user_id: "user-7" },
+    },
+  ]);
+});
+
+test("restore dispatch never sends when the backup left the target's catalog", async () => {
+  const plan = await prepareBackupRestore(client(), SELECTION);
+  const provider = client({ catalog: { backups: [{ id: 7 }] } });
+  await assert.rejects(dispatchBackupRestore(provider, plan), {
+    code: "not_found",
+  });
+  assert.equal(
+    provider.calls.some((call) => call.kind === "restore-backup"),
+    false,
+  );
+});
+
+test("restore polling reads one status and sends nothing", async () => {
+  const provider = client();
+  const plan = await prepareBackupRestore(provider, SELECTION);
+  provider.calls.length = 0;
+  const observed = await pollBackupRestore(provider, plan, "op-9");
+  assert.equal(observed.state, "completed");
+  assert.deepEqual(provider.calls, [{ operationStatus: "op-9" }]);
+  const pending = await pollBackupRestore(
+    client({
+      operationStatus: (operationId) => ({
+        provider: "kinsta",
+        operationId,
+        status: 200,
+        done: false,
+        failed: false,
+        raw: { state: "running" },
+      }),
+    }),
+    plan,
+    "op-9",
+  );
+  assert.equal(pending.state, "pending");
+  await assert.rejects(
+    pollBackupRestore(client(), { ...plan, provider: "plesk" }, "op-9"),
+    { code: "conflict" },
+  );
 });
 
 test("non-Kinsta restore ids remain opaque strings", async () => {
