@@ -26,6 +26,7 @@ import {
 
 const { ANONYMOUS_ROUTES } = await import("../dist/cloudflare/http/guards.js");
 const { isOAuthRoute } = await import("../dist/cloudflare/worker/entry.js");
+const { guardsFor } = await import("../dist/cloudflare/worker/pipeline.js");
 
 const FETCH = { "sec-fetch-mode": "cors", "sec-fetch-site": "same-origin" };
 
@@ -56,16 +57,17 @@ test("Host is refused (421) BEFORE the OAuth library sees the request, on every 
   assert.equal(w.world.stub.calls.length, 0, "the Workspace was never reached");
 });
 
-test("the Host header must also match, not only the URL host", async (t) => {
-  const w = await entryWorld(t);
-  const response = await w.fetch(
-    new Request(`${ORIGIN}/.well-known/oauth-authorization-server`, {
-      headers: { host: "evil.example" },
-    }),
-  );
-  // (Node's Request drops a forbidden Host header; the guard checks both
-  // when the runtime exposes one.)
-  assert.ok([200, 421].includes(response.status));
+test("the Host HEADER must also match, not only the URL host (a Request object in node drops a Host header, so the guard is called with a plain request shape)", () => {
+  const request = (host) => ({
+    url: `${ORIGIN}/mcp`,
+    method: "POST",
+    headers: { get: (name) => (name.toLowerCase() === "host" ? host : null) },
+  });
+  assert.equal(guardsFor(request("evil.example"), ORIGIN)?.status, 421);
+  assert.equal(guardsFor(request("hq.s-fx.com:443"), ORIGIN)?.status, 421);
+  assert.equal(guardsFor(request("HQ.S-FX.COM"), ORIGIN)?.status, 421);
+  assert.equal(guardsFor(request("hq.s-fx.com"), ORIGIN), null);
+  assert.equal(guardsFor(request(null), ORIGIN), null);
 });
 
 test("the anonymous route set is EXACTLY the designed one: each answers without a session, everything else wants one", async (t) => {
