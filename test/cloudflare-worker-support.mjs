@@ -232,6 +232,7 @@ export async function createWorld(options = {}) {
   const app = fakeApp();
   const logs = [];
   const log = (event) => logs.push(event);
+  options.configure?.({ app, storage, clock });
   const workspace = await bootWorkspace({
     storage,
     env,
