@@ -112,9 +112,18 @@ test("backup and restore outcomes use shared panels without misleading refresh a
       backupId: "backup-123",
       expiresAt: Date.now() + 60000,
     };
-    for (const status of ["running", "completed", "needs_verification"]) {
+    for (const status of ["running", "succeeded", "needs_verification"]) {
       const markup = renderHtml(
-        renderRestore({ target, job: { review, status } }),
+        renderRestore({
+          target,
+          job: {
+            review,
+            status,
+            message: "The outcome was not confirmed.",
+            startedAt: Date.now(),
+            finishedAt: null,
+          },
+        }),
       );
       assert.match(markup, /ui-panel-body/);
       assert.match(markup, /<strong>example.com<\/strong>/);

@@ -140,6 +140,8 @@ export function makeProvider(options = {}) {
     /** Awaited after the provider "applied" the request, before it answers. */
     afterApplied: options.afterApplied,
     onStatus: options.onStatus,
+    /** Replace the capability document (a list of `{ name, supported }`). */
+    capabilities: options.capabilities,
     queueStatus: (status) => statuses.push(status),
     mutatingCalls: () =>
       requests.filter((request) => {
@@ -161,12 +163,14 @@ export function makeProvider(options = {}) {
         read: async (request) => {
           self.reads.push(request);
           if (request.kind === "capabilities")
-            return [
-              { name: "envs.push", supported: true },
-              { name: "backups.list", supported: true },
-              { name: "backups.create", supported: true },
-              { name: "backups.restore", supported: true },
-            ];
+            return (
+              self.capabilities ?? [
+                { name: "envs.push", supported: true },
+                { name: "backups.list", supported: true },
+                { name: "backups.create", supported: true },
+                { name: "backups.restore", supported: true },
+              ]
+            );
           if (request.kind === "backups") return { backups: [{ id: 42 }] };
           return [];
         },
@@ -365,6 +369,7 @@ export async function jobsWorld(options = {}) {
     instance,
     engine: first.engine,
     runtime: first.runtime,
+    hosting: first.hosting,
     ops: first.engine.operations,
     audit: () => first.runtime.audit.list({ limit: 200 }),
   };
