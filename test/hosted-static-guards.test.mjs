@@ -110,7 +110,6 @@ const FORBIDDEN = new Set([
   "cluster",
   "worker_threads",
   "vm",
-  "net",
   "tls",
   "dns",
   "dns/promises",
@@ -148,6 +147,10 @@ const ALLOWED_IN_CLOSURE = new Map([
   ["events", "EventEmitter, in-memory only"],
   ["stream", "in-memory streams only"],
   ["stream/web", "the Web streams classes"],
+  [
+    "net",
+    "`isIP`, `isIPv4` and `isIPv6` only (pure parsing); the sockets are checked below",
+  ],
   ["string_decoder", "pure decoding"],
 ]);
 
@@ -177,6 +180,42 @@ test("nothing under src/ imports a Node built-in that workerd cannot or must not
     [...EXEMPT.keys()].filter((name) => !used.has(name)),
     [],
     "remove the exemptions that no file needs any more",
+  );
+});
+
+test("node:net may be imported for isIP parsing only, never for a socket", () => {
+  const importing = [];
+  for (const { name, code } of FILES) {
+    // Every way of naming the module, then the clause must be a named import
+    // of the three pure parsers; `import net from`, `* as net`, a bare
+    // `import "node:net"`, a re-export or a dynamic `import()` all fail.
+    const clauses = [
+      ...code.matchAll(
+        /import\s+(?:type\s+)?([^"';]*?)\s*from\s*["'](?:node:)?net["']/gu,
+      ),
+    ].map((match) => match[1].trim());
+    const others =
+      (code.match(/["'](?:node:)?net["']/gu) ?? []).length - clauses.length;
+    if (clauses.length + Math.max(others, 0) === 0) continue;
+    importing.push(name);
+    assert.equal(
+      others,
+      0,
+      `${name} names node:net in a form other than a static import`,
+    );
+    for (const clause of clauses)
+      assert.match(
+        clause,
+        /^\{\s*(?:isIP|isIPv4|isIPv6)(?:\s*,\s*(?:isIP|isIPv4|isIPv6))*\s*,?\s*\}$/u,
+        `${name} imports more than isIP from node:net: ${clause}`,
+      );
+  }
+  // The scan itself recognises the bad forms.
+  const bad = stripComments('import net from "node:net";\nimport("net");');
+  assert.equal((bad.match(/["'](?:node:)?net["']/gu) ?? []).length, 2);
+  assert.ok(
+    importing.every((name) => !EXEMPT.has(name)),
+    "the exempt files are not the ones that parse IPs",
   );
 });
 

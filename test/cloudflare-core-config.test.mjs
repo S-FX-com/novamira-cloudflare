@@ -416,6 +416,11 @@ test("only stored credential references are accepted, on write and in the schema
     { type: "file", path: "/etc/passwd" },
     { type: "weird" },
     {},
+    // A foreign type that carries a perfectly well-formed stored id: only the
+    // type check can refuse these, so they pin it on its own.
+    { type: "env", id: STORED_ID },
+    { type: "file", id: STORED_ID },
+    { type: "STORED", id: STORED_ID },
   ]) {
     await assert.rejects(
       config.upsertHostingProfile("p", { provider: "kinsta", credential }),
@@ -434,6 +439,25 @@ test("only stored credential references are accepted, on write and in the schema
     () => requireStoredReference(storedCredential("short"), "c"),
     CredentialPolicyError,
   );
+  // Directly, without the repository's own pre-check in front of it.
+  for (const credential of [
+    { type: "env", id: STORED_ID },
+    { type: "file", id: STORED_ID },
+    { type: "env", name: "KINSTA_API_KEY" },
+    null,
+    undefined,
+    "stored",
+    42,
+  ])
+    assert.throws(
+      () => requireStoredReference(credential, "c"),
+      (error) => {
+        assert.ok(error instanceof CredentialPolicyError);
+        assert.doesNotMatch(error.message, /KINSTA_API_KEY/);
+        return true;
+      },
+      JSON.stringify(credential) ?? "undefined",
+    );
   assert.equal(
     requireStoredReference(storedCredential(STORED_ID), "c").id,
     STORED_ID,

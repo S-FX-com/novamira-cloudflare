@@ -52,17 +52,14 @@ export const DEFAULT_SANDYWP_API_BASE_URL = "https://app.sandywp.com";
 export const DEFAULT_SANDYWP_CREDENTIAL_ENV = "SANDYWP_API_KEY";
 export const DEFAULT_PRESSABLE_API_BASE_URL = "https://my.pressable.com/v1";
 export const DEFAULT_PRESSABLE_CREDENTIAL_ENV = "PRESSABLE_CLIENT_SECRET";
-export const DEFAULT_PRESSABLE_CLIENT_ID_ENV = "PRESSABLE_CLIENT_ID";
 export const DEFAULT_PRESSABLE_TOKEN_URL =
   "https://my.pressable.com/auth/token";
 export const DEFAULT_PANTHEON_API_BASE_URL = "https://api.pantheon.io";
 export const DEFAULT_PANTHEON_CREDENTIAL_ENV = "PANTHEON_MACHINE_TOKEN";
 export const DEFAULT_WPENGINE_API_BASE_URL = "https://api.wpengineapi.com/v1";
 export const DEFAULT_WPENGINE_CREDENTIAL_ENV = "WPE_API_PASSWORD";
-export const DEFAULT_WPENGINE_API_USER_ID_ENV = "WPE_API_USER_ID";
 export const DEFAULT_ROCKETNET_API_BASE_URL = "https://api.rocket.net";
 export const DEFAULT_ROCKETNET_CREDENTIAL_ENV = "ROCKETNET_PASSWORD";
-export const DEFAULT_ROCKETNET_USERNAME_ENV = "ROCKETNET_USERNAME";
 export const DEFAULT_HOSTINGER_API_BASE_URL =
   "https://developers.hostinger.com";
 export const DEFAULT_HOSTINGER_CREDENTIAL_ENV = "HOSTINGER_API_TOKEN";
@@ -79,12 +76,10 @@ export const DEFAULT_XCLOUD_CREDENTIAL_ENV = "XCLOUD_API_TOKEN";
 // provide its own panel URL and username before the adapter makes a request.
 export const DEFAULT_CPANEL_API_BASE_URL = "https://cpanel.invalid:2083";
 export const DEFAULT_CPANEL_CREDENTIAL_ENV = "CPANEL_API_TOKEN";
-export const DEFAULT_CPANEL_USERNAME_ENV = "CPANEL_USERNAME";
 // WHM is self-hosted. This placeholder is never contacted: a profile must
 // provide its own WHM URL before the adapter makes a request.
 export const DEFAULT_WHM_API_BASE_URL = "https://whm.invalid:2087";
 export const DEFAULT_WHM_CREDENTIAL_ENV = "WHM_API_TOKEN";
-export const DEFAULT_WHM_USERNAME_ENV = "WHM_USERNAME";
 
 export interface ProviderDefaults {
   readonly apiBaseUrl: string;
@@ -92,14 +87,10 @@ export interface ProviderDefaults {
    * Legacy: hosted HQ has no `env` credential references and reads no
    * environment. Kept only because the live-provider workflow scan
    * (`test/provider-live-contract.test.mjs`) uses these names to prove no CI
-   * workflow carries a provider credential.
+   * workflow carries a provider credential. (The identity half of a two-part
+   * credential is the profile's `companyId`; it never had a variable here.)
    */
   readonly credentialEnv: string;
-  /**
-   * Legacy: the identity half of a two-part credential now comes from the
-   * profile's `companyId`; nothing reads this variable any more.
-   */
-  readonly identityEnv?: string;
   /** OAuth token endpoint, for providers that exchange a client secret. */
   readonly tokenUrl?: string;
 }
@@ -126,18 +117,15 @@ export const PROVIDER_DEFAULTS: Readonly<
   pressable: {
     apiBaseUrl: DEFAULT_PRESSABLE_API_BASE_URL,
     credentialEnv: DEFAULT_PRESSABLE_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_PRESSABLE_CLIENT_ID_ENV,
     tokenUrl: DEFAULT_PRESSABLE_TOKEN_URL,
   },
   wpengine: {
     apiBaseUrl: DEFAULT_WPENGINE_API_BASE_URL,
     credentialEnv: DEFAULT_WPENGINE_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_WPENGINE_API_USER_ID_ENV,
   },
   rocketnet: {
     apiBaseUrl: DEFAULT_ROCKETNET_API_BASE_URL,
     credentialEnv: DEFAULT_ROCKETNET_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_ROCKETNET_USERNAME_ENV,
   },
   hostinger: {
     apiBaseUrl: DEFAULT_HOSTINGER_API_BASE_URL,
@@ -158,12 +146,10 @@ export const PROVIDER_DEFAULTS: Readonly<
   cpanel: {
     apiBaseUrl: DEFAULT_CPANEL_API_BASE_URL,
     credentialEnv: DEFAULT_CPANEL_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_CPANEL_USERNAME_ENV,
   },
   whm: {
     apiBaseUrl: DEFAULT_WHM_API_BASE_URL,
     credentialEnv: DEFAULT_WHM_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_WHM_USERNAME_ENV,
   },
 };
 
