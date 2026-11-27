@@ -50,7 +50,7 @@ import type { DashboardResponse } from "../responses.js";
 import type { RouteContext, RouteHandler } from "../routes.js";
 import { parseSiteBrowser, readQuerySignals } from "../signals-input.js";
 import { ALL_PROFILES_SENTINEL } from "../signals.js";
-import type { SitesResult } from "../services/sites.js";
+import { restrictToProfiles, type SitesResult } from "../services/sites.js";
 import type { SseStream } from "../sse.js";
 import { renderSitesResult, renderSitesStatus } from "../views/sites.js";
 import { EMPTY_NOTICE, type DashboardNotice } from "../views/types.js";
@@ -132,6 +132,26 @@ export function patchSites(
   patchToast(stream, toastNotice);
 }
 
+/**
+ * A stored snapshot, restricted to the hosting accounts that exist now.
+ *
+ * The inventory is a cache of provider answers and an account can be removed or
+ * re-pointed after the answer was stored; a snapshot is only ever shown through
+ * here, so a removed account's sites cannot reappear.
+ */
+async function currentSnapshot(
+  context: RouteContext,
+  options: SiteRequestOptions,
+): Promise<SitesResult | undefined> {
+  const snapshot = context.sites.snapshot(options.profile, options.includeEnvs);
+  if (snapshot === undefined) return undefined;
+  const view = await context.loadConfigView();
+  return restrictToProfiles(
+    snapshot,
+    new Map(view.profiles.map((entry) => [entry.name, entry.provider])),
+  );
+}
+
 export function createSitesHandler(context: RouteContext): RouteHandler {
   return (request): DashboardResponse => ({
     kind: "sse",
@@ -146,7 +166,7 @@ export function createSitesHandler(context: RouteContext): RouteHandler {
       try {
         options = siteRequestOptions(request);
         const result = parseBoolean(request.query.get("cached"))
-          ? context.sites.snapshot(options.profile, options.includeEnvs)
+          ? await currentSnapshot(context, options)
           : await context.sites.list(options);
         patchSites(stream, options, result, EMPTY_NOTICE);
       } catch (error) {
@@ -155,9 +175,8 @@ export function createSitesHandler(context: RouteContext): RouteHandler {
           path: "/_dashboard/sites",
           code: cliError.code,
         });
-        const cached = context.sites.snapshot(
-          options.profile,
-          options.includeEnvs,
+        const cached = await currentSnapshot(context, options).catch(
+          () => undefined,
         );
         patchSites(stream, options, cached, {
           level: "danger",

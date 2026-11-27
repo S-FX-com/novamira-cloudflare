@@ -5,10 +5,11 @@ import {
   attentionEntries,
   type HistoryEntry,
   type HistoryStatus,
-} from "../../history/index.js";
+} from "../../history/entry.js";
 import * as ds from "../datastar.js";
 import { copyReport } from "../expr.js";
 import { html, attr, idAttr, hrefAttr, url, type Html } from "../html.js";
+import { historyActorLabel } from "../identity.js";
 
 export type HistoryView = readonly HistoryEntry[];
 const LABELS: Record<HistoryStatus, string> = {
@@ -45,7 +46,23 @@ function detail(label: string, value: string | undefined): Html | false {
 }
 
 function requestCard(entry: HistoryEntry): Html {
-  return html`<article${idAttr(`request-${entry.id}`)} class="history-request"><header class="history-request-head"><div><h3>${actionLabel(entry.action)}</h3><p>${entry.targetUrl ?? entry.profile}</p></div><div class="history-request-status"><strong>${LABELS[entry.status]}</strong><time>${dateLabel(entry.startedAt)}</time></div></header>${entry.action === "push-environment" ? html`<a class="text-link"${hrefAttr(url("/push", { job: entry.pushJobId ?? entry.id }))}>Open push and check status</a>` : false}<details><summary>Technical details</summary><dl class="details-list">${detail("Request", entry.action)}${detail("Hosting account", entry.profile)}${detail("Started", entry.startedAt)}${detail("Last observed", entry.updatedAt)}${detail("Source", entry.channel)}${detail("Site ID", entry.siteId)}${detail("Source environment ID", entry.sourceEnvironmentId)}${detail("Target environment ID", entry.environmentId)}${detail("Scope", entry.scope)}${detail("Provider operation", entry.operationId)}${detail("Request error", entry.errorCode)}${detail("Workflow", entry.workflowKind)}${detail("Workflow ID", entry.workflowId)}${detail("Workflow outcome", entry.workflowStatus)}${detail("Workflow error", entry.workflowErrorCode)}</dl></details>${verificationAction(entry)}</article>`;
+  return html`<article${idAttr(`request-${entry.id}`)} class="history-request"><header class="history-request-head"><div><h3>${actionLabel(entry.action)}</h3><p>${entry.targetUrl ?? entry.profile}</p></div><div class="history-request-status"><strong>${LABELS[entry.status]}</strong><time>${dateLabel(entry.startedAt)}</time></div></header>${entry.action === "push-environment" ? html`<a class="text-link"${hrefAttr(url("/push", { job: entry.pushJobId ?? entry.id }))}>Open push and check status</a>` : false}<details><summary>Technical details</summary><dl class="details-list">${detail("Request", entry.action)}${detail("Hosting account", entry.profile)}${detail("Started", entry.startedAt)}${detail("Last observed", entry.updatedAt)}${detail("Source", entry.channel)}${detail("Started by", historyActorLabel(entry))}${detail("Site ID", entry.siteId)}${detail("Source environment ID", entry.sourceEnvironmentId)}${detail("Target environment ID", entry.environmentId)}${detail("Scope", entry.scope)}${detail("Provider operation", entry.operationId)}${detail("Request error", entry.errorCode)}${detail("Workflow", entry.workflowKind)}${detail("Workflow ID", entry.workflowId)}${detail("Workflow outcome", entry.workflowStatus)}${detail("Workflow error", entry.workflowErrorCode)}</dl></details>${verificationAction(entry)}</article>`;
+}
+
+/**
+ * One entry as a line-per-field report.
+ *
+ * The raw object is not printed: it carries the actor's full Entra object id, and
+ * the report is something people paste into chats. The actor appears as the label
+ * the cards show (UPN, else a short id), under one name.
+ */
+function reportLines(entry: HistoryEntry): string {
+  const lines = Object.entries(entry)
+    .filter(([key]) => key !== "actorOid" && key !== "actorUpn")
+    .map(([key, value]) => `${key}: ${String(value)}`);
+  const actor = historyActorLabel(entry);
+  if (actor !== undefined) lines.push(`startedBy: ${actor}`);
+  return lines.join("\n");
 }
 
 function verificationAction(entry: HistoryEntry): Html | false {
@@ -110,11 +127,7 @@ export function renderHistoryPage(
   return html`<section class="page history-page"><header class="page-head"><div><h1>Hosting history</h1><p>Your recent hosting actions.</p></div><div class="button-row"><a class="button secondary" href="/hosting-accounts">Hosting accounts</a><a class="button secondary"${hrefAttr(historyUrl)}>Refresh list</a></div></header><form class="panel history-filter" method="get" action="/hosting-activity"><label for="history-profile">Hosting account</label><select id="history-profile" name="profile"><option value="">All accounts</option>${profiles.map((name) => html`<option${attr("value", name)}${name === profile ? attr("selected", "") : false}>${name}</option>`)}</select><button class="button secondary" type="submit">Apply</button></form><section class="how-to-card">${attention.length ? html`<p class="field-help">Some results could not be confirmed. Check them in your hosting account before repeating an action.</p>` : false}${entries.length ? html`<div class="history-requests">${historyCards(entries)}</div>` : html`<p>No hosting actions yet.</p>`}<details class="history-help"><summary>Technical report</summary><p>Refresh reads the saved history only; it does not check the provider or repeat operations. To check a push, open its job.</p><p>Up to 500 requests are kept; unresolved work is retained. Actions taken inside a WordPress site and changes made outside Novamira HQ are not included. A failed workflow does not undo its earlier requests.</p>${
     entries.length
       ? html`<button class="button secondary" type="button"${ds.on("click", copyReport("history-copy-report", "history-copy-status"))}>Copy report</button><span id="history-copy-status" role="status" aria-live="polite"></span><pre id="history-copy-report" class="code-output">${entries
-          .map((entry) =>
-            Object.entries(entry)
-              .map(([key, value]) => `${key}: ${String(value)}`)
-              .join("\n"),
-          )
+          .map(reportLines)
           .join("\n\n")}</pre>`
       : false
   }</details></section></section>`;

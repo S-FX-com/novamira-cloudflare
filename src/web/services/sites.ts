@@ -13,12 +13,20 @@
  * did the same to find one site (`:920-957`). Every one of those was a method on
  * the HTTP server, so none could be exercised without one.
  *
- * **What HQ does instead.** A value with six methods and no HTTP in sight. Node
- * is single-threaded, so Go's mutex becomes a plain `Map` — but a mutex is not
- * the only thing that was doing work there. Two simultaneous loads of the same
- * key (the toolbar's `data-init` racing an operator's Refresh) would have issued
- * two full rounds of provider calls, so an **in-flight promise map** collapses
- * them into one. That is the port of the lock, not of the locking.
+ * **What HQ does instead.** A value with six methods and no HTTP in sight, over
+ * an injected {@link InventoryPort}. The hosted dashboard cannot keep a `Map`: a
+ * Durable Object is evicted after seconds of idleness and a deploy replaces it,
+ * and the rule that **push pages never trigger a provider call** would silently
+ * turn every page cold each time that happened. So the cache, the "last good"
+ * snapshot that stands in when a provider errors, and the epoch that
+ * {@link SitesService.invalidate} bumps are all rows (`InventoryCache` in the
+ * Workspace Durable Object), and this module is stateless apart from one
+ * in-flight map.
+ *
+ * That map is the port of the lock, not of the locking: two simultaneous loads of
+ * the same key (the toolbar's `data-init` racing an operator's Refresh) would have
+ * issued two full rounds of provider calls, so concurrent fills are collapsed into
+ * one. It is an optimisation over one isolate and holds no truth.
  *
  * **What the cache holds.** The provider listing — the expensive part, one HTTP
  * round trip per profile — for {@link SITES_CACHE_TTL_MS}, which is Go's
@@ -27,26 +35,41 @@
  * no second round to compute and nothing here talks to anything but the
  * hosting providers.
  *
+ * **Epochs.** A fill reads the inventory's epoch before it calls any provider and
+ * hands it back with the result. A provider edit in between bumps the epoch, the
+ * store refuses the write (`stale_epoch`), and the fill runs again: a listing that
+ * started before a credential change must not poison the cache the change just
+ * emptied. After {@link MAX_FILL_ATTEMPTS} refusals the freshest listing is
+ * returned uncached rather than looping.
+ *
+ * **Synchronous reads.** `snapshot`, `warm`, `envResolver` and `resolveSite` stay
+ * synchronous: the inventory is Durable Object SQLite, which is, and the push
+ * pages, the saved-push validator and the push execution service call them
+ * without awaiting.
+ *
  * **A group error is data, not an exception — for `__all__` only.** Go made the
  * same distinction (`server.go:1458-1481`): listing every profile must survive
  * one provider being down, so the failure becomes `group.error` and the other
  * groups still render; listing *one* named profile has nothing left to render,
  * so the error propagates and the handler turns it into a page-level notice.
  *
- * **Layering.** This module may import `src/config/` and `src/hosting/`, and
- * it imports no view and no handler.
+ * **Layering.** This module may import `src/config/`, `src/storage/` and
+ * `src/hosting/`, and it imports no view, no handler and nothing under
+ * `src/cloudflare/do/`.
  */
 
-import type { HostingProfileEntry } from "../../config/profiles.js";
-import type { ConfigStore } from "../../config/profiles.js";
-import type { ProviderKind } from "../../config/schema.js";
+import { isProviderKind, type ProviderKind } from "../../config/schema.js";
 import { asCliError } from "../../errors.js";
 import type { HostingClientFactory } from "../../hosting/factory.js";
 import type { HostingEnvironment, HostingSite } from "../../hosting/types.js";
+import type { ConfigReader, HostingProfileEntry } from "../../storage/ports.js";
 import { ALL_PROFILES_SENTINEL } from "../signals.js";
 
 /** Five minutes — Go's `sitesCacheTTL` (`server.go:49`), unchanged. */
 export const SITES_CACHE_TTL_MS = 300_000;
+
+/** How many times a listing is re-run because a provider edit invalidated it mid-flight. */
+const MAX_FILL_ATTEMPTS = 3;
 
 /** One hosting profile's sites, or the reason they could not be listed. */
 export interface SiteGroup {
@@ -63,7 +86,7 @@ export interface SitesResult {
   /** The cache key's profile: a profile name, or `__all__`. */
   readonly profile: string;
   readonly includeEnvs: boolean;
-  /** True when the provider listing came from the cache rather than the API. */
+  /** True when the provider listing came from storage rather than the API. */
   readonly cached: boolean;
   /** Unix milliseconds the listing was stored; feeds `#sites-status`. */
   readonly storedAt: number | null;
@@ -103,14 +126,30 @@ export interface SitesListOptions {
   readonly refresh: boolean;
 }
 
+/** What changed, when the caller knows. Omitted means "something about the providers". */
+export interface InventoryChange {
+  /** The hosting profile that was saved or removed. */
+  readonly profile?: string;
+}
+
 export interface SitesService {
+  /** The last successful listing, however old: what the page paints before it refreshes. */
   snapshot(profile: string, includeEnvs: boolean): SitesResult | undefined;
   /** List, from the cache when it is warm and `refresh` is false. */
   list(options: SitesListOptions): Promise<SitesResult>;
   /** The warm cache only — never triggers a provider call. */
   warm(profile: string, includeEnvs: boolean): SitesResult | undefined;
-  /** Drop everything. Go's `clearSitesCacheLocked`, on any provider mutation. */
-  invalidate(): void;
+  /**
+   * Any provider mutation: bump the epoch and drop the cached listings. Go's
+   * `clearSitesCacheLocked`, on any provider mutation.
+   *
+   * The `__all__` snapshot goes too (it would otherwise keep showing a removed
+   * account's sites), and so does the named profile's own when the caller says
+   * which one changed. A single-profile snapshot of a profile the caller does not
+   * name survives, and is only ever read through `cached=1` on the Sites route,
+   * which filters to the profiles that still exist.
+   */
+  invalidate(change?: InventoryChange): void;
   /** Owned environment → name and domain, from the warm `__all__` inventory. */
   envResolver(): EnvResolver;
   /**
@@ -120,34 +159,101 @@ export interface SitesService {
   resolveSite(profile: string, siteId: string): ResolvedSite | undefined;
 }
 
+/**
+ * What the sites service needs from the durable inventory. The runtime
+ * `InventoryCache` satisfies it structurally; nothing under `src/web/` imports
+ * the Durable Object stores.
+ */
+export interface InventoryRecord {
+  readonly payload: unknown;
+  readonly storedAt: number;
+  /** `null` for a snapshot. */
+  readonly expiresAt: number | null;
+  readonly epoch: number;
+}
+
+export interface InventoryPort {
+  /** The current generation. A fill reads it before it starts and hands it back to `put`. */
+  epoch(): number;
+  /** A fresh listing, or `undefined` when absent, expired or from an older epoch. */
+  get(
+    profile: string,
+    includeEnvs: boolean,
+    now?: number,
+  ): InventoryRecord | undefined;
+  /** The last successful listing, however old. */
+  snapshot(profile: string, includeEnvs: boolean): InventoryRecord | undefined;
+  /** Store iff `epoch` is still current. */
+  put(
+    profile: string,
+    includeEnvs: boolean,
+    payload: unknown,
+    epoch: number,
+    ttlMs?: number,
+  ): "stored" | "stale_epoch" | "too_large";
+  /** Bump the generation and drop every cached listing; snapshots stay. */
+  invalidate(): number;
+  /** Drop a profile's rows (cache and snapshot) and bump the generation. */
+  forget(profile: string): number;
+}
+
 export interface SitesServiceOptions {
-  readonly store: ConfigStore;
+  readonly store: ConfigReader;
   readonly hosting: HostingClientFactory;
+  readonly inventory: InventoryPort;
   readonly now: () => number;
   /** Overridable so a contract test can drive expiry without waiting. */
   readonly ttlMs?: number;
 }
 
-interface CacheEntry {
+/** What is stored in a payload: the groups, and the page-level timestamp. */
+interface StoredListing {
   readonly groups: readonly SiteGroup[];
   readonly storedAt: number;
-  readonly expiresAt: number;
+}
+
+interface Listing extends StoredListing {
+  readonly expiresAt: number | null;
+}
+
+/** One finished fill: what it listed, and whether the store accepted it. */
+interface Filled {
+  readonly listing: Listing;
+  readonly outcome: "stored" | "stale_epoch" | "too_large";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSiteGroup(value: unknown): value is SiteGroup {
+  return (
+    isRecord(value) &&
+    typeof value.profile === "string" &&
+    typeof value.provider === "string" &&
+    isProviderKind(value.provider) &&
+    Array.isArray(value.sites) &&
+    (value.error === undefined || typeof value.error === "string") &&
+    (value.stale === undefined || typeof value.stale === "boolean")
+  );
 }
 
 /**
- * `includeEnvs` and the profile name, joined by a NUL.
- *
- * A validated profile name can never contain a NUL, which makes the encoding
- * injective — `("a", true)` and
- * `("a\01", false)` cannot collide the way a `:` separator would allow.
- *
- * The separator is written `\u0000` rather than as a raw byte. A literal NUL
- * makes this whole file binary to `grep` and `rg`, which then skip it in
- * silence — a repository-wide search for `listSites` does not find the call
- * in `loadGroup` below.
+ * Read a payload back. The inventory is written by this module only, but it is
+ * storage: a row from an older build, or a corrupted one, must read as "nothing
+ * cached" rather than throw into a page render.
  */
-function cacheKey(profile: string, includeEnvs: boolean): string {
-  return `${includeEnvs ? "1" : "0"}\u0000${profile}`;
+function parseListing(
+  record: InventoryRecord | undefined,
+): Listing | undefined {
+  if (record === undefined) return undefined;
+  const payload = record.payload;
+  if (!isRecord(payload) || !Array.isArray(payload.groups)) return undefined;
+  const groups = payload.groups as readonly unknown[];
+  if (!groups.every(isSiteGroup)) return undefined;
+  const storedAt =
+    typeof payload.storedAt === "number" ? payload.storedAt : record.storedAt;
+  return { groups, storedAt, expiresAt: record.expiresAt };
 }
 
 /** Go's `title` fallback chain, used for both sites and environments. */
@@ -161,23 +267,65 @@ export function displayLabel(
   return id;
 }
 
-export function createSitesService(options: SitesServiceOptions): SitesService {
-  const ttlMs = options.ttlMs ?? SITES_CACHE_TTL_MS;
-  const cache = new Map<string, CacheEntry>();
-  const snapshots = new Map<string, SitesResult>();
-  const inFlight = new Map<number, Map<string, Promise<CacheEntry>>>();
-  let generation = 0;
+/**
+ * The groups of `result` that still correspond to a configured profile of the
+ * same provider.
+ *
+ * The inventory is a cache of provider answers, and a profile can be removed or
+ * re-pointed after it was written. Anything rendered from a snapshot passes
+ * through here with the profiles that exist *now*, so a removed account's sites
+ * never reappear on the Sites page.
+ */
+export function restrictToProfiles(
+  result: SitesResult | undefined,
+  profiles: ReadonlyMap<string, string>,
+): SitesResult | undefined {
+  if (result === undefined) return undefined;
+  const groups = result.groups.filter(
+    (group) => profiles.get(group.profile) === group.provider,
+  );
+  return groups.length === result.groups.length
+    ? result
+    : { ...result, groups };
+}
 
-  /** An entry that has not expired, deleting it when it has. Go's `cachedSites`. */
-  const read = (key: string): CacheEntry | undefined => {
-    const entry = cache.get(key);
-    if (entry === undefined) return undefined;
-    if (options.now() >= entry.expiresAt) {
-      cache.delete(key);
-      return undefined;
-    }
-    return entry;
-  };
+function cacheKey(profile: string, includeEnvs: boolean): string {
+  // A validated profile name can never contain a NUL, which makes the encoding
+  // injective. Written `\u0000` rather than as a raw byte: a literal NUL makes
+  // the whole file binary to `grep`, which then skips it in silence.
+  return `${includeEnvs ? "1" : "0"}\u0000${profile}`;
+}
+
+export function createSitesService(options: SitesServiceOptions): SitesService {
+  const { inventory } = options;
+  const ttlMs = options.ttlMs ?? SITES_CACHE_TTL_MS;
+  const inFlight = new Map<string, Promise<Filled>>();
+
+  const resultFrom = (
+    profile: string,
+    includeEnvs: boolean,
+    listing: Listing,
+    cached: boolean,
+  ): SitesResult => ({
+    profile,
+    includeEnvs,
+    cached,
+    storedAt: listing.storedAt,
+    expiresAt: listing.expiresAt,
+    groups: listing.groups,
+  });
+
+  const readWarm = (
+    profile: string,
+    includeEnvs: boolean,
+  ): Listing | undefined =>
+    parseListing(inventory.get(profile, includeEnvs, options.now()));
+
+  const readSnapshot = (
+    profile: string,
+    includeEnvs: boolean,
+  ): Listing | undefined =>
+    parseListing(inventory.snapshot(profile, includeEnvs));
 
   const loadGroup = async (
     entry: HostingProfileEntry,
@@ -239,20 +387,18 @@ export function createSitesService(options: SitesServiceOptions): SitesService {
     };
   };
 
-  /** Fill the cache, collapsing concurrent loads of one key into one round. */
+  /** Run the provider calls and store the outcome, collapsing concurrent fills of one key. */
   const fill = (
     key: string,
     profile: string,
     includeEnvs: boolean,
-    startedGeneration: number,
-  ): Promise<CacheEntry> => {
-    const generationWork =
-      inFlight.get(startedGeneration) ?? new Map<string, Promise<CacheEntry>>();
-    inFlight.set(startedGeneration, generationWork);
-    const pending = generationWork.get(key);
+    epoch: number,
+  ): Promise<Filled> => {
+    const flight = `${String(epoch)}\u0000${key}`;
+    const pending = inFlight.get(flight);
     if (pending !== undefined) return pending;
-    const started = (async (): Promise<CacheEntry> => {
-      const previous = snapshots.get(key);
+    const started = (async (): Promise<Filled> => {
+      const previous = readSnapshot(profile, includeEnvs);
       const loaded = await loadGroups(
         profile,
         includeEnvs,
@@ -266,85 +412,80 @@ export function createSitesService(options: SitesServiceOptions): SitesService {
       const storedAt = loaded.usedSnapshot
         ? (previous?.storedAt ?? refreshedAt)
         : refreshedAt;
-      const entry: CacheEntry = {
-        groups: loaded.groups,
-        storedAt,
-        expiresAt: refreshedAt + ttlMs,
+      const stored: StoredListing = { groups: loaded.groups, storedAt };
+      const outcome = inventory.put(profile, includeEnvs, stored, epoch, ttlMs);
+      return {
+        listing: { ...stored, expiresAt: refreshedAt + ttlMs },
+        outcome,
       };
-      if (startedGeneration === generation) cache.set(key, entry);
-      return entry;
     })();
     const tracked = started.finally(() => {
-      generationWork.delete(key);
-      if (generationWork.size === 0) inFlight.delete(startedGeneration);
+      inFlight.delete(flight);
     });
-    generationWork.set(key, tracked);
+    inFlight.set(flight, tracked);
     return tracked;
   };
 
-  const resultFrom = (
-    profile: string,
-    includeEnvs: boolean,
-    entry: CacheEntry,
-    cached: boolean,
-  ): SitesResult => ({
-    profile,
-    includeEnvs,
-    cached,
-    storedAt: entry.storedAt,
-    expiresAt: entry.expiresAt,
-    groups: entry.groups,
-  });
-
   /** The warm `__all__` inventory every push resolution reads. */
-  const warmAll = (): CacheEntry | undefined =>
-    read(cacheKey(ALL_PROFILES_SENTINEL, true));
+  const warmAll = (): Listing | undefined =>
+    readWarm(ALL_PROFILES_SENTINEL, true);
 
   return {
-    snapshot: (profile, includeEnvs) =>
-      snapshots.get(cacheKey(profile, includeEnvs)),
+    snapshot: (profile, includeEnvs) => {
+      const listing = readSnapshot(profile, includeEnvs);
+      return listing === undefined
+        ? undefined
+        : resultFrom(profile, includeEnvs, listing, true);
+    },
+
     list: async (request) => {
       const key = cacheKey(request.profile, request.includeEnvs);
-      for (;;) {
-        const startedGeneration = generation;
-        const warmEntry = request.refresh ? undefined : read(key);
-        let entry: CacheEntry;
+      for (let attempt = 1; ; attempt += 1) {
+        const epoch = inventory.epoch();
+        const warmListing = request.refresh
+          ? undefined
+          : readWarm(request.profile, request.includeEnvs);
+        if (warmListing !== undefined) {
+          return resultFrom(
+            request.profile,
+            request.includeEnvs,
+            warmListing,
+            true,
+          );
+        }
+        let filled: Filled;
         try {
-          entry =
-            warmEntry ??
-            (await fill(
-              key,
-              request.profile,
-              request.includeEnvs,
-              startedGeneration,
-            ));
+          filled = await fill(key, request.profile, request.includeEnvs, epoch);
         } catch (error) {
-          if (startedGeneration !== generation) continue;
+          // A provider edit during the call invalidated what this listing
+          // would have been built on; run it again before reporting a failure
+          // that may be about credentials that no longer exist.
+          if (inventory.epoch() !== epoch && attempt < MAX_FILL_ATTEMPTS)
+            continue;
           throw error;
         }
-        if (startedGeneration !== generation) continue;
-        const result = resultFrom(
+        if (filled.outcome === "stale_epoch" && attempt < MAX_FILL_ATTEMPTS)
+          continue;
+        return resultFrom(
           request.profile,
           request.includeEnvs,
-          entry,
-          warmEntry !== undefined,
+          filled.listing,
+          false,
         );
-        snapshots.set(key, result);
-        return result;
       }
     },
 
     warm: (profile, includeEnvs) => {
-      const entry = read(cacheKey(profile, includeEnvs));
-      return entry === undefined
+      const listing = readWarm(profile, includeEnvs);
+      return listing === undefined
         ? undefined
-        : resultFrom(profile, includeEnvs, entry, true);
+        : resultFrom(profile, includeEnvs, listing, true);
     },
 
-    invalidate: () => {
-      generation += 1;
-      cache.clear();
-      snapshots.clear();
+    invalidate: (change) => {
+      inventory.forget(ALL_PROFILES_SENTINEL);
+      if (change?.profile !== undefined) inventory.forget(change.profile);
+      inventory.invalidate();
     },
 
     envResolver: () => {
@@ -386,11 +527,8 @@ export function createSitesService(options: SitesServiceOptions): SitesService {
 
     resolveSite: (profile, siteId) => {
       if (profile === "" || siteId === "") return undefined;
-      for (const key of [
-        cacheKey(profile, true),
-        cacheKey(ALL_PROFILES_SENTINEL, true),
-      ]) {
-        for (const group of read(key)?.groups ?? []) {
+      for (const scope of [profile, ALL_PROFILES_SENTINEL]) {
+        for (const group of readWarm(scope, true)?.groups ?? []) {
           if (group.profile !== profile) continue;
           for (const site of group.sites) {
             if (site.id !== siteId) continue;

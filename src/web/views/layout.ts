@@ -63,11 +63,21 @@ import {
   type DashboardPage,
 } from "./types.js";
 
+/**
+ * Who is signed in, for the shell. Display only: it is a label and carries no
+ * authority, and nothing about roles is shown.
+ */
+export interface DocumentIdentity {
+  readonly label: string;
+}
+
 export interface DocumentInput {
   readonly page: DashboardPage;
   readonly view: ConfigView;
   readonly signals: DashboardSignals;
   readonly notice: DashboardNotice;
+  /** The signed-in user, shown in the sidebar with a Sign out control. */
+  readonly identity?: DocumentIdentity;
   /** False only on the global first-run onboarding screen. */
   readonly activeNav?: boolean;
   /** The page body, from `views/pages.ts`'s `renderPageBody`. */
@@ -98,7 +108,7 @@ export function renderDocument(input: DocumentInput): Html {
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
-<div class="shell"${ds.signals(toSignalRecord(input.signals))}>${renderSidebar(input.view, input.page, input.activeNav)}<div class="main-region">${renderToast(input.page === "providers" ? { level: "neutral", message: "" } : input.notice)}${renderMain(input.page, input.body)}</div></div>
+<div class="shell"${ds.signals(toSignalRecord(input.signals))}>${renderSidebar(input.view, input.page, input.activeNav, input.identity === undefined ? undefined : { label: input.identity.label, csrf: input.signals.token })}<div class="main-region">${renderToast(input.page === "providers" ? { level: "neutral", message: "" } : input.notice)}${renderMain(input.page, input.body)}</div></div>
 </body>
 </html>
 `;
@@ -115,12 +125,34 @@ export function renderSidebar(
   view: ConfigView,
   page: DashboardPage,
   activeNav = true,
+  identity?: SidebarIdentity,
 ): Html {
   return html`<aside class="sidebar"><a class="brand"${hrefAttr(url("/hosting-accounts"))} aria-label="Novamira HQ dashboard home"><img class="brand-logo" src="/assets/novamira-hq-logo-white.svg" alt="Novamira HQ" width="170" height="25"></a><div id="sidebar-navigation" class="sidebar-navigation"><div class="new-menu"><a${classAttr(
     "button",
     "primary",
     "new-button",
-  )}${hrefAttr(url("/hosting-accounts", { new: "host" }))}>Add hosting account</a></div>${renderNav(page, activeNav)}<div class="sidebar-foot"><div class="sidebar-about-row"><a class="sidebar-about"${hrefAttr(url("/about"))}${page === "about" ? attr("aria-current", "page") : false}>About Novamira HQ</a>${view.version ? html`<small class="sidebar-version">v${view.version}</small>` : false}</div></div></div></aside>`;
+  )}${hrefAttr(url("/hosting-accounts", { new: "host" }))}>Add hosting account</a></div>${renderNav(page, activeNav)}${identity === undefined ? false : renderIdentity(identity)}<div class="sidebar-foot"><div class="sidebar-about-row"><a class="sidebar-about"${hrefAttr(url("/about"))}${page === "about" ? attr("aria-current", "page") : false}>About Novamira HQ</a>${view.version ? html`<small class="sidebar-version">v${view.version}</small>` : false}</div></div></div></aside>`;
+}
+
+/** What the sidebar needs to show who is signed in and to sign them out. */
+export interface SidebarIdentity {
+  readonly label: string;
+  /** The session's CSRF token, for the sign-out form's hidden `csrf` field. */
+  readonly csrf: string;
+}
+
+/**
+ * The signed-in user and the Sign out control.
+ *
+ * Sign-out is a plain HTML form `POST /auth/logout` with a hidden `csrf` field —
+ * no script involved, so it works whatever state the page's signals are in, and
+ * the Worker's logout route accepts the token from this field. The sidebar is
+ * never an SSE patch target (`#nav` and `#main` are; the aside is not), so the
+ * token in this form stays valid for the life of the page. The label is escaped
+ * text; nothing about roles is rendered.
+ */
+export function renderIdentity(identity: SidebarIdentity): Html {
+  return html`<div class="sidebar-identity"><span class="sidebar-user"><span class="sr-only">Signed in as </span>${identity.label}</span><form class="sidebar-signout" method="post" action="/auth/logout"><input type="hidden" name="csrf"${attr("value", identity.csrf)}><button class="sidebar-signout-button" type="submit">Sign out</button></form></div>`;
 }
 
 /**

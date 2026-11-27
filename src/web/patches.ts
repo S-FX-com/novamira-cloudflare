@@ -47,6 +47,7 @@
  * reason {@link connCellId} does.
  */
 
+import { utf8Hex } from "./bytes.js";
 import { CliError } from "../errors.js";
 
 /** The two Datastar element patch modes the dashboard uses. */
@@ -121,5 +122,5 @@ export function connCellId(profile: string): ConnCellId {
       "A connection cell id needs a profile name; the empty string is not one.",
     );
   }
-  return `conn-${Buffer.from(profile, "utf8").toString("hex")}` as ConnCellId;
+  return `conn-${utf8Hex(profile)}` as ConnCellId;
 }

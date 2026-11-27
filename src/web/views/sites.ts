@@ -92,7 +92,7 @@ import {
 /**
  * `/sites`.
  *
- * The page renders the latest process-local snapshot immediately, then refreshes
+ * The page renders the latest stored snapshot immediately, then refreshes
  * in the background on mount. Existing rows remain visible during refresh.
  *
  * The result is the hosting inventory: sites and environments as the

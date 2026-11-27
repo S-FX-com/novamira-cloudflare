@@ -13,10 +13,11 @@
  * things.
  *
  * **What HQ does instead.** A handler returns a value. {@link DashboardResponse}
- * is a discriminated union of the five things the dashboard can answer with, and
- * the one adapter in `server.ts` turns it into bytes — so every response,
- * including a 404 and an asset, carries {@link SECURITY_HEADERS}, and no handler
- * can half-write one.
+ * is a discriminated union of the four things the dashboard can answer with, and
+ * the one adapter in `response-adapter.ts` turns it into a Web `Response` — so
+ * every response, including a 404 and an error page, carries
+ * {@link SECURITY_HEADERS}, and no handler can half-write one. Static assets are
+ * not among them: the Worker serves `/assets/*` itself from its assets binding.
  *
  * JSON responses go through `successEnvelope`/`failureEnvelope` from
  * `src/output/render.ts` unchanged, so the dashboard and the CLI emit the
@@ -28,8 +29,8 @@
  * did.** The CLI's taxonomy is a code plus an exit status; HTTP wants a third
  * number. The mapping is total over `ErrorCode` — a new code is a compile error
  * here, not a silent 500 — and the finer route-level meanings (403 for a
- * rejected token, 405 for a wrong method, 413 for an oversized body, 304 for an
- * ETag hit) are set by the dispatcher on top of it, keeping the envelope's
+ * rejected token, 405 for a wrong method, 413 for an oversized body) are set by
+ * the dispatcher on top of it, keeping the envelope's
  * `code` honest about *what* went wrong while the status says *how* the caller
  * should react.
  */
@@ -45,7 +46,7 @@ import type { Html } from "./html.js";
 import type { SseStream } from "./sse.js";
 
 /**
- * Applied to *every* response: HTML, JSON, assets, errors and SSE.
+ * Applied to *every* response: HTML, JSON, text, errors and SSE.
  *
  * The first three are Go's `securityHeaders` middleware (server.go:174-182)
  * verbatim. `X-Frame-Options` and `Cross-Origin-Resource-Policy` are HQ
@@ -72,9 +73,6 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze(
 /** `Cache-Control` for a rendered page: never store the token-bearing HTML. */
 export const HTML_CACHE_CONTROL = "no-store";
 
-/** `Cache-Control` for a static asset: revalidate, do not serve stale bytes. */
-export const ASSET_CACHE_CONTROL = "no-cache";
-
 export const HTML_CONTENT_TYPE = "text/html; charset=utf-8";
 export const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
 
@@ -94,17 +92,15 @@ export type DashboardResponse =
       readonly body: string;
     }
   | {
-      readonly kind: "asset";
-      readonly status: number;
-      readonly contentType: string;
-      readonly cacheControl: string;
-      readonly etag: string;
-      /** Absent for `HEAD` and for `304`; `Content-Length` still reports it. */
-      readonly body: Uint8Array | undefined;
-      readonly contentLength: number;
-      readonly contentDisposition?: string;
-    }
-  | { readonly kind: "sse"; run(stream: SseStream): Promise<void> | void };
+      readonly kind: "sse";
+      run(stream: SseStream): Promise<void> | void;
+      /**
+       * Close this stream cleanly after this many milliseconds. A job observer
+       * sets it so a stream never carries a job (DESIGN section 6); the client
+       * re-arms it. Absent means the app's default, which is "no limit".
+       */
+      readonly maxDurationMs?: number;
+    };
 
 const HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
   usage_error: 400,
@@ -147,7 +143,7 @@ export function jsonSuccess(
  * The failure envelope, at the status the map gives its code.
  *
  * `status` overrides it for the route-level rejections that are not about
- * *what* failed but about *where*: 403 for the token and loopback guards, 405
+ * *what* failed but about *where*: 403 for the CSRF token guard, 405
  * for a wrong method, 413 for an oversized body.
  */
 export function jsonFailure(

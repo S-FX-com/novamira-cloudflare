@@ -52,6 +52,7 @@
  * collision it exists to fix.
  */
 
+import { utf8Hex } from "./bytes.js";
 import { CliError } from "../errors.js";
 import type { JsonValue } from "./expr.js";
 
@@ -66,7 +67,7 @@ export interface ProviderFormSignals {
   readonly provider: string;
   readonly credentialEnv: string;
   /**
-   * The only signal that ever holds a secret. It is typed into the local page,
+   * The only signal that ever holds a secret. It is typed into the page,
    * posted in the request body, and handed straight to the credential store; it
    * is never rendered back, never logged, and never placed in a URL.
    */
@@ -120,7 +121,7 @@ export interface DashboardSignals {
     readonly allContent: boolean;
     readonly submitting: boolean;
   };
-  /** The per-process mutation token; the page's only copy of it. */
+  /** The session's CSRF token; the page's only copy of it besides the sign-out form. */
   readonly token: string;
   readonly providerForm: ProviderFormSignals;
   readonly pushForm: PushFormSignals;
@@ -192,7 +193,7 @@ export function dynamicSignalPath(prefix: string, key: string): SignalPath {
       "A dynamic signal path needs a non-empty prefix and a non-empty key.",
     );
   }
-  const path = `${prefix}_${Buffer.from(key, "utf8").toString("hex")}`;
+  const path = `${prefix}_${utf8Hex(key)}`;
   assertSignalPath(path);
   return path;
 }

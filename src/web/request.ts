@@ -2,32 +2,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * The request as a dashboard route sees it: a plain value, not an
- * `IncomingMessage`.
+ * The request as a dashboard route sees it: a plain value, not a `Request`.
  *
  * **What the Go did.** Every handler took `(w http.ResponseWriter, r
  * *http.Request)` and reached into it for whatever it needed, and the body was
  * read by `datastar.ReadSignals(r, &signals)` — which, in the Node SDK HQ links
- * against, accumulates the entire body into a string with no cap at all
- * (`esm/node/serverSentEventGenerator.js`). On a server that lives for the
- * length of an operator's session that is a needless footgun even on loopback,
- * so HQ reads the body itself.
+ * against, accumulates the entire body into a string with no cap at all. On a
+ * multi-user service that is an unbounded allocation reachable by any signed-in
+ * user, so HQ reads the body itself.
  *
  * **What HQ does instead.** {@link DashboardRequest} is four fields and a
- * method. A route test builds one as an object literal — no socket, no
- * `node:http` object, no header casing to remember, because the keys are
- * lower-cased here once. `body()` is bounded at
- * {@link MAX_REQUEST_BODY_BYTES} and memoized, so a handler that reads it twice
- * sees the same bytes rather than an empty stream the second time (the same
- * lesson `CommandIo.readStdin` learned).
+ * method. A route test builds one as an object literal — no `Request`, no header
+ * casing to remember, because the keys are lower-cased here once. `body()` is
+ * bounded at {@link MAX_REQUEST_BODY_BYTES} **while it is read** and memoized, so
+ * a handler that reads it twice sees the same bytes rather than an empty stream
+ * the second time (the same lesson `CommandIo.readStdin` learned).
+ *
+ * **The cap is enforced on the stream, not on a buffer.** A declared
+ * `Content-Length` over the cap is refused without reading a byte. Otherwise the
+ * body stream is read chunk by chunk, the running total is checked before a chunk
+ * is kept, and the reader is cancelled the moment the total passes the cap — so a
+ * 10 MiB upload costs this process about one cap's worth of bytes, never the
+ * upload. Nothing past the cap is ever retained.
  *
  * **The body is where secrets travel.** A dashboard credential field posts its
  * value in the request body and nowhere else — never a query string, never a
  * URL, never a header. Nothing here logs, stores, or echoes the body, and the
  * oversized-body error names a byte count and nothing else.
  */
-
-import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { CliError } from "../errors.js";
 import { asRecord } from "../json.js";
@@ -41,18 +43,14 @@ export interface DashboardRequest {
   /** Percent-decoded, query stripped. */
   readonly path: string;
   readonly query: URLSearchParams;
-  /** Keys lower-cased, as `node:http` already delivers them. */
+  /** Keys lower-cased. */
   readonly headers: Readonly<Record<string, string | undefined>>;
   /**
-   * Aborts when the client goes away.
+   * Aborts when the client goes away (or the stream outlives its time budget).
    *
-   * Go read `r.Context().Done()` in exactly one handler, the setup job stream
-   * (`server.go:1013`), and it was the only thing that stopped a one-second poll
-   * loop from running for the rest of the process when the operator closed the
-   * tab. HQ's equivalent is this signal, and it is **required** rather than
-   * optional so that a looping handler cannot forget to honour it: a synthesized
-   * request in a test passes `new AbortController().signal`, which simply never
-   * aborts.
+   * It is **required** rather than optional so that a looping handler cannot
+   * forget to honour it: a synthesized request in a test passes
+   * `new AbortController().signal`, which simply never aborts.
    */
   readonly signal: AbortSignal;
   /** Bounded and memoized: a second call returns the first call's value. */
@@ -86,10 +84,7 @@ function bodyTooLarge(): CliError {
  * Percent-decode once.
  *
  * A malformed escape is not an error here: the undecodable path simply matches
- * no route and becomes a 404. Decoding *before* the static handler's traversal
- * guard is deliberate — it is what makes `/assets/..%2f..%2fpackage.json` and
- * `/assets/%2e%2e/%2e%2e/package.json` fail the `..`-segment check rather than
- * sail through it as opaque bytes.
+ * no route and becomes a 404.
  */
 function decodePath(pathname: string): string {
   try {
@@ -100,88 +95,85 @@ function decodePath(pathname: string): string {
 }
 
 function lowerCasedHeaders(
-  source: IncomingMessage["headers"],
+  source: Headers,
 ): Readonly<Record<string, string | undefined>> {
   const headers: Record<string, string | undefined> = Object.create(
     null,
   ) as Record<string, string | undefined>;
-  for (const [name, value] of Object.entries(source)) {
-    headers[name.toLowerCase()] = Array.isArray(value)
-      ? // `node:http` only ever arrays `set-cookie`; joining keeps the type
-        // honest without inventing a second shape for one header.
-        value.join(", ")
-      : value;
-  }
+  // `Headers` already lower-cases names and joins repeated fields with ", ".
+  source.forEach((value, name) => {
+    headers[name.toLowerCase()] = value;
+  });
   return headers;
+}
+
+/** Stop the sender without waiting for it: a misbehaving source must not hold the 413. */
+function discard(reader: ReadableStreamDefaultReader<Uint8Array>): void {
+  void reader.cancel().catch(() => undefined);
 }
 
 /**
  * Read at most {@link MAX_REQUEST_BODY_BYTES}, then stop.
  *
- * Nothing beyond the cap is ever buffered: the loop leaves the moment the count
- * is exceeded and the accumulated chunks go out of scope with the rejection.
- *
- * What it must **not** do is tear the connection down on the way out. Destroying
- * the `IncomingMessage` destroys its socket, so the `413` the dispatcher is
- * about to write would have nowhere to go and every client would see a
- * connection reset instead of the status the contract documents. That is why the
- * iterator is taken with `destroyOnReturn: false` — Node's default for
- * `for await` is to destroy the stream when the loop is left early — and why the
- * throw is bare. The adapter in `server.ts` writes the response and then drops
- * the connection, in that order.
+ * Nothing beyond the cap is ever buffered: a chunk that would take the total over
+ * the cap is dropped unread, the reader is cancelled, and the accumulated chunks
+ * go out of scope with the rejection.
  */
-async function readBoundedBody(message: IncomingMessage): Promise<string> {
-  const chunks: Buffer[] = [];
+async function readBoundedBody(request: Request): Promise<string> {
+  const stream = request.body;
+  if (stream === null) return "";
+  const reader = stream.getReader();
+  const declared = request.headers.get("content-length");
+  if (
+    declared !== null &&
+    /^[0-9]+$/.test(declared) &&
+    Number(declared) > MAX_REQUEST_BODY_BYTES
+  ) {
+    discard(reader);
+    throw bodyTooLarge();
+  }
+  const chunks: Uint8Array[] = [];
   let total = 0;
-  const body: AsyncIterable<Buffer | string> = message.iterator({
-    destroyOnReturn: false,
-  });
-  for await (const chunk of body) {
-    const buffer =
-      typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    total += buffer.byteLength;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
     if (total > MAX_REQUEST_BODY_BYTES) {
+      discard(reader);
       throw bodyTooLarge();
     }
-    chunks.push(buffer);
+    chunks.push(value);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
 }
 
 /**
- * Adapt one `node:http` message. The only place `IncomingMessage` is read.
+ * Adapt one Web `Request`. The only place a `Request` is read.
  *
- * `response` is what the abort signal watches. An `IncomingMessage` emits
- * `close` once its body has been *consumed*, not only when the peer disappears,
- * so watching the request would abort every route that reads its Datastar
- * signals from the body — which is every `POST` under `/_dashboard/` — the
- * instant it had them. The response socket closing before the response was
- * ended is the disconnect a looping handler must stop for.
+ * `signal` is what the handlers watch; the caller owns it (it is the client
+ * disconnect combined with the stream's time budget, see `app.ts`), so this
+ * module never reaches for `request.signal`.
  */
 export function dashboardRequestFrom(
-  message: IncomingMessage,
-  response: ServerResponse,
+  request: Request,
+  signal: AbortSignal,
 ): DashboardRequest {
-  const target = new URL(message.url ?? "/", "http://dashboard.invalid");
+  const target = new URL(request.url);
   let pending: Promise<string> | undefined;
-  const disconnected = new AbortController();
-  const abort = (): void => {
-    disconnected.abort();
-  };
-  message.once("aborted", abort);
-  response.once("close", () => {
-    // A normal end closes the response too; only an unfinished one is a client
-    // that went away while a handler was still writing.
-    if (!response.writableEnded) abort();
-  });
   return {
-    method: (message.method ?? "GET").toUpperCase(),
+    method: request.method.toUpperCase(),
     path: decodePath(target.pathname),
     query: target.searchParams,
-    headers: lowerCasedHeaders(message.headers),
-    signal: disconnected.signal,
+    headers: lowerCasedHeaders(request.headers),
+    signal,
     body() {
-      pending ??= readBoundedBody(message);
+      pending ??= readBoundedBody(request);
       return pending;
     },
   };

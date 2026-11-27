@@ -13,7 +13,7 @@
  * Remove on a row that had already been removed in another tab reported
  * success and rewrote the file for nothing.
  *
- * **What HQ does instead.** `ConfigStore` owns the locking, the atomic write and
+ * **What HQ does instead.** The config repository owns the locking, the atomic write and
  * the owner-only permissions, so this module is exactly what Go's method had
  * left once those were taken away: validation and a call. Removing a push
  * uses `removeSavedPush`, which raises `not_found` when the entry is absent —
@@ -27,7 +27,7 @@
  * in the toast.
  */
 
-import type { ConfigStore } from "../../config/profiles.js";
+import type { ConfigRepository } from "../../storage/ports.js";
 import { validateSavedPushName, type SavedPush } from "../../config/schema.js";
 import { CliError } from "../../errors.js";
 import type { PushFormInput } from "../signals-input.js";
@@ -41,7 +41,7 @@ export interface PushService {
 }
 
 export interface PushServiceOptions {
-  readonly store: ConfigStore;
+  readonly store: ConfigRepository;
   readonly resolve?: () => EnvResolver;
 }
 
