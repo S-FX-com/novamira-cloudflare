@@ -107,23 +107,17 @@ test("a needs_verification restore: the sweep relabels its stale workflow failed
   );
 });
 
-test(
-  "the dashboard's resolve route exists (POST /_dashboard/jobs/resolve), so the needs-verification page's buttons work",
-  {
-    todo: "blocked by the web package: createJobResolveHandler (src/web/handlers/job-resolve.ts) is not registered in src/web/routes.ts, so the buttons of the needs-verification pages 404",
-  },
-  async () => {
-    const { world, job } = await restoreInNeedsVerification();
-    const response = await readAll(
-      await world.dashboard(
-        `/_dashboard/jobs/resolve?job=${job.id}&outcome=succeeded&kind=restore`,
-        { signals: {} },
-      ),
-    );
-    assert.notEqual(response.status, 404);
-    assert.equal(
-      world.rows("SELECT status FROM jobs WHERE id = ?", job.id)[0].status,
-      "succeeded",
-    );
-  },
-);
+test("the dashboard's resolve route exists (POST /_dashboard/jobs/resolve), so the needs-verification page's buttons work", async () => {
+  const { world, job } = await restoreInNeedsVerification();
+  const response = await readAll(
+    await world.dashboard(
+      `/_dashboard/jobs/resolve?job=${job.id}&outcome=succeeded&kind=restore`,
+      { signals: {} },
+    ),
+  );
+  assert.notEqual(response.status, 404);
+  assert.equal(
+    world.rows("SELECT status FROM jobs WHERE id = ?", job.id)[0].status,
+    "succeeded",
+  );
+});
