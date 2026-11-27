@@ -7,9 +7,9 @@
  * `wpPluginInstallCommand` / `wpPluginActivateCommand` in
  * `internal/cli/payloads.go`.
  *
- * `--source novamira-latest` resolves locally to Novamira's canonical download
- * endpoint. HEAD-checking that endpoint (or another explicitly supplied remote
- * source) is the only outbound request HQ makes to a host that is neither a
+ * The `novamira-latest` alias resolves locally to Novamira's canonical download
+ * endpoint, which is the only plugin source HQ installs. HEAD-checking that
+ * endpoint is the only outbound request HQ makes to a host that is neither a
  * hosting provider nor the site being provisioned, and it goes through the
  * injected {@link HttpFetch} seam so contract tests stay offline. The HEAD
  * check is a check, never a download: HQ does not fetch the zip, the provider
@@ -52,7 +52,7 @@ import {
 /** The plugin HQ provisions. */
 export const NOVAMIRA_PLUGIN_SLUG = "novamira";
 
-/** `--source` alias resolving to the newest Novamira plugin zip. */
+/** The alias resolving to the newest Novamira plugin zip. */
 export const NOVAMIRA_LATEST_SOURCE_ALIAS = "novamira-latest";
 
 /** The sole canonical download source for released Novamira plugin builds. */
@@ -74,7 +74,7 @@ export const DB_HOST_LOCALHOST_HINT =
 
 /** The hint appended when a failed install turns out to be a re-run. */
 export const ALREADY_INSTALLED_HINT =
-  "; the plugin is already installed, and `wp plugin install` refuses to overwrite it. Re-run with --force to reinstall over it";
+  "; the plugin is already installed, and setup never overwrites an existing installation. Update Novamira in WordPress → Plugins instead";
 
 /* -------------------------------------------------------------------------- */
 /* Source resolution                                                          */
@@ -208,11 +208,8 @@ export async function validateRemotePluginSource(
 
 /** The flags that shape a generated `wp plugin install` line. */
 export interface PluginInstallCommandOptions {
-  readonly pluginVersion?: string;
-  readonly force?: boolean;
   readonly activate?: boolean;
   readonly activateNetwork?: boolean;
-  readonly ignoreRequirements?: boolean;
 }
 
 /** The `wp plugin install ...` command line, quoted for a provider WP-CLI API. */
@@ -221,12 +218,6 @@ export function pluginInstallCommand(
   options: PluginInstallCommandOptions,
 ): string {
   const parts = ["wp", "plugin", "install", source];
-  // The WP-CLI flag inside the generated command line keeps its own name; only
-  // HQ's own option was renamed.
-  if (options.pluginVersion !== undefined && options.pluginVersion !== "")
-    parts.push(`--version=${options.pluginVersion}`);
-  if (options.force === true) parts.push("--force");
-  if (options.ignoreRequirements === true) parts.push("--ignore-requirements");
   if (options.activateNetwork === true) parts.push("--activate-network");
   else if (options.activate === true) parts.push("--activate");
   return shellJoin(parts);
@@ -286,9 +277,9 @@ export function pluginIsInstalledCommand(slug: string): string {
  * This exists because a provider is allowed to report a failed WP-CLI run
  * without reporting what WP-CLI said. Kinsta collapses *every* non-zero exit
  * into `500 Server Error` carrying no stdout and no stderr, so the operator
- * re-running `hosting novamira setup` on a site they already provisioned is
- * told only that the install "failed" — never that `wp plugin install` refuses
- * an existing directory, and never that `--force` is the answer.
+ * re-running setup on a site they already provisioned is told only that the
+ * install "failed" — never that `wp plugin install` refuses an existing
+ * directory.
  *
  * `wp plugin is-installed` is the right probe precisely because it writes
  * nothing: it reports through its exit status alone, which is the one channel

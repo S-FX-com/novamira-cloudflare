@@ -58,7 +58,6 @@ export {
 
 export {
   normalizeSiteUrl,
-  type InsecureHttpEnvironment,
   type NormalizedSite,
   type SiteUrlSource,
 } from "./site-url.js";

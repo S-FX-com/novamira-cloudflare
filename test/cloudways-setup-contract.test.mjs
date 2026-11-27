@@ -178,7 +178,6 @@ test("Cloudways existing-plugin inspection uses inventory, never WP-CLI", async 
 test("Cloudways setup never claims AI enabled without metadata; explains manual step", async () => {
   const dependencies = {
     hostingProfile: "test",
-    environment: {},
     client: {
       provider: "cloudways",
       action: async () => ({

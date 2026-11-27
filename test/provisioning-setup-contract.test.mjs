@@ -146,7 +146,7 @@ function fakeClient({
 function happyScript({
   siteUrl = SITE_URL,
   host = "example.com",
-  source = "novamira",
+  source = NOVAMIRA_DOWNLOAD_URL,
 } = {}) {
   return {
     [PHP_VERSION_COMMAND]: sync({ data: { result: "8.2.12" } }),
@@ -332,17 +332,24 @@ async function withServer(handler, body) {
 /* Harness                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/** Run the service the way the dashboard does: injected seams, no environment. */
+/**
+ * Run the service the way a job does: injected seams. The source HEAD check is
+ * off unless a case turns it on, so most cases need no outbound request.
+ */
 function setup(client, request, fetchImpl) {
   return provisionNovamira(
     {
       client,
       hostingProfile: "prod",
-      environment: {},
       fetch: fetchImpl,
       report: () => undefined,
     },
-    { source: "novamira", intervalSeconds: 5, timeoutSeconds: 300, ...request },
+    {
+      validateSource: false,
+      intervalSeconds: 5,
+      timeoutSeconds: 300,
+      ...request,
+    },
   );
 }
 
@@ -389,7 +396,6 @@ test("existing Novamira is preserved unless abilities activation is explicitly r
       client,
       {
         envId: "env",
-        url: SITE_URL,
         compatCheck: false,
         ...(enable ? { aiAbilities: true } : {}),
       },
@@ -412,7 +418,7 @@ test("existing Novamira is preserved unless abilities activation is explicitly r
   }
 });
 
-test("even force cannot implicitly replace an unsupported old Novamira", async () => {
+test("an unsupported old Novamira is refused and never replaced", async () => {
   const client = fakeClient({
     wpCli: {
       ...happyScript(),
@@ -425,7 +431,8 @@ test("even force cannot implicitly replace an unsupported old Novamira", async (
       }),
     },
   });
-  const outcome = await run(client, { envId: "env", force: true });
+  // Setup has no force: an old installation is reported, never overwritten.
+  const outcome = await run(client, { envId: "env" });
   assert.equal(outcome.ok, false);
   assert.equal(outcome.error.code, "server_unsupported");
   assert.deepEqual(client.commands(), [
@@ -466,7 +473,7 @@ test("an existing abilities domain mismatch is reported without rewriting the se
   });
   const outcome = await run(
     client,
-    { envId: "env", url: SITE_URL, compatCheck: false },
+    { envId: "env", compatCheck: false },
     forbiddenFetch(),
   );
   assert.equal(outcome.ok, true, String(outcome.error));
@@ -508,7 +515,7 @@ test("a default run issues exactly the Phase B sequence and hands off", async ()
       });
       const outcome = await run(
         client,
-        { envId: "env-abc123", source: undefined },
+        { envId: "env-abc123", validateSource: true },
         async (target, init = {}) => {
           if (target === NOVAMIRA_DOWNLOAD_URL) {
             sourceChecks.push({ method: init.method ?? "GET", url: target });
@@ -578,24 +585,42 @@ test("a default run issues exactly the Phase B sequence and hands off", async ()
   );
 });
 
-test("an explicit url skips the discovery read and anchors the metadata URL", async () => {
-  const client = fakeClient({
-    wpCli: {
-      ...happyScript(),
-      "wp option get home": () => {
-        throw new Error("wp option get home must not be issued with a url");
-      },
-    },
-  });
+test("the site URL comes from WordPress; a url smuggled into the request is ignored", async () => {
+  const client = fakeClient({ wpCli: happyScript() });
   const http = servingMetadata(SITE_URL);
-  const outcome = await run(client, { envId: "env-1", url: SITE_URL }, http);
+  // `url`, `source`, `force`, `pluginVersion` and `ignoreRequirements` were
+  // removed from the request: a caller that still sends them changes nothing,
+  // least of all which host the shared service contacts.
+  const outcome = await run(
+    client,
+    {
+      envId: "env-1",
+      url: "https://evil.example",
+      source: "https://evil.example/novamira.zip",
+      force: true,
+      pluginVersion: "0.0.1",
+      ignoreRequirements: true,
+    },
+    http,
+  );
   assert.equal(outcome.ok, true, String(outcome.error));
-  assert.equal(client.commands().includes("wp option get home"), false);
+  assert.equal(client.commands().includes("wp option get home"), true);
   assert.deepEqual(
     http.calls.map((call) => call.url),
     [`${SITE_URL}${PROTECTED_RESOURCE_PATH}`],
   );
   assert.equal(outcome.data.url, SITE_URL);
+  for (const command of client.commands()) {
+    assert.doesNotMatch(
+      command,
+      /evil\.example|--force|--version|--ignore-requirements/,
+    );
+  }
+  assert.equal(
+    outcome.data.plugin.source,
+    NOVAMIRA_DOWNLOAD_URL,
+    "only the official package is installed",
+  );
 });
 
 test("skipping the DB-backed preflight skips the siteurl probe", async () => {
@@ -648,7 +673,7 @@ test("a provider that reports only exit status is set up without reading any out
     ...exitStatusOnly({
       "wp plugin is-installed novamira": false,
       "wp option get siteurl": true,
-      "wp plugin install novamira": true,
+      [`wp plugin install ${NOVAMIRA_DOWNLOAD_URL}`]: true,
       "wp plugin is-active novamira": false,
       "wp plugin activate novamira": true,
       "wp option update novamira_ai_abilities_enabled 1": true,
@@ -665,7 +690,7 @@ test("a provider that reports only exit status is set up without reading any out
   assert.deepEqual(client.commands(), [
     "wp plugin is-installed novamira",
     "wp option get siteurl",
-    "wp plugin install novamira",
+    `wp plugin install ${NOVAMIRA_DOWNLOAD_URL}`,
     "wp plugin is-active novamira",
     "wp plugin activate novamira",
     "wp option update novamira_ai_abilities_enabled 1",
@@ -682,15 +707,16 @@ test("a provider that reports only exit status is set up without reading any out
 });
 
 test("an existing installation behind exit-status-only WP-CLI is preserved and proven by the public read", async () => {
-  const client = fakeClient(
-    exitStatusOnly({
+  const client = fakeClient({
+    ...exitStatusOnly({
       "wp plugin is-installed novamira": true,
       "wp plugin is-active novamira": true,
     }),
-  );
+    sites: sitesWithEnvironment("example.com"),
+  });
   const outcome = await run(
     client,
-    { envId: "env-1", url: SITE_URL },
+    { envId: "env-1" },
     servingMetadata(SITE_URL),
   );
   assert.equal(outcome.ok, true, String(outcome.error));
@@ -710,15 +736,16 @@ test("an existing installation behind exit-status-only WP-CLI is preserved and p
 });
 
 test("unread AI Abilities on an existing installation are reported unverified when the public read is skipped", async () => {
-  const client = fakeClient(
-    exitStatusOnly({
+  const client = fakeClient({
+    ...exitStatusOnly({
       "wp plugin is-installed novamira": true,
       "wp plugin is-active novamira": true,
     }),
-  );
+    sites: sitesWithEnvironment("example.com"),
+  });
   const outcome = await run(
     client,
-    { envId: "env-1", url: SITE_URL, compatCheck: false },
+    { envId: "env-1", compatCheck: false },
     forbiddenFetch(),
   );
   assert.equal(outcome.ok, true, String(outcome.error));
@@ -783,7 +810,7 @@ test("setup issues no application-password command and names no site credential"
     PHP_VERSION_COMMAND,
     EXISTING_NOVAMIRA_COMMAND,
     "wp option get siteurl",
-    "wp plugin install novamira",
+    `wp plugin install ${NOVAMIRA_DOWNLOAD_URL}`,
     "wp plugin status novamira",
     "wp plugin activate novamira",
     "wp option get home",

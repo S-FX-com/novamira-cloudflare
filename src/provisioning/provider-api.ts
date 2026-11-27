@@ -46,21 +46,14 @@ export async function provisionProviderApi(
     ? "HQ does not change these settings on SandyWP."
     : `${label} API cannot change these settings.`;
   if (
-    request.force ||
     request.activate === false ||
     request.activateNetwork ||
-    request.ignoreRequirements ||
-    request.pluginVersion ||
     request.wait === false ||
-    (request.timeoutSeconds !== undefined && request.timeoutSeconds !== 300) ||
-    request.url ||
-    (request.source !== undefined &&
-      request.source !== "novamira-latest" &&
-      request.source !== HOSTINGER_NOVAMIRA_SOURCE)
+    (request.timeoutSeconds !== undefined && request.timeoutSeconds !== 300)
   )
     throw new CliError(
       "usage_error",
-      `${label} setup supports the official latest Novamira package on a root-domain installation with a five-minute timeout only; custom sources, URL overrides, versions, force, network activation and skipped activation/wait are not supported.`,
+      `${label} setup installs the official latest Novamira package on a root-domain installation with a five-minute timeout only; network activation and skipped activation or waiting are not supported.`,
     );
   dependencies.report?.(
     "info",
@@ -102,7 +95,7 @@ export async function provisionProviderApi(
       "provider_error",
       `${label} setup returned an unverifiable result.`,
     );
-  const site = normalizeSiteUrl(raw.siteUrl, dependencies.environment, "--url");
+  const site = normalizeSiteUrl(raw.siteUrl, {}, "--url");
   const warnings: InvocationWarning[] = (raw.warnings as string[]).map(
     (message) => ({ code: "setup_cleanup_required", message }),
   );

@@ -341,7 +341,6 @@ export function createSetupJobService(
                 {
                   client,
                   hostingProfile: profile,
-                  environment: options.environment,
                   fetch: options.fetch,
                   signal: controller.signal,
                   report: (level, message) => {

@@ -341,12 +341,10 @@ test("installer has no public request handler and validates hash, paths, require
 
 test("Hostinger provisioning refuses unsupported flags before touching provider", async () => {
   for (const request of [
-    { force: true },
-    { source: "https://other.example/plugin.zip" },
-    { url: "https://other.example" },
     { activate: false },
     { activateNetwork: true },
     { wait: false },
+    { timeoutSeconds: 60 },
   ]) {
     await assert.rejects(
       provisionNovamira(
@@ -357,7 +355,6 @@ test("Hostinger provisioning refuses unsupported flags before touching provider"
               assert.fail("provider called");
             },
           },
-          environment: {},
           hostingProfile: "test",
           fetch() {
             assert.fail("site called");
@@ -376,7 +373,6 @@ test("metadata failure never reports setup ready and includes cache guidance", a
     provisionNovamira(
       {
         client: { provider: "hostinger", action: (request) => f.run(request) },
-        environment: {},
         hostingProfile: "test",
         fetch: async () => new Response("old 404", { status: 404 }),
       },

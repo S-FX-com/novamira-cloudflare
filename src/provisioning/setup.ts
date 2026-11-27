@@ -74,11 +74,7 @@ import {
   type ActivationPlan,
 } from "./plugin.js";
 import { PHP_VERSION_COMMAND, ensureNovamiraSetupPhp } from "./phpcompat.js";
-import {
-  normalizeSiteUrl,
-  type InsecureHttpEnvironment,
-  type NormalizedSite,
-} from "./site-url.js";
+import { normalizeSiteUrl, type NormalizedSite } from "./site-url.js";
 import { contextualize, runWpCliForOutput, type PollBudget } from "./wp-cli.js";
 import {
   inspectExistingNovamira,
@@ -112,18 +108,18 @@ const AI_ABILITIES_DOMAIN_OPTION = "novamira_ai_abilities_domain";
 export type ProgressLevel = "info" | "ok";
 export type ProgressReporter = (level: ProgressLevel, message: string) => void;
 
+/**
+ * What a setup run may be asked for. There is no plugin source, version, force,
+ * requirements override or site URL override: HQ installs the one official
+ * package, never overwrites an existing installation, and takes the site URL
+ * from the provider or from WordPress itself. Any of those would let one team
+ * member point the shared service at an arbitrary URL.
+ */
 export interface NovamiraSetupRequest {
   readonly envId: string;
-  /** Overrides `wp option get home`. */
-  readonly url?: string;
-  /** Defaults to `NOVAMIRA_LATEST_SOURCE_ALIAS`. */
-  readonly source?: string;
-  readonly pluginVersion?: string;
-  readonly force?: boolean;
   /** Defaults to true. */
   readonly activate?: boolean;
   readonly activateNetwork?: boolean;
-  readonly ignoreRequirements?: boolean;
   /** DB-backed WP-CLI preflight. Defaults to true. */
   readonly preflight?: boolean;
   /** Defaults to true. */
@@ -144,9 +140,7 @@ export interface NovamiraSetupDependencies {
   readonly client: ProviderClient;
   /** The hosting profile name, for the result only. */
   readonly hostingProfile: string;
-  /** Injected, never `process.env`. */
-  readonly environment: InsecureHttpEnvironment;
-  /** The one outbound-HTTP seam. Production passes `globalHttpFetch`. */
+  /** The one outbound-HTTP seam. Production passes the egress-guarded fetch. */
   readonly fetch: HttpFetch;
   readonly metadataTimeoutMs?: number;
   /** Optional progress channel: the CLI's `renderer.note`, Phase 6's job log. */
@@ -246,7 +240,6 @@ function withInstallRecord(
 async function primaryDomainSite(
   client: ProviderClient,
   envId: string,
-  environment: InsecureHttpEnvironment,
 ): Promise<NormalizedSite> {
   const sites = await client.listSites({ includeEnvironments: true });
   const domain =
@@ -255,11 +248,10 @@ async function primaryDomainSite(
       .find((env) => env.id === envId)?.primaryDomain ?? "";
   if (domain.trim() === "")
     throw new CliError(
-      "usage_error",
-      "This environment has no primary domain, and its provider does not return WP-CLI output to read the site URL from. Pass --url.",
-      { details: { flag: "--url" } },
+      "provider_error",
+      "This environment has no primary domain, and its provider does not return WP-CLI output to read the site URL from. Set a primary domain for it at your hosting provider, then run setup again.",
     );
-  return normalizeSiteUrl(domain, environment, "provider primary domain");
+  return normalizeSiteUrl(domain, {}, "provider primary domain");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -279,7 +271,7 @@ async function provisionNovamiraSteps(
   dependencies: NovamiraSetupDependencies,
   request: NovamiraSetupRequest,
 ): Promise<NovamiraSetupResult> {
-  const { client, hostingProfile, environment } = dependencies;
+  const { client, hostingProfile } = dependencies;
   const http = dependencies.fetch;
   const report: ProgressReporter = dependencies.report ?? (() => undefined);
   const budget: PollBudget = {
@@ -328,27 +320,18 @@ async function provisionNovamiraSteps(
   // the site URL comes from the provider's inventory, the PHP requirement is
   // left to WordPress, and the public compatibility read proves the rest.
   const readsOutput = wpCliOutputObservable(client);
-  if (!readsOutput && request.ignoreRequirements === true)
-    throw new CliError(
-      "usage_error",
-      "--ignore-requirements is not available on this provider: it does not return WP-CLI output, so WordPress's own requirements check is the only PHP version check setup has.",
-      { details: { flag: "--ignore-requirements" } },
-    );
 
-  const requestedUrl = request.url ?? "";
-  let site: NormalizedSite | undefined =
-    requestedUrl === ""
-      ? undefined
-      : normalizeSiteUrl(requestedUrl, environment, "--url");
+  // The site URL comes from the provider's inventory or from `wp option get
+  // home`; there is no caller-supplied override.
+  let site: NormalizedSite | undefined;
 
-  // Go resolved `--source` inside `installNovamiraForSetup`, i.e. after the PHP
-  // round trip. HQ resolves it here: it is an outbound non-provider request,
-  // and a `--source` typo must be reported before HQ starts round-tripping the
-  // provider. This adds no provider command, so Go's "exactly one command is
-  // issued when the PHP check fails" property still holds.
+  // The plugin source is resolved here, before the first provider command: it
+  // is an outbound non-provider request, and an unreachable download endpoint
+  // must be reported before HQ starts round-tripping the provider. This adds no
+  // provider command, so "exactly one command is issued when the PHP check
+  // fails" still holds.
   report("info", "Resolving the Novamira plugin source.");
-  const source = request.source ?? NOVAMIRA_LATEST_SOURCE_ALIAS;
-  const resolvedSource = resolvePluginSource(source);
+  const resolvedSource = resolvePluginSource(NOVAMIRA_LATEST_SOURCE_ALIAS);
   if (request.validateSource ?? true)
     await validateRemotePluginSource(resolvedSource, http, dependencies.signal);
   report("ok", "Plugin source resolved.");
@@ -377,7 +360,7 @@ async function provisionNovamiraSteps(
   // site URL is resolved here instead, before anything changes on the site.
   if (site === undefined && !readsOutput) {
     report("info", "Resolving the site URL from the provider.");
-    site = await primaryDomainSite(client, envId, environment);
+    site = await primaryDomainSite(client, envId);
     report("ok", "Site URL resolved.");
   }
 
@@ -424,20 +407,15 @@ async function provisionNovamiraSteps(
     );
   const present = existing !== undefined || installedUnread;
 
-  if (!present || request.force === true) {
+  if (!present) {
     // B2. The DB-backed WP-CLI preflight, including its DB_HOST hint.
     const installLine = pluginInstallCommand(resolvedSource, {
-      ...(request.pluginVersion === undefined
-        ? {}
-        : { pluginVersion: request.pluginVersion }),
-      force: request.force ?? false,
       // No `--activate` / `--activate-network` on the install line whenever an
       // `ActivationPlan` exists: WP-CLI observability was asserted in Phase A and
       // `wait` defaults true, so activation is deferred to B4/B5 where a failure
       // is observable. The flags reappear only in the no-slug fallback above.
       activate: inlineActivate,
       activateNetwork: inlineNetwork,
-      ignoreRequirements: request.ignoreRequirements ?? false,
     });
     const installBody = wpCliCommandPayload(installLine);
 
@@ -448,13 +426,9 @@ async function provisionNovamiraSteps(
     }
 
     // Both install-failure branches below ask the same question before they
-    // report: was this simply a re-run? `--force` already requested the
-    // overwrite, so suggesting it again there would be advice the operator has
-    // taken — the hint is suppressed rather than probed for.
+    // report: was this simply a re-run?
     const installHint = async (): Promise<string> =>
-      (request.force ?? false)
-        ? ""
-        : installFailureHint(client, envId, slug, budget);
+      installFailureHint(client, envId, slug, budget);
 
     // B3. The install itself. Go's asymmetry is preserved exactly: the async
     // branch never inspects `result.status`, the sync branch never waits.
@@ -549,7 +523,7 @@ async function provisionNovamiraSteps(
     } catch (error) {
       throw contextualize(error, "Failed to discover the WordPress site URL");
     }
-    site = normalizeSiteUrl(homeOutput, environment, HOME_URL_COMMAND);
+    site = normalizeSiteUrl(homeOutput, {}, HOME_URL_COMMAND);
     report("ok", "Site URL resolved.");
   }
 
@@ -594,7 +568,7 @@ async function provisionNovamiraSteps(
     warnings.push({
       code: "ai_abilities_disabled",
       message:
-        "AI Abilities are disabled or bound to another domain on this existing site. Both settings were left unchanged. Use --ai-abilities explicitly to enable them for the current domain.",
+        "AI Abilities are disabled or bound to another domain on this existing site. Both settings were left unchanged. Start setup again and approve enabling AI Abilities to enable them for the current domain.",
     });
   }
 
@@ -649,7 +623,7 @@ async function provisionNovamiraSteps(
     warnings.push({
       code: "compatibility_not_checked",
       message:
-        "Site compatibility was not checked (--no-compat-check); novamira auth login may fail.",
+        "Site compatibility was not checked; novamira auth login may fail.",
     });
     if (aiUnread)
       warnings.push({
@@ -657,14 +631,6 @@ async function provisionNovamiraSteps(
         message:
           "Existing AI Abilities settings were preserved and could not be read through this provider's WP-CLI.",
       });
-  }
-
-  if (site.insecure) {
-    warnings.push({
-      code: "insecure_http",
-      message:
-        "This site was checked over plain HTTP. novamira auth login will refuse this URL unless it is run with NOVAMIRA_ALLOW_INSECURE_HTTP=1.",
-    });
   }
 
   /* -- Phase D: the handoff -------------------------------------------------- */

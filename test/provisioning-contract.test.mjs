@@ -1436,3 +1436,67 @@ test("the ready human block names the verified plugin version", () => {
     ].join("\n"),
   );
 });
+
+/* -------------------------------------------------------------------------- */
+/* The removed hosted-mode request fields leave no trace                      */
+/* -------------------------------------------------------------------------- */
+
+test("no provisioning text tells a user to pass a removed option", async () => {
+  const { readdir, readFile } = await import("node:fs/promises");
+  const directory = new URL("../dist/provisioning/", import.meta.url);
+  const forbidden = [
+    /--force\b/,
+    /--source\b/,
+    /--plugin-version\b/,
+    /--ignore-requirements\b/,
+    /Rerun with --url/i,
+    /Pass --url/i,
+    /rerun with --url/i,
+    /NOVAMIRA_HQ_ALLOW_INSECURE_HTTP/,
+    /InsecureHttpEnvironment/,
+  ];
+  const owned = [
+    "compatibility",
+    "plugin",
+    "provider-api",
+    "setup",
+    "wp-cli",
+    "existing",
+    "phpcompat",
+    "handoff",
+    "index",
+  ];
+  for (const name of owned) {
+    const text = await readFile(new URL(`${name}.js`, directory), "utf8");
+    for (const pattern of forbidden)
+      assert.doesNotMatch(text, pattern, `${name}.js still matches ${pattern}`);
+  }
+  assert.ok((await readdir(directory)).includes("setup.js"));
+});
+
+test("the setup request no longer has a url, source, version, force or requirements override", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const declarations = await readFile(
+    new URL("../dist/provisioning/setup.d.ts", import.meta.url),
+    "utf8",
+  );
+  const request = /interface NovamiraSetupRequest \{[\s\S]*?\n\}/.exec(
+    declarations,
+  );
+  assert.ok(request, "NovamiraSetupRequest is declared");
+  for (const field of [
+    "url",
+    "source",
+    "pluginVersion",
+    "force",
+    "ignoreRequirements",
+  ])
+    assert.doesNotMatch(
+      request[0],
+      new RegExp(`readonly ${field}\\??:`),
+      field,
+    );
+  const dependencies =
+    /interface NovamiraSetupDependencies \{[\s\S]*?\n\}/.exec(declarations);
+  assert.doesNotMatch(dependencies[0], /environment/);
+});

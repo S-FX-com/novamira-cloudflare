@@ -628,7 +628,6 @@ test("novamiraVersionFromArchive reads the plugin header and nothing else", () =
 test("setup runs SandyWP through the provider API flow and explains the AI Abilities step", async () => {
   const dependencies = {
     hostingProfile: "test",
-    environment: {},
     client: {
       provider: "sandywp",
       action: async (request) => {
