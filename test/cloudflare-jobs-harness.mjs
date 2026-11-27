@@ -59,14 +59,22 @@ export function deferred() {
 /** A promise that never settles: the process died here. */
 export const forever = () => new Promise(() => undefined);
 
-/** The fake sleep: advances the fake clock, lets the event loop breathe. */
+/**
+ * The fake sleep: advances the fake clock, and lets the event loop breathe for
+ * a number of turns that grows with the duration, so work racing a long sleep
+ * (the final cleanup against the grace period) gets the real-time head start it
+ * would have in production.
+ */
 export function fakeSleep(now) {
   const sleeps = [];
   const sleep = async (ms, signal) => {
     sleeps.push(ms);
     if (signal?.aborted) return;
     now.advance(ms);
-    await flush(2);
+    await flush(Math.min(40, Math.max(2, Math.ceil(ms / 250))));
+    // A grace period is real time for whatever races it (async crypto, SQL):
+    // give it a few real milliseconds rather than a fixed number of turns.
+    if (ms >= 2000) await new Promise((resolve) => setTimeout(resolve, 15));
   };
   sleep.sleeps = sleeps;
   return sleep;
