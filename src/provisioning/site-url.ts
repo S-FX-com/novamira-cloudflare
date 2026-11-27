@@ -15,38 +15,42 @@
  *
  * Go's normalizer accepted a query string, accepted userinfo, and never
  * compared the scheme against the loopback exception — all three of which
- * `novamira auth login` rejects. HQ would then have advertised a URL the site
- * CLI refuses, which is precisely the class of defect this phase exists to fix.
- * So the algorithm keeps Go's one genuine convenience (a bare `example.com` is
- * read as `https://example.com`) and adopts the site CLI's strictness for
- * everything else.
+ * `novamira auth login` rejects. So the algorithm keeps Go's one genuine
+ * convenience (a bare `example.com` is read as `https://example.com`) and
+ * adopts the site CLI's strictness for everything else.
  *
- * Every rejection is `usage_error`, whatever the source. That is not a
- * classification accident: each one is fixed by the operator passing `--url`
- * (or setting the opt-in), which is exactly what the v1 contract means by
- * `usage_error`. No rejection ever echoes the raw value: a rejected URL may
- * carry userinfo, and `details.url` is printed on stdout in `--json` mode.
+ * **Hosted policy (DESIGN section 8).** HQ now runs as a multi-user service, and
+ * the site URL is a destination its servers will contact. There is therefore no
+ * plain-HTTP exception any more: no loopback http, no opt-in environment
+ * variable. Only an https URL naming a public host is accepted; an IP address
+ * (in any encoding), `localhost`, `.local`, `.internal` and the other reserved
+ * names are refused, as is any port but 443, because those are exactly the
+ * destinations the egress layer will not reach. The `environment` argument is
+ * kept so existing callers compile; it is **ignored**.
  *
- * `NOVAMIRA_HQ_ALLOW_INSECURE_HTTP` is HQ's own variable. HQ never reads the
- * site CLI's `NOVAMIRA_ALLOW_INSECURE_HTTP`, and this module never touches
- * `process.env`: the environment record is injected, so a contract test can
- * exercise the opt-in without mutating the process it runs in.
+ * Every rejection is `usage_error`. No rejection ever echoes the raw value: a
+ * rejected URL may carry userinfo, and `details.url` is printed on stdout in
+ * `--json` mode.
  */
 
 import { CliError } from "../errors.js";
+import { forbiddenHostReason, urlPort } from "../cloudflare/egress/hosts.js";
 
 export interface NormalizedSite {
   /** `https://example.com` or `https://example.com/blog`. No trailing slash. */
   readonly siteUrl: string;
   /** `https://example.com`. */
   readonly origin: string;
-  /** Bare hostname: port-stripped, IPv6 brackets removed. */
+  /** Bare hostname: port-stripped. */
   readonly host: string;
-  /** True when plain HTTP was accepted through the opt-in (not loopback). */
+  /** Always `false`: plain HTTP is never accepted. Kept for existing callers. */
   readonly insecure: boolean;
 }
 
-/** The one environment variable this module reads, injected rather than read. */
+/**
+ * The environment record the desktop build read an opt-in from. It no longer
+ * has any effect; the type remains so callers keep their three-argument call.
+ */
 export interface InsecureHttpEnvironment {
   readonly NOVAMIRA_HQ_ALLOW_INSECURE_HTTP?: string | undefined;
 }
@@ -54,8 +58,6 @@ export interface InsecureHttpEnvironment {
 /** Where the raw value came from; only used for the diagnostic. */
 export type SiteUrlSource =
   "--url" | "wp option get home" | "provider primary domain";
-
-const IPV4_LOOPBACK = /^127(?:\.\d{1,3}){3}$/;
 
 /** `scheme://` followed by anything up to the `@` that ends the userinfo. */
 const USERINFO = /^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/?#]*@/;
@@ -71,28 +73,6 @@ function safeUrl(value: string): string {
   return value.replace(USERINFO, "$1[REDACTED]@");
 }
 
-/** `[::1]` and `[::ffff:127.0.0.1]` arrive bracketed from `URL.hostname`. */
-function bareHostname(hostname: string): string {
-  return hostname.startsWith("[") && hostname.endsWith("]")
-    ? hostname.slice(1, -1)
-    : hostname;
-}
-
-/**
- * The site CLI's own loopback rule, which HQ must match: a URL HQ accepts is
- * handed to the CLI, and one HQ refuses never reaches it. RFC 6761 section 6.3
- * reserves `localhost` and its subdomains for loopback.
- */
-function isLoopback(hostname: string): boolean {
-  const host = bareHostname(hostname).toLowerCase().replace(/\.$/, "");
-  return (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "::1" ||
-    IPV4_LOOPBACK.test(host)
-  );
-}
-
 /** `url` is the {@link safeUrl} form, never the operator's raw string. */
 function invalid(
   message: string,
@@ -106,11 +86,11 @@ function invalid(
 
 /**
  * Normalize a site URL to the exact form the site CLI accepts, and to the bare
- * host written to `novamira_ai_abilities_domain`.
+ * host written to `novamira_ai_abilities_domain`. `_environment` is ignored.
  */
 export function normalizeSiteUrl(
   raw: string,
-  environment: InsecureHttpEnvironment,
+  _environment: InsecureHttpEnvironment,
   source: SiteUrlSource,
 ): NormalizedSite {
   const trimmed = raw.trim();
@@ -135,32 +115,12 @@ export function normalizeSiteUrl(
     );
   }
 
-  const allowInsecure = environment.NOVAMIRA_HQ_ALLOW_INSECURE_HTTP === "1";
-  let insecure = false;
-  if (url.protocol !== "https:") {
-    if (url.protocol !== "http:") {
-      throw invalid(
-        `The WordPress site URL ${printable} must use https.`,
-        printable,
-        source,
-      );
-    }
-    if (!isLoopback(url.hostname)) {
-      if (!allowInsecure) {
-        // `.local` is mDNS, not loopback: it may name another machine on the
-        // network, so it gets HTTPS rather than an HTTP exception.
-        const local = /\.local\.?$/iu.test(url.hostname);
-        throw invalid(
-          local
-            ? `The WordPress site URL ${printable} uses plain HTTP. Local development sites on .local need HTTPS: enable SSL for the site in your local development tool (in Local, SSL → Trust), then use https://${url.host}.`
-            : `The WordPress site URL ${printable} uses plain HTTP. Use https, or set NOVAMIRA_HQ_ALLOW_INSECURE_HTTP=1 to accept it.`,
-          printable,
-          source,
-        );
-      }
-      insecure = true;
-    }
-  }
+  if (url.protocol !== "https:")
+    throw invalid(
+      `The WordPress site URL ${printable} must use https. Plain HTTP is not supported.`,
+      printable,
+      source,
+    );
 
   if (url.hostname === "")
     throw invalid(
@@ -178,6 +138,23 @@ export function normalizeSiteUrl(
       source,
     );
 
+  const forbidden = forbiddenHostReason(url.hostname);
+  if (forbidden !== undefined)
+    throw invalid(
+      forbidden === "ip_literal"
+        ? `The WordPress site URL ${printable} names an IP address. Use the site's host name: this service cannot reach IP-addressed sites.`
+        : `The WordPress site URL ${printable} names a local, internal or reserved host. Use the site's public host name.`,
+      printable,
+      source,
+    );
+
+  if (urlPort(url) !== 443)
+    throw invalid(
+      `The WordPress site URL ${printable} uses a non-standard port. Only the default HTTPS port is supported.`,
+      printable,
+      source,
+    );
+
   if (url.search !== "" || url.hash !== "")
     throw invalid(
       "The WordPress site URL must not contain a query string or a fragment.",
@@ -187,11 +164,15 @@ export function normalizeSiteUrl(
 
   const pathname = url.pathname.replace(/\/{2,}/g, "/").replace(/\/$/, "");
   const path = pathname === "" ? "/" : pathname;
+  // `example.com.` is the same host; the handoff and the stored domain use the
+  // plain spelling.
+  const host = url.hostname.replace(/\.+$/, "");
+  if (url.hostname !== host) url.hostname = host;
 
   return {
     siteUrl: path === "/" ? url.origin : `${url.origin}${path}`,
     origin: url.origin,
-    host: bareHostname(url.hostname),
-    insecure,
+    host,
+    insecure: false,
   };
 }

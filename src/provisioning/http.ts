@@ -41,20 +41,33 @@ export interface HttpResponse {
   json(): Promise<unknown>;
 }
 
-/** The part of `RequestInit` provisioning sets. No body: every call is a read. */
-export interface HttpRequestInit {
+/**
+ * The part of `RequestInit` the outbound seams set. Provisioning's own calls
+ * are reads, but the same seam carries the provider transfers, so a body is
+ * allowed. There is no `"error"` redirect mode: workerd rejects it with a
+ * `TypeError`, and the egress layer forces `"manual"` regardless.
+ */
+export interface HttpRequestInit extends Pick<
+  RequestInit,
+  "headers" | "body" | "signal"
+> {
   readonly method?: string;
-  readonly headers?: Readonly<Record<string, string>>;
   readonly redirect?: "manual" | "follow";
-  readonly signal?: AbortSignal;
 }
 
 export type HttpFetch = (
-  input: string,
+  input: string | URL,
   init?: HttpRequestInit,
 ) => Promise<HttpResponse>;
 
-/** The production seam: the global `fetch`, narrowed to {@link HttpFetch}. */
+/**
+ * The production seam: the global `fetch`, narrowed to {@link HttpFetch}.
+ *
+ * It is an arrow function on purpose. workerd throws `Illegal invocation` when
+ * the global `fetch` is called as a method of another object
+ * (`seam.fetch(...)`), and this wrapper calls it as a free function whatever
+ * the receiver of the wrapper itself. Never store `fetch` itself on an object.
+ */
 export const globalHttpFetch: HttpFetch = (input, init) => fetch(input, init);
 
 /** Cancel a response body that will not be consumed. */
