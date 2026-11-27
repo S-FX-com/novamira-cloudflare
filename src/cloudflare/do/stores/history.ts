@@ -5,6 +5,7 @@ import { CliError, type ErrorCode } from "../../../errors.js";
 import {
   HISTORY_LIMIT,
   historyFullError,
+  historyText,
   historyStorageError,
   isEvictable,
   parseEntry,
@@ -105,15 +106,17 @@ export class SqlHistoryJournal implements HistoryJournal {
   begin(input: HistoryBeginInput): Promise<string> {
     return this.#run(() => {
       const timestamp = new Date(this.#now()).toISOString();
+      // The request's actor is display text sourced from a token: it is
+      // sanitised, never allowed to fail the write (a UPN with an odd character
+      // must not block that operator's dispatches). An actor named explicitly in
+      // `input` stays strictly validated.
       const actor = input.actorOid === undefined ? this.#actor?.() : undefined;
+      const actorOid = actor === undefined ? "" : historyText(actor.oid);
+      const actorUpn = actor?.upn === undefined ? "" : historyText(actor.upn);
       const entry = parseEntry({
         ...input,
-        ...(actor === undefined
-          ? {}
-          : {
-              actorOid: actor.oid,
-              ...(actor.upn === undefined ? {} : { actorUpn: actor.upn }),
-            }),
+        ...(actorOid === "" ? {} : { actorOid }),
+        ...(actorOid === "" || actorUpn === "" ? {} : { actorUpn }),
         id: this.#newId(),
         status: "needs_verification",
         startedAt: timestamp,
@@ -180,15 +183,23 @@ export class SqlHistoryJournal implements HistoryJournal {
             id,
           )
           .toArray();
-        // The workflow's own timestamps are left alone, as on desktop.
-        for (const row of rows)
+        // The workflow's own timestamps are left alone, as on desktop. A code
+        // recorded by an earlier failure (or by the stale-workflow sweep) does
+        // not outlive a workflow that has since succeeded.
+        for (const row of rows) {
+          const { workflowErrorCode, ...entry } = this.#entryOf(row);
           this.#update(
             parseEntry({
-              ...this.#entryOf(row),
+              ...entry,
               workflowStatus: status,
-              ...(errorCode ? { workflowErrorCode: errorCode } : {}),
+              ...(errorCode
+                ? { workflowErrorCode: errorCode }
+                : status === "failed" && workflowErrorCode !== undefined
+                  ? { workflowErrorCode }
+                  : {}),
             }),
           );
+        }
       });
     });
   }

@@ -832,3 +832,57 @@ test("a journal over a database nobody migrated fails closed", async () => {
   await assert.rejects(journal.list(), { code: "config_error" });
   await assert.rejects(journal.begin(intent), { code: "config_error" });
 });
+
+test("a request's actor text is sanitised, never allowed to fail the write", async () => {
+  // Display text taken from a token must not block that operator's dispatches.
+  const f = await fixture({
+    actor: () => ({
+      oid: "00000000-0000-4000-8000-0000000000dd",
+      upn: "o'brien\u0007@s-fx.com https://u:hunter2@evil.test/",
+    }),
+  });
+  const id = await f.history.begin(intent);
+  const entry = (await f.history.list()).find((row) => row.id === id);
+  assert.equal(entry.actorOid, "00000000-0000-4000-8000-0000000000dd");
+  assert.equal(
+    entry.actorUpn,
+    historyText(entry.actorUpn),
+    "stored text is already sanitised",
+  );
+  assert.doesNotMatch(dump(f.sql), /hunter2|\u0007/);
+  // An actor named explicitly in the input stays strictly validated.
+  await assert.rejects(
+    f.history.begin({
+      ...intent,
+      actorOid: "00000000-0000-4000-8000-0000000000dd",
+      actorUpn: "x\u0007",
+    }),
+    { code: "config_error" },
+  );
+  // An empty or unusable actor is simply omitted.
+  const g = await fixture({ actor: () => ({ oid: "", upn: "ann@s-fx.com" }) });
+  const anonymous = await g.history.begin(intent);
+  const stored = (await g.history.list()).find((row) => row.id === anonymous);
+  assert.equal("actorOid" in stored, false);
+  assert.equal("actorUpn" in stored, false);
+});
+
+test("a swept workflow that later finishes drops the stale failure code", async () => {
+  const f = await fixture();
+  await workflowRows(f, "late", 1, "accepted");
+  f.now.advance(60 * MINUTE);
+  await f.history.sweepStaleRunning(f.now(), 30 * MINUTE);
+  let [entry] = await f.history.list();
+  assert.equal(entry.workflowStatus, "failed");
+  assert.equal(entry.workflowErrorCode, "internal_error");
+  // The orphaned run actually completed after all.
+  await f.history.finishWorkflow("late", "succeeded");
+  [entry] = await f.history.list();
+  assert.equal(entry.workflowStatus, "succeeded");
+  assert.equal(entry.workflowErrorCode, undefined);
+  // A genuine failure code is still recorded, and kept on a repeated failure.
+  await f.history.finishWorkflow("late", "failed", "provider_error");
+  await f.history.finishWorkflow("late", "failed");
+  [entry] = await f.history.list();
+  assert.equal(entry.workflowErrorCode, "provider_error");
+});

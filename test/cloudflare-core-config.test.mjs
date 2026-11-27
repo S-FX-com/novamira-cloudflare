@@ -7,6 +7,7 @@
 // have no SQL analogue and are intentionally not ported.
 
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import test from "node:test";
 
 import {
@@ -14,6 +15,11 @@ import {
   requireStoredReference,
 } from "../dist/cloudflare/do/stores/core-policy.js";
 import { SqlConfigRepository } from "../dist/cloudflare/do/stores/config.js";
+import {
+  createCredentialResolver,
+  resolveCredential,
+} from "../dist/credentials/resolve.js";
+import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import {
   CONFIG_FORMAT_VERSION,
   emptyConfigDocument,
@@ -808,4 +814,180 @@ test("the migration is the only schema: re-running it is a no-op", async () => {
     sql.exec("SELECT value FROM meta WHERE key = 'schema_version'").one().value,
     "1",
   );
+});
+
+/* ------------------- real consumers and a real actor mechanism ------------ */
+
+test("actor attribution follows AsyncLocalStorage through the lock queue and the mutate chain", async () => {
+  // Production reads the actor from an AsyncLocalStorage holding the verified
+  // principal. Writers that queue behind each other must each be attributed to
+  // their own caller, not to whoever happens to be running when the write lands.
+  const als = new AsyncLocalStorage();
+  const { config, history, sql } = await coreFixture({
+    actor: () => als.getStore(),
+  });
+  const ann = {
+    oid: "00000000-0000-4000-8000-00000000000a",
+    upn: "ann@s-fx.com",
+  };
+  const bob = {
+    oid: "00000000-0000-4000-8000-00000000000b",
+    upn: "bob@s-fx.com",
+  };
+  const profile = DOCUMENT.hostingProfiles.staging;
+  const gate = deferred();
+
+  // Ann holds hosting-profile:p1 while Bob queues behind her on the same key.
+  const annWrite = als.run(ann, () =>
+    config.withHostingProfileLock("p1", async () => {
+      await gate.promise;
+      await config.upsertHostingProfileWithProfileLockHeld("p1", profile);
+    }),
+  );
+  await flush(2);
+  const bobWrite = als.run(bob, () =>
+    config.upsertHostingProfile("p1", { ...profile, companyId: "bobs-edit" }),
+  );
+  const bobOther = als.run(bob, () =>
+    config.upsertHostingProfile("p2", profile),
+  );
+  const annPush = als.run(ann, () =>
+    config.mutate(async (document) => {
+      await flush(2);
+      return {
+        document: {
+          ...document,
+          pushes: {
+            ...document.pushes,
+            "ann-push": {
+              ...DOCUMENT.pushes["staging-to-production"],
+              name: "ann-push",
+            },
+          },
+        },
+        result: undefined,
+      };
+    }),
+  );
+  const bobHistory = als.run(bob, () => history.begin(intentFor("bob")));
+  const annHistory = als.run(ann, () => history.begin(intentFor("ann")));
+  await flush(2);
+  gate.resolve();
+  await Promise.all([
+    annWrite,
+    bobWrite,
+    bobOther,
+    annPush,
+    bobHistory,
+    annHistory,
+  ]);
+
+  const row = (name) => profileRow(sql, name);
+  assert.equal(row("p1").created_by, ann.oid, "Ann wrote first");
+  assert.equal(row("p1").updated_by, bob.oid, "Bob edited after her");
+  assert.equal(row("p2").created_by, bob.oid);
+  assert.equal(
+    sql
+      .exec("SELECT created_by FROM saved_pushes WHERE name = 'ann-push'")
+      .one().created_by,
+    ann.oid,
+  );
+  const byProfile = Object.fromEntries(
+    (await history.list()).map((entry) => [
+      entry.profile,
+      [entry.actorOid, entry.actorUpn],
+    ]),
+  );
+  assert.deepEqual(byProfile, {
+    bob: [bob.oid, bob.upn],
+    ann: [ann.oid, ann.upn],
+  });
+});
+
+const intentFor = (profile) => ({
+  profile,
+  provider: "kinsta",
+  channel: "dashboard",
+  action: "create-backup",
+});
+
+test("stored references resolve through the real resolver, with an empty environment", async () => {
+  const { credentials } = await coreFixture();
+  const id = "f".repeat(64);
+  await assert.rejects(
+    resolveCredential(storedCredential(id), { store: credentials, env: {} }),
+    { code: "credential_missing" },
+  );
+  await credentials.replace(id, "provider-secret-value");
+  const secret = await resolveCredential(storedCredential(id), {
+    store: credentials,
+    env: {},
+  });
+  assert.equal(secret.reveal(), "provider-secret-value");
+  assert.equal(secret.source, "stored");
+  // No store injected: a stored reference must never silently resolve.
+  await assert.rejects(resolveCredential(storedCredential(id), { env: {} }), {
+    code: "internal_error",
+  });
+});
+
+test("the client factory builds from a stored profile and fails closed on a corrupt row before any credential resolves", async () => {
+  const { config, credentials, sql } = await coreFixture();
+  const id = "9".repeat(64);
+  await config.upsertHostingProfileWithSecret(
+    "production",
+    {
+      provider: "kinsta",
+      credential: storedCredential(id),
+      companyId: "company-1",
+    },
+    "provider-secret-value",
+  );
+  let resolutions = 0;
+  let revealed;
+  const resolver = createCredentialResolver({ env: {}, store: credentials });
+  const factory = createHostingClientFactory({
+    store: config,
+    env: {},
+    registry: {
+      kinsta: (context) => {
+        revealed = context.secret.reveal();
+        return { provider: "kinsta" };
+      },
+    },
+    resolver: {
+      resolve: async (ref) => {
+        resolutions += 1;
+        return resolver.resolve(ref);
+      },
+    },
+  });
+  await factory.clientFromProfile("production");
+  assert.equal(revealed, "provider-secret-value");
+  assert.equal(resolutions, 1);
+
+  // The SQL analogue of "config loading fails closed before credentials resolve".
+  for (const bad of [
+    "{ not json",
+    JSON.stringify({
+      provider: "kinsta",
+      credential: { type: "env", name: "MASTER_KEY_V1" },
+    }),
+    JSON.stringify({
+      provider: "kinsta",
+      credential: { type: "stored", id: "short" },
+    }),
+  ]) {
+    sql.exec(
+      "UPDATE hosting_profiles SET json = ? WHERE name = 'production'",
+      bad,
+    );
+    resolutions = 0;
+    await assert.rejects(
+      factory.clientFromProfile("production"),
+      { code: "config_error" },
+      bad,
+    );
+    assert.equal(resolutions, 0, "the credential was never resolved");
+  }
 });

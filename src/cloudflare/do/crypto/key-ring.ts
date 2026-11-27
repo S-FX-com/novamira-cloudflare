@@ -67,14 +67,15 @@ export function decodeBase64Strict(
 }
 
 function invalidKey(name: string): CredentialCryptoError {
-  return new CredentialCryptoError("key_ring_invalid", { secret: name });
+  return new CredentialCryptoError("key_ring_invalid", { variable: name });
 }
 
 /**
  * Collect the raw master keys from an env-like object.
  *
- * Only `MASTER_KEY_V<n>` names are read; the rest of the object is never
- * touched. A name that starts with `MASTER_KEY_V` but is not exactly
+ * Only the values of `MASTER_KEY_V<n>` names are read: every other binding's
+ * name is looked at (to find the key names) and its value is never touched. A
+ * name that starts with `MASTER_KEY_V` but is not exactly
  * `MASTER_KEY_V<positive integer>` is an error, not an ignored variable: a
  * mistyped rotation secret that silently vanished would leave the operator
  * believing the new key is installed. A declared-but-undefined binding is
@@ -87,10 +88,11 @@ export function parseMasterKeys(
   env: object,
 ): Map<number, Uint8Array<ArrayBuffer>> {
   const keys = new Map<number, Uint8Array<ArrayBuffer>>();
-  for (const [name, value] of Object.entries(env)) {
+  for (const name of Object.keys(env)) {
     if (!name.startsWith(MASTER_KEY_PREFIX)) continue;
     const match = MASTER_KEY_NAME.exec(name);
     if (match === null) throw invalidKey(name);
+    const value = (env as Record<string, unknown>)[name];
     if (value === undefined) continue;
     if (typeof value !== "string") throw invalidKey(name);
     const version = Number(match[1]);

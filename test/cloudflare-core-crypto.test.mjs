@@ -156,7 +156,20 @@ test("a rejected master key never appears in the error", async () => {
   assert.ok(error instanceof CredentialCryptoError);
   const everything = `${error.message}${JSON.stringify(error.details)}${error.stack}`;
   assert.ok(!everything.includes(value));
-  assert.equal(error.details.secret, "MASTER_KEY_V3");
+  assert.equal(error.details.variable, "MASTER_KEY_V3");
+});
+
+test("only MASTER_KEY_V<n> values are ever read from the environment", async () => {
+  const env = keyEnv([1]);
+  for (const name of ["ENTRA_CLIENT_SECRET", "SESSION_SIGNING_KEY", "OAUTH_KV"])
+    Object.defineProperty(env, name, {
+      enumerable: true,
+      get() {
+        throw new Error(`${name} must not be read`);
+      },
+    });
+  const ring = await loadKeyRing(env);
+  assert.equal(ring.currentVersion, 1);
 });
 
 test("importing the key ring zeroes the raw key bytes", async () => {
