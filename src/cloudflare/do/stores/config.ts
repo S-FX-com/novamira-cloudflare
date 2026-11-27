@@ -486,6 +486,19 @@ export class SqlConfigRepository implements ConfigRepository {
   }
 
   #validatedProfile(key: string, profile: HostingProfile): HostingProfile {
+    // The schema refuses `env` and `file` references too, but the storage layer
+    // names the policy itself: a non-stored reference is a
+    // `CredentialPolicyError` whatever else is wrong with the profile.
+    const reference: unknown = (profile as { credential?: unknown }).credential;
+    if (
+      typeof reference === "object" &&
+      reference !== null &&
+      (reference as { type?: unknown }).type !== "stored"
+    )
+      requireStoredReference(
+        reference as HostingProfile["credential"],
+        `hostingProfiles.${key}.credential`,
+      );
     const validated = parseHostingProfile(profile, `hostingProfiles.${key}`);
     requireStoredReference(
       validated.credential,

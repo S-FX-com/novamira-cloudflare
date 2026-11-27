@@ -25,8 +25,10 @@ import {
   credentialSource,
   emptyConfigDocument,
   envCredential,
+  isCredentialRef,
   parseConfigDocument,
   parseCredentialRef,
+  parseHostingProfile,
   serializeConfigDocument,
   storedCredential,
   validateProfileName,
@@ -40,10 +42,11 @@ const DOCUMENT = {
   version: CONFIG_FORMAT_VERSION,
   hostingProfiles: {
     production: {
-      provider: "kinsta",
-      credential: envCredential("KINSTA_API_KEY"),
+      // Only a control panel carries an apiBaseUrl; its credential is stored.
+      provider: "plesk",
+      credential: storedCredential("d".repeat(64)),
       companyId: "company-1234",
-      apiBaseUrl: "https://api.kinsta.com/v2",
+      apiBaseUrl: "https://panel.example.com:8443",
     },
     staging: {
       provider: "wpengine",
@@ -215,12 +218,39 @@ test("a credential reference never carries an inline secret", () => {
   assert.throws(() => parseCredentialRef({ type: "inline" }, "credential"), {
     code: "schema_validation_failed",
   });
-  assert.deepEqual(
-    parseCredentialRef({ type: "file", path: "/tmp/ref" }, "credential"),
-    {
-      type: "file",
-      path: "/tmp/ref",
-    },
+});
+
+test("env and file credential references are refused; only stored ones parse", () => {
+  for (const reference of [
+    { type: "env", name: "KINSTA_API_KEY" },
+    { type: "env", name: "MASTER_KEY_V1" },
+    { type: "file", path: "/etc/passwd" },
+  ]) {
+    assert.throws(
+      () => parseCredentialRef(reference, "credential"),
+      (error) => {
+        assert.equal(error.code, "schema_validation_failed");
+        assert.match(error.message, /must be "stored"/);
+        // The type is named; the variable name or path is never echoed.
+        assert.doesNotMatch(error.message, /KINSTA_API_KEY|MASTER_KEY|passwd/);
+        assert.doesNotMatch(
+          JSON.stringify(error.details),
+          /KINSTA|MASTER|passwd/,
+        );
+        return true;
+      },
+    );
+    assert.equal(isCredentialRef(reference), false);
+  }
+  assert.equal(isCredentialRef(storedCredential(STORED_ID)), true);
+  // And a whole profile naming one is rejected at its credential path.
+  assert.throws(
+    () =>
+      parseHostingProfile(
+        { provider: "kinsta", credential: { type: "env", name: "X" } },
+        "hostingProfiles.p",
+      ),
+    /hostingProfiles\.p\.credential\.type/,
   );
 });
 
@@ -532,7 +562,7 @@ test("unknown fields load and are dropped on the next save", async () => {
         hostingProfiles: {
           production: {
             provider: "kinsta",
-            credential: { type: "env", name: "KINSTA_API_KEY" },
+            credential: storedCredential(STORED_ID),
             legacyField: "ignored",
           },
         },

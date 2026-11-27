@@ -126,19 +126,19 @@ async function fixture(options = {}) {
       },
       ...options.registry,
     },
-    env: environment,
     ...(options.http === undefined ? {} : { http: options.http }),
-    // The same wiring `src/main.ts` gives the real factory, so a `stored:`
-    // reference written by the save handler is readable by the validate one.
+    // The same wiring the composition root gives the real factory, so a
+    // `stored:` reference written by the save handler is readable by the
+    // validate one. Hosted HQ resolves nothing else.
     resolver: {
       resolve: async (ref) =>
-        createCredentialResolver({
-          env: environment,
-          store: await credentials(),
-          security,
-        }).resolve(ref),
+        createCredentialResolver({ store: await credentials() }).resolve(ref),
     },
   });
+  // A configuration written by hand already points at stored secrets.
+  for (const profile of Object.values(options.config?.hostingProfiles ?? {}))
+    if (profile.credential.type === "stored")
+      await (await credentials()).replace(profile.credential.id, SECRET);
   const server = createDashboardServer({
     version: "0.1.0-test",
     paths,
@@ -236,20 +236,22 @@ async function sse(server, incoming) {
 }
 
 /**
- * The environment the fixture injects unless a case overrides it. `prod` uses an
- * `env` credential, so `credentialAvailable` is true and the connection cell
- * starts at "Not checked" rather than "No credential".
+ * The environment the fixture injects unless a case overrides it. Hosted HQ
+ * reads no credential from it; it is only here to prove that.
  */
 const DEFAULT_ENVIRONMENT = { KINSTA_API_KEY: "kinsta-fake-key" };
 
+/** `prod` holds a stored credential. Kinsta is SaaS, so it has no apiBaseUrl. */
 const PROFILE_CONFIG = {
   version: 1,
   hostingProfiles: {
     prod: {
       provider: "kinsta",
-      credential: { type: "env", name: "KINSTA_API_KEY" },
+      credential: {
+        type: "stored",
+        id: credentialId({ provider: "kinsta", profile: "prod" }),
+      },
       companyId: "company-1",
-      apiBaseUrl: "https://api.example.test/v2",
     },
   },
   pushes: {},
@@ -509,9 +511,9 @@ test("5: hosting rows omit technical details and credential references", async (
   assert.ok(!markup.includes(">Details</button>"));
   assert.ok(!markup.includes("<dt>Credential storage</dt>"));
   assert.ok(!markup.includes("env:KINSTA_API_KEY"));
+  assert.ok(!markup.includes("stored:"));
   assert.ok(!markup.includes("<dt>Account</dt>"));
   assert.ok(!markup.includes("<dt>Base URL</dt>"));
-  assert.ok(markup.includes("https://api.example.test/v2"));
   assert.ok(!markup.includes(SECRET));
   // The per-row signals are hex, so `a-b` and `ab` cannot share one.
   assert.doesNotMatch(markup, /\$details_[0-9a-f]+ = !\$details_[0-9a-f]+/);
@@ -915,7 +917,7 @@ test("saving checks the connection immediately and reports an unverified saved a
   assert.ok(!recorder.body.includes(SECRET));
 });
 
-test("8: an omitted apiBaseUrl preserves the stored one and updates companyId", async () => {
+test("8: an omitted credential keeps the stored one and updates companyId", async () => {
   const { server, store } = await fixture({ config: PROFILE_CONFIG });
   await save(server, {
     profile: "prod",
@@ -927,18 +929,19 @@ test("8: an omitted apiBaseUrl preserves the stored one and updates companyId", 
     force: true,
   });
   const profile = (await store.load()).hostingProfiles.prod;
-  assert.equal(profile.apiBaseUrl, "https://api.example.test/v2");
+  // A SaaS profile never carries an API address.
+  assert.equal(profile.apiBaseUrl, undefined);
   assert.equal(profile.companyId, "company-2");
   // The credential is untouched by a submission that left the field empty.
   assert.deepEqual(profile.credential, {
-    type: "env",
-    name: "KINSTA_API_KEY",
+    type: "stored",
+    id: credentialId({ provider: "kinsta", profile: "prod" }),
   });
 });
 
-test("9: a new profile with neither value nor env gets the provider default", async () => {
+test("9: a new profile without a credential is refused, never defaulted to a variable", async () => {
   const { server, store } = await fixture();
-  await save(server, {
+  const { recorder } = await save(server, {
     profile: "staging",
     provider: "rocketnet",
     credentialValue: "",
@@ -947,10 +950,193 @@ test("9: a new profile with neither value nor env gets the provider default", as
     apiBaseUrl: "",
     force: false,
   });
-  assert.deepEqual((await store.load()).hostingProfiles.staging.credential, {
-    type: "env",
-    name: "ROCKETNET_PASSWORD",
+  assert.match(
+    recorder.find("provider-flash").markup,
+    /Enter the provider credential before connecting/,
+  );
+  assert.deepEqual(await store.listHostingProfiles(), []);
+});
+
+test("an environment-variable credential is refused whatever else the form carries", async () => {
+  // The retired `credentialEnv` field would let a member name any Worker secret
+  // and have it sent to the provider address they typed. Even with a typed
+  // secret alongside, the request is refused rather than silently preferring one.
+  process.env.KINSTA_API_KEY = "worker-secret-that-must-never-be-read";
+  try {
+    const { server, store } = await fixture({
+      onClient: () => assert.fail("no client may be built"),
+    });
+    for (const credentialValue of ["", SECRET]) {
+      const { recorder } = await save(server, {
+        profile: "prod",
+        provider: "kinsta",
+        credentialValue,
+        credentialEnv: "KINSTA_API_KEY",
+        companyId: "",
+        apiBaseUrl: "",
+        force: false,
+      });
+      assert.match(
+        recorder.find("provider-flash").markup,
+        /Environment-variable credentials are not supported/,
+      );
+      assert.ok(!recorder.body.includes("worker-secret"));
+      assert.ok(!recorder.body.includes(SECRET));
+    }
+    assert.deepEqual(await store.listHostingProfiles(), []);
+  } finally {
+    delete process.env.KINSTA_API_KEY;
+  }
+});
+
+test("a SaaS provider takes no API address", async () => {
+  const requests = [];
+  const { server, store } = await fixture({
+    http: {
+      fetch: async (input) => {
+        requests.push(String(input));
+        return new Response("{}");
+      },
+    },
   });
+  const { recorder } = await save(server, {
+    profile: "prod",
+    provider: "kinsta",
+    credentialValue: SECRET,
+    credentialEnv: "",
+    companyId: "",
+    apiBaseUrl: "https://attacker.example.test/v2",
+    force: false,
+  });
+  assert.match(
+    recorder.find("provider-flash").markup,
+    /API address is fixed and cannot be changed/,
+  );
+  assert.ok(!recorder.body.includes("attacker.example.test"));
+  assert.deepEqual(await store.listHostingProfiles(), []);
+  assert.deepEqual(requests, [], "nothing was contacted");
+});
+
+test("a hostile panel address is refused before any request is made", async () => {
+  const requests = [];
+  const { server, store, credentialsDir, security } = await fixture({
+    http: {
+      fetch: async (input) => {
+        requests.push(String(input));
+        return new Response("{}");
+      },
+    },
+  });
+  for (const apiBaseUrl of [
+    "http://server.example.test:2083",
+    "https://127.0.0.1:2083",
+    "https://2130706433:2083",
+    "https://[::1]:2083",
+    "https://localhost:2083",
+    "https://metadata.google.internal:2083",
+    "https://server.local:2083",
+    "https://server.example.test:22",
+    "https://user:pass@server.example.test:2083",
+    "https://169.254.169.254:2083",
+    "https://server.example.test:2083/?token=x",
+  ]) {
+    const { recorder } = await save(server, {
+      profile: "shared",
+      provider: "cpanel",
+      credentialValue: SECRET,
+      credentialEnv: "",
+      companyId: "wptest",
+      apiBaseUrl,
+      force: false,
+    });
+    assert.match(
+      recorder.find("provider-flash").markup,
+      /The panel address/,
+      apiBaseUrl,
+    );
+    assert.ok(!recorder.body.includes(SECRET));
+    assert.ok(!recorder.body.includes("pass@"), apiBaseUrl);
+  }
+  assert.deepEqual(await store.listHostingProfiles(), []);
+  assert.deepEqual(requests, [], "no address was ever contacted");
+  assert.equal(
+    await storedSecret(
+      credentialsDir,
+      security,
+      credentialId({ provider: "cpanel", profile: "shared" }),
+    ),
+    undefined,
+    "a refused address stores no secret",
+  );
+});
+
+test("changing a panel address needs the credential again, in the same request", async () => {
+  const { server, store, credentialsDir, security } = await fixture();
+  const form = {
+    profile: "shared",
+    provider: "cpanel",
+    credentialValue: SECRET,
+    credentialEnv: "",
+    companyId: "wptest",
+    apiBaseUrl: "https://server.example.test:2083",
+    force: false,
+  };
+  await save(server, form);
+  assert.equal(
+    (await store.load()).hostingProfiles.shared.apiBaseUrl,
+    "https://server.example.test:2083",
+  );
+
+  // A different address without the secret: refused, nothing changes.
+  const moved = await save(server, {
+    ...form,
+    credentialValue: "",
+    apiBaseUrl: "https://other.example.test:2083",
+    force: true,
+  });
+  assert.match(
+    moved.recorder.find("provider-flash").markup,
+    /requires entering the credential again/,
+  );
+  assert.equal(
+    (await store.load()).hostingProfiles.shared.apiBaseUrl,
+    "https://server.example.test:2083",
+  );
+
+  // The same address (even respelled) without the secret is fine.
+  await save(server, {
+    ...form,
+    credentialValue: "",
+    apiBaseUrl: "https://SERVER.example.test:2083/",
+    companyId: "wptest2",
+    force: true,
+  });
+  const same = (await store.load()).hostingProfiles.shared;
+  assert.equal(same.companyId, "wptest2");
+  assert.equal(same.apiBaseUrl, "https://server.example.test:2083");
+
+  // A different address with the secret typed again is accepted.
+  const SECOND = "sk-live-second-provider-secret-not-a-real-key";
+  await save(server, {
+    ...form,
+    credentialValue: SECOND,
+    apiBaseUrl: "https://other.example.test:2083",
+    force: true,
+  });
+  assert.equal(
+    (await store.load()).hostingProfiles.shared.apiBaseUrl,
+    "https://other.example.test:2083",
+  );
+  assert.equal(
+    (
+      await storedSecret(
+        credentialsDir,
+        security,
+        credentialId({ provider: "cpanel", profile: "shared" }),
+      )
+    )?.reveal(),
+    SECOND,
+  );
 });
 
 /* -------------------------------------------------------------------------- */
@@ -1021,8 +1207,8 @@ test("10: remove deletes the profile, its secret and its check stamp", async () 
   await save(server, {
     profile: "prod",
     provider: "kinsta",
-    credentialValue: "",
-    credentialEnv: "KINSTA_API_KEY",
+    credentialValue: SECRET,
+    credentialEnv: "",
     companyId: "",
     apiBaseUrl: "",
     force: false,

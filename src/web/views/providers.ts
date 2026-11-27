@@ -48,9 +48,10 @@
  * **The secret never appears here.** The credential field is an `<input
  * type="password">` bound to `providerForm.credentialValue`, rendered empty on
  * every paint (Edit explicitly clears it, and the save handler's signal patch
- * resets it), and the details row renders `credentialSource(ref)` — `env:NAME`,
- * `file:PATH`, `stored:ID` — never a value. Nothing in this module can put one
- * in a URL: every link goes through `url()`, whose query is built with
+ * resets it). Hosted credentials are `stored` references only: there is no
+ * environment-variable or file field, so a member cannot name a Worker secret
+ * and send it to an address of their choosing. Nothing in this module can put a
+ * secret in a URL: every link goes through `url()`, whose query is built with
  * `URLSearchParams`, and the only signal a `@post` here carries beyond `token`
  * is the form subtree, in the request body.
  */
@@ -325,7 +326,6 @@ function resetProviderForm(open: boolean): Expr {
     set("providerForm.detailsOpen", jsBoolean(false)),
     set("providerForm.profile", jsString("")),
     set("providerForm.provider", jsString(FIRST_PROVIDER_KIND)),
-    set("providerForm.credentialEnv", jsString("")),
     set("providerForm.credentialValue", jsString("")),
     set("providerForm.companyId", jsString("")),
     set("providerForm.apiBaseUrl", jsString("")),
@@ -336,7 +336,6 @@ function resetProviderForm(open: boolean): Expr {
 function chooseProvider(kind: string): Expr {
   return seq(
     set("providerForm.provider", jsString(kind)),
-    set("providerForm.credentialEnv", jsString("")),
     set("providerForm.credentialValue", jsString("")),
     set("providerForm.companyId", jsString("")),
     set("providerForm.apiBaseUrl", jsString("")),
@@ -361,13 +360,9 @@ function returnToProviderChoice(): Expr {
  * thing that lets the save handler overwrite an existing profile.
  */
 function editProviderForm(profile: HostingProfileView): Expr {
-  const credentialEnv = profile.credential.startsWith("env:")
-    ? profile.credential.slice("env:".length)
-    : "";
   return seq(
     set("providerForm.profile", jsString(profile.name)),
     set("providerForm.provider", jsString(profile.provider)),
-    set("providerForm.credentialEnv", jsString(credentialEnv)),
     set("providerForm.credentialValue", jsString("")),
     set("providerForm.companyId", jsString(profile.companyId ?? "")),
     set("providerForm.apiBaseUrl", jsString(profile.apiBaseUrl ?? "")),
