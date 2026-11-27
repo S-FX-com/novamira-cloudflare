@@ -35,7 +35,7 @@ import {
  * that owns it, rather than typed as `unknown` here: a field typed loosely
  * enough to be filled in later is a field a handler can fill in wrongly today.
  *
- * Sites may receive a process-local snapshot; rendering never refreshes it.
+ * Sites may receive a stored snapshot; rendering never refreshes it.
  */
 
 import { CliError } from "../../errors.js";
@@ -104,6 +104,17 @@ export interface PageModel {
    * `/novamira-setup` with no query means.
    */
   readonly setup?: SetupView;
+  /**
+   * The AGPL section 13 source link. The About page needs it and renders
+   * nothing without it: a build that cannot say where its source is must not
+   * pretend to.
+   */
+  readonly sourceUrl?: string;
+  /**
+   * The deployment's public origin. The How to use page states the MCP endpoint
+   * from it and says nothing about MCP when it is absent.
+   */
+  readonly publicOrigin?: string;
 }
 
 /**
@@ -124,7 +135,12 @@ function setupWithProvider(model: PageModel): SetupView | undefined {
 export function renderPageBody(page: DashboardPage, model: PageModel): Html {
   switch (page) {
     case "about":
-      return renderAboutPage(model.view);
+      if (model.sourceUrl === undefined)
+        throw new CliError(
+          "internal_error",
+          "The About page needs the deployment's source URL.",
+        );
+      return renderAboutPage(model.view, { sourceUrl: model.sourceUrl });
     case "history":
       return renderHistoryPage(
         model.history ?? [],
@@ -146,7 +162,11 @@ export function renderPageBody(page: DashboardPage, model: PageModel): Html {
       if (model.restore) return renderRestore(model.restore);
       return renderSitesPage(model.view, model.sitesSnapshot);
     case "how-to-use":
-      return renderHowToUsePage();
+      return renderHowToUsePage(
+        model.publicOrigin === undefined
+          ? {}
+          : { publicOrigin: model.publicOrigin },
+      );
     case "pushes":
       return model.pushJob
         ? renderPushJob(model.pushJob)

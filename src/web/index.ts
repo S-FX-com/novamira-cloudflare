@@ -4,9 +4,10 @@
 /**
  * The web layer's public surface.
  *
- * `src/web/` runs the hosting services — `ConfigStore`,
- * `HostingClientFactory`, `src/provisioning/` — with no command framework in
- * the graph and no child process: it makes provider requests and nothing else.
+ * `src/web/` runs the hosting services — the config repository,
+ * `HostingClientFactory`, `src/provisioning/` — with no command framework, no
+ * child process and no `node:` module in the graph: it is a Web `Request` in and
+ * a Web `Response` out, and makes provider requests and nothing else.
  *
  * Deliberately not re-exported: `unsafeRawHtml` (it has zero call sites outside
  * `html.ts` and should keep them), and every `@starfederation/datastar-sdk`
@@ -15,15 +16,20 @@
  */
 
 export {
-  createDashboardServer,
-  isLoopbackHost,
-  parseListenAddress,
-  requireLoopbackHost,
-  type BoundAddress,
-  type DashboardServer,
-  type DashboardServerDependencies,
-  type ListenAddress,
-} from "./server.js";
+  createAppServices,
+  createDashboardApp,
+  createRouteContext,
+  MIN_CSRF_TOKEN_LENGTH,
+  type DashboardApp,
+  type DashboardAppDependencies,
+  type DashboardAppServices,
+} from "./app.js";
+
+export { constantTimeEqual } from "./constant-time.js";
+export {
+  toWebResponse,
+  type ResponseAdapterOptions,
+} from "./response-adapter.js";
 
 export {
   createRouteTable,
@@ -45,7 +51,6 @@ export {
   httpStatusFor,
   jsonFailure,
   jsonSuccess,
-  ASSET_CACHE_CONTROL,
   HTML_CACHE_CONTROL,
   HTML_CONTENT_TYPE,
   JSON_CONTENT_TYPE,
@@ -80,10 +85,16 @@ export {
   createPushService,
   createProviderService,
   createSetupJobService,
+  acknowledgementFor,
   createSitesService,
+  restrictToProfiles,
   MAX_EVENTS,
   MAX_JOBS,
   SITES_CACHE_TTL_MS,
+  type AcknowledgementPort,
+  type AppAcknowledgement,
+  type InventoryPort,
+  type InventoryRecord,
   type PushService,
   type EnvResolution,
   type EnvResolver,
@@ -116,14 +127,6 @@ export {
   type SseStream,
   type SseStreamOptions,
 } from "./sse.js";
-
-export {
-  serveAsset,
-  ASSET_PREFIX,
-  STATIC_ASSETS,
-  STATIC_ROOT,
-  type StaticAsset,
-} from "./static.js";
 
 export {
   assertSignalPath,

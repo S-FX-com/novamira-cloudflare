@@ -29,39 +29,39 @@
  * wrapper, not an accident of what was needed first.
  *
  * **`ServerSentEventGenerator.readSignals` is not used either.** It reads the
- * request body into an unbounded string. `src/web/request.ts` reads the body
- * itself under a 256 KiB cap. An unbounded read on a process-lifetime server is
- * a needless footgun even on loopback.
+ * request body with `request.json()`, unbounded. `src/web/request.ts` reads the
+ * body itself under a 256 KiB cap.
+ *
+ * **The Web generator.** The SDK's `/web` build is the Web-standards one:
+ * `ServerSentEventGenerator.stream(onStart, options)` returns a `Response` whose
+ * body is a `ReadableStream`, and every `patch*` call enqueues one chunk. It
+ * streams incrementally in workerd (docs/hosted/PROBES.md) and in Node, and
+ * nothing here buffers: a patch is written the moment the handler makes it.
  *
  * **Wire compatibility with Go.** The SDK suppresses datalines whose value
  * equals the protocol default (`DefaultMapping`), so an `outer` patch emits no
  * `data: mode` line at all and an `inner` patch emits `data: mode inner` — byte
- * for byte what `datastar-go` produced, which is what Go's `ssePatchBlock` test
- * helper asserted against.
+ * for byte what `datastar-go` produced.
  *
- * **The SDK's disconnect listener is retargeted.** `ServerSentEventGenerator.stream`
- * registers `req.on("close", () => res.end())` to end the stream when the client
- * goes away. On Node an `IncomingMessage` emits `close` as soon as its body has
- * been *consumed*, not only when the peer disappears — so every route that reads
- * its Datastar signals from the body (which is every `POST` under
- * `/_dashboard/`) had its response ended before the first patch was written, and
- * answered a real mutation with a `200` and zero bytes. The disconnect that
- * matters to a response already being streamed is the response socket closing,
- * so {@link disconnectView} is what the SDK is handed.
+ * **Lifetime.** The SDK enqueues unguarded, so a patch after the stream has
+ * ended would throw into a handler that is itself in the middle of reporting an
+ * error. {@link SseStream} therefore turns every method into a no-op once the
+ * stream is closed, cancelled, aborted or out of time. A stream ends when the
+ * handler returns, when it calls `close()`, when the client goes away (the
+ * response body is cancelled), when `signal` aborts, or when `maxDurationMs`
+ * runs out; the last two and the cancel also fire `onAbort`, which is how the
+ * owner of the request's `AbortSignal` learns that a loop must stop. The SDK
+ * itself only ever closes the body once, after `onStart` settles, so ending is
+ * "settle the promise", never a second `controller.close()`.
  *
- * **Headers.** The SDK's constructor calls `res.writeHead(200, sseHeaders)`.
- * Node merges headers previously set with `setHeader` into that call, with
- * `writeHead`'s own entries winning on collision, and the security headers do
- * not collide with `Cache-Control`, `Connection` or `Content-Type`. So the
- * security headers are applied *before* `stream()` runs and survive. The SDK's
- * `Cache-Control: no-cache` is accepted as-is on SSE responses rather than
- * fought over: an event stream is not cacheable in any case, and `Pragma:
- * no-cache` is added for the same reason a proxy might still be listening.
+ * **Headers.** The SDK supplies `Content-Type: text/event-stream` and
+ * `Cache-Control: no-cache` (an event stream is not cacheable in any case);
+ * `Pragma: no-cache` is added for the same reason a proxy might still be
+ * listening, and the dashboard's security headers ride along on the same
+ * `responseInit`.
  */
 
-import type { IncomingMessage, ServerResponse } from "node:http";
-
-import { ServerSentEventGenerator } from "@starfederation/datastar-sdk";
+import { ServerSentEventGenerator } from "@starfederation/datastar-sdk/web";
 
 import type { JsonValue } from "./expr.js";
 import { renderHtml, type Html } from "./html.js";
@@ -87,8 +87,32 @@ export interface SseStream {
 export type SseHandler = (stream: SseStream) => Promise<void> | void;
 
 export interface SseStreamOptions {
-  /** Keep the response open after the handler resolves. Defaults to false. */
-  readonly keepalive?: boolean;
+  /** Close the stream cleanly once this many milliseconds have passed. */
+  readonly maxDurationMs?: number;
+  /**
+   * The request's own signal. When it aborts the stream ends; the owner is the
+   * one that aborts it, so `onAbort` is not called for it.
+   */
+  readonly signal?: AbortSignal;
+  /**
+   * The stream ended without the handler finishing: the client went away or the
+   * time budget ran out. Called at most once.
+   */
+  readonly onAbort?: () => void;
+  /**
+   * The handler threw. Handlers catch their own errors and patch a notice, so
+   * reaching here is a bug; the stream is closed and this is told, nothing more.
+   */
+  readonly onError?: (error: unknown) => void;
+  /**
+   * Hand the running handler to the platform so it is not cut short when the
+   * response ends. The handler of a mutation route does its work *inside* the
+   * stream (a save, a validation, a repaint); a client that closes its tab
+   * mid-way must not abandon that work half done. The promise settles when the
+   * handler has finished and never rejects. In a Durable Object this is
+   * `(work) => ctx.waitUntil(work)`.
+   */
+  readonly waitUntil?: (work: Promise<void>) => void;
 }
 
 /**
@@ -109,85 +133,108 @@ function normalizeSseValue(value: string): string {
 }
 
 /**
- * Adapt one `node:http` request/response pair into an {@link SseStream} and run
- * `handler` over it.
+ * Run `handler` over an event stream and return the `Response` that carries it.
  *
- * The returned promise settles when the SDK's stream does. A handler that
- * throws ends the response and the rejection propagates to the caller — the
- * dispatcher — rather than surfacing as a half-written socket.
+ * The handler starts immediately and runs concurrently with the body being read.
+ * The returned `Response` is the only thing the caller needs; it carries
+ * {@link SECURITY_HEADERS}.
  */
-export async function streamSse(
-  request: IncomingMessage,
-  response: ServerResponse,
+export function streamSse(
   handler: SseHandler,
   options: SseStreamOptions = {},
-): Promise<void> {
-  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
-    response.setHeader(name, value);
-  }
-  response.setHeader("Pragma", "no-cache");
+): Response {
+  let closed = false;
+  let release: () => void = () => undefined;
+  const ended = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
-  await ServerSentEventGenerator.stream(
-    disconnectView(request, response),
-    response,
-    (generator) => {
-      let closed = false;
+  const onSignal = (): void => {
+    finish();
+  };
+  const finish = (): void => {
+    if (closed) return;
+    closed = true;
+    if (timer !== undefined) clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onSignal);
+    release();
+  };
+  /** The stream ended before the handler said it was done. */
+  const abandon = (): void => {
+    if (closed) return;
+    finish();
+    options.onAbort?.();
+  };
+
+  return ServerSentEventGenerator.stream(
+    async (generator) => {
+      /**
+       * Enqueue one event. The only failure an enqueue has is a controller the
+       * consumer already closed (a `TypeError`), which means "stop", not "bug";
+       * everything else is the handler's to see.
+       */
+      const write = (emit: () => void): void => {
+        if (closed) return;
+        try {
+          emit();
+        } catch (error) {
+          if (!(error instanceof TypeError)) throw error;
+          finish();
+        }
+      };
       const stream: SseStream = {
         patchElements(markup, target) {
-          generator.patchElements(normalizeSseValue(renderHtml(markup)), {
-            selector: `#${target.selectorId}`,
-            mode: target.mode,
+          if (closed) return;
+          const data = normalizeSseValue(renderHtml(markup));
+          write(() => {
+            generator.patchElements(data, {
+              selector: `#${target.selectorId}`,
+              mode: target.mode,
+            });
           });
         },
         patchSignals(values) {
-          generator.patchSignals(normalizeSseValue(JSON.stringify(values)));
+          if (closed) return;
+          const data = normalizeSseValue(JSON.stringify(values));
+          write(() => {
+            generator.patchSignals(data);
+          });
         },
         close() {
-          // The SDK's `close` is a bare `res.end()`; a second one would raise
-          // ERR_STREAM_ALREADY_FINISHED on the response's error path, so the
-          // idempotence a caller expects is enforced here.
-          if (closed) return;
-          closed = true;
-          generator.close();
+          finish();
         },
       };
-      return handler(stream);
-    },
-    options.keepalive === undefined ? {} : { keepalive: options.keepalive },
-  );
-}
 
-/**
- * The request as the SDK should see it: everything delegated, except that a
- * `close` listener is registered on the *response*.
- *
- * A `Proxy` rather than a hand-built object because the SDK stores the value as
- * its `req` field, and delegating wholesale means a future SDK release that
- * reaches for another property finds the real one instead of `undefined`.
- *
- * The response emits `close` on a normal end too, so the SDK's `() => res.end()`
- * would run a second `end()` on a finished response; `writableEnded` filters
- * that out, leaving only the case the listener is for.
- */
-function disconnectView(
-  request: IncomingMessage,
-  response: ServerResponse,
-): IncomingMessage {
-  return new Proxy(request, {
-    get(target, property, receiver) {
-      if (property !== "on") {
-        return Reflect.get(target, property, receiver) as unknown;
+      if (options.signal?.aborted === true) {
+        finish();
+      } else {
+        options.signal?.addEventListener("abort", onSignal, { once: true });
       }
-      return (event: string, listener: () => void): IncomingMessage => {
-        if (event === "close") {
-          response.on("close", () => {
-            if (!response.writableEnded) listener();
-          });
-          return receiver as IncomingMessage;
+      if (options.maxDurationMs !== undefined && !closed) {
+        timer = setTimeout(abandon, options.maxDurationMs);
+      }
+
+      // An async wrapper, so a handler that throws before its first `await`
+      // is a rejection here rather than an exception in the SDK's `start`.
+      const running = (async () => handler(stream))();
+      const settled = running.then(finish, (error: unknown) => {
+        try {
+          if (!closed) options.onError?.(error);
+        } finally {
+          finish();
         }
-        target.on(event, listener);
-        return receiver as IncomingMessage;
-      };
+      });
+      options.waitUntil?.(settled);
+      await ended;
     },
-  });
+    {
+      onAbort: abandon,
+      onError: () => undefined,
+      responseInit: {
+        status: 200,
+        headers: { ...SECURITY_HEADERS, Pragma: "no-cache" },
+      },
+    },
+  );
 }

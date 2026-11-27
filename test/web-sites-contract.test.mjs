@@ -11,17 +11,17 @@
  * Connect button and no site-profile panel to test, and the assertions that
  * matter are that none of them is rendered.
  *
- * Fully offline and socket-free. Pages come from `server.dispatch`; SSE handlers
- * run against a recording stream. Provider calls go to an injected registry
- * whose clients are local fakes and which counts its own invocations, so the
- * cache assertions are made against call counts rather than against timing, and
- * no provider endpoint is contacted, ever. Nothing here spawns a process.
+ * Fully offline and socket-free. Pages come from `app.dispatch`; SSE handlers
+ * run against a recording stream. The inventory is the real durable
+ * `InventoryCache` on an in-memory `node:sqlite` database. Provider calls go to
+ * injected fake clients that count their own invocations, so the cache
+ * assertions are made against call counts rather than against timing, and no
+ * provider endpoint is contacted, ever. Nothing here spawns a process.
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 test("last-updated text stays inline instead of inheriting hosting section grid layout", async () => {
@@ -38,29 +38,32 @@ test("last-updated text stays inline instead of inheriting hosting section grid 
   );
 });
 
-import { defaultFileSecurity } from "../dist/config/file-security.js";
-import { atomicWriteFile } from "../dist/config/atomic-write.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
+import { actorKey } from "../dist/cloudflare/actor.js";
+import { storedCredential } from "../dist/config/schema.js";
 import { CliError } from "../dist/errors.js";
-import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import {
-  createDashboardServer,
   createSitesService,
   renderSitesResult,
+  restrictToProfiles,
 } from "../dist/web/index.js";
+import {
+  NOW,
+  TOKEN,
+  TOKEN_HEADER,
+  actor,
+  fixture as baseFixture,
+  inventoryStore,
+  request,
+} from "./web-app-support.mjs";
 
-const TOKEN = "f".repeat(64);
-const TOKEN_HEADER = "x-novamira-dashboard-token";
-const NOW = 1_700_000_000_000;
+/** A stored credential reference: the only kind the hosted build accepts. */
+const stored = (seed) =>
+  storedCredential(createHash("sha256").update(seed).digest("hex"));
 
-const roots = [];
-const servers = [];
+const openFixtures = [];
 
 test.after(async () => {
-  for (const server of servers) await server.close();
-  for (const root of roots) await rm(root, { recursive: true, force: true });
+  for (const opened of openFixtures) await opened.cleanup();
 });
 
 /* -------------------------------------------------------------------------- */
@@ -123,11 +126,11 @@ const CONFIG = {
   hostingProfiles: {
     prod: {
       provider: "kinsta",
-      credential: { type: "env", name: "KINSTA_API_KEY" },
+      credential: stored("KINSTA_API_KEY"),
     },
     plain: {
       provider: "pantheon",
-      credential: { type: "env", name: "PANTHEON_MACHINE_TOKEN" },
+      credential: stored("PANTHEON_MACHINE_TOKEN"),
     },
   },
   pushes: {},
@@ -147,7 +150,7 @@ const CPANEL_CONFIG = {
   hostingProfiles: {
     cp: {
       provider: "cpanel",
-      credential: { type: "env", name: "CPANEL_API_TOKEN" },
+      credential: stored("CPANEL_API_TOKEN"),
       apiBaseUrl: "https://cpanel.example.test:2083/",
       companyId: "wptest",
     },
@@ -178,7 +181,7 @@ const WHM_CONFIG = {
   hostingProfiles: {
     srv: {
       provider: "whm",
-      credential: { type: "env", name: "WHM_API_TOKEN" },
+      credential: stored("WHM_API_TOKEN"),
       apiBaseUrl: "https://whm.example.test:2087/",
       companyId: "root",
     },
@@ -226,86 +229,52 @@ function serviceSite(label) {
   };
 }
 
+/**
+ * The app over fake provider clients. `options.config` is a configuration
+ * document (only its hosting profiles are used); `options.listError` makes the
+ * Pantheon listing fail; `options.<provider>Sites` replaces a provider's sites.
+ */
 async function fixture(options = {}) {
-  const home = await mkdtemp(join(tmpdir(), "novamira-hq-sites-"));
-  roots.push(home);
-  const environment = { NOVAMIRA_HQ_HOME: home, ...ENVIRONMENT };
-  const paths = platformPaths(environment, process.platform, home);
-  const security = defaultFileSecurity();
-  await atomicWriteFile(
-    paths.configFile,
-    JSON.stringify(options.config ?? CONFIG),
-    security,
-  );
-  const store = new ConfigStore(
-    paths.configFile,
-    new ProfileLockManager(paths.stateDir, security),
-    security,
-  );
-
   const listCalls = [];
   const client = (provider, sites) => ({
     provider,
-    validate: async () => ({
-      provider,
-      status: "ok",
-      companyId: null,
-      credential: "env:X",
-    }),
     listSites: async (listOptions) => {
       listCalls.push({ provider, options: listOptions });
       if (options.listError !== undefined && provider === "pantheon")
         throw options.listError;
       return sites;
     },
-    getSite: async () => ({}),
-    listEnvironments: async () => [],
-    read: async () => [],
-    action: async () => ({}),
-    operationStatus: async () => ({}),
   });
-
-  const hosting = createHostingClientFactory({
-    store,
-    registry: {
-      hostinger: () => client("hostinger", options.hostingerSites ?? []),
-      kinsta: () => client("kinsta", options.kinstaSites ?? KINSTA_SITES),
-      pantheon: () =>
-        client("pantheon", options.pantheonSites ?? PANTHEON_SITES),
-      cpanel: () => client("cpanel", options.cpanelSites ?? CPANEL_SITES),
-      whm: () => client("whm", options.whmSites ?? WHM_SITES),
-    },
-    env: environment,
-  });
-
-  const server = createDashboardServer({
-    version: "0.1.0-test",
-    paths,
-    store,
+  const clients = {
+    hostinger: () => client("hostinger", options.hostingerSites ?? []),
+    kinsta: () => client("kinsta", options.kinstaSites ?? KINSTA_SITES),
+    pantheon: () => client("pantheon", options.pantheonSites ?? PANTHEON_SITES),
+    cpanel: () => client("cpanel", options.cpanelSites ?? CPANEL_SITES),
+    whm: () => client("whm", options.whmSites ?? WHM_SITES),
+  };
+  let configured;
+  const hosting = {
+    clientFromEntry: async (entry) => clients[entry.profile.provider](),
+    clientFromProfile: async (name) =>
+      clients[
+        (await configured.requireHostingProfile(name)).profile.provider
+      ](),
+  };
+  const base = await baseFixture({
+    profiles: (options.config ?? CONFIG).hostingProfiles,
     hosting,
-    credentials: async () => {
-      throw new Error("the sites suite must not build a credential store");
-    },
-    environment,
-    fetch: async () => {
-      throw new Error("the sites suite must not make an outbound request");
-    },
-    now: options.now ?? (() => NOW),
-    randomToken: () => TOKEN,
+    token: TOKEN,
+    ...(options.now === undefined ? {} : { now: options.now }),
   });
-  servers.push(server);
-  return { server, store, listCalls };
-}
-
-function request(path, options = {}) {
-  const target = new URL(path, "http://127.0.0.1:8787");
+  configured = base.core.config;
+  base.runtime.acknowledgements.record(actorKey(actor()));
+  openFixtures.push(base);
   return {
-    method: options.method ?? "GET",
-    path: decodeURIComponent(target.pathname),
-    query: target.searchParams,
-    headers: { host: "127.0.0.1:8787", ...options.headers },
-    signal: new AbortController().signal,
-    body: async () => options.body ?? "",
+    server: base.app,
+    sites: base.app.sites,
+    store: base.core.config,
+    base,
+    listCalls,
   };
 }
 
@@ -497,29 +466,52 @@ test("5: a second call inside the TTL makes no provider request; refresh does", 
 });
 
 test("5b: a provider mutation invalidates the cache, as Go's clearSitesCacheLocked did", async () => {
-  const { server, listCalls } = await fixture();
+  const { server, sites, store, base, listCalls } = await fixture();
   await sse(server, sitesRequest());
   const before = listCalls.length;
-  const remove = (query) =>
-    sse(
-      server,
-      authorized(`/_dashboard/providers/remove?${query}`, {
-        method: "POST",
-        body: JSON.stringify({ token: TOKEN }),
-      }),
-    );
-  // The review lists nothing and invalidates nothing; the confirmed removal does.
-  const review = await remove("profile=plain");
-  assert.equal(listCalls.length, before, "the review made no provider call");
-  const id = review.recorder
-    .find("main")
-    .markup.match(/confirmation=([a-f0-9-]+)/)?.[1];
-  assert.ok(id);
+  const epoch = base.runtime.inventory.epoch();
+  // The injected provider service calls this from `onMutated`; nothing else
+  // empties the cache before its five minutes are up.
   await sse(server, sitesRequest());
-  assert.equal(listCalls.length, before, "the warm cache survived the review");
-  await remove(`profile=plain&confirmation=${id}`);
+  assert.equal(listCalls.length, before, "the warm cache survived");
+  await store.removeHostingProfile("plain");
+  sites.invalidate({ profile: "plain" });
+  assert.ok(base.runtime.inventory.epoch() > epoch, "the epoch moved");
   await sse(server, sitesRequest());
-  assert.ok(listCalls.length > before, "the removal dropped the cache");
+  assert.ok(listCalls.length > before, "the mutation dropped the cache");
+  assert.equal(
+    listCalls.slice(before).filter(({ provider }) => provider === "pantheon")
+      .length,
+    0,
+    "and only the account that is left was listed",
+  );
+});
+
+test("5b-2: a removed hosting account's sites never reappear from the stored snapshot", async () => {
+  const { server, store, sites, base } = await fixture();
+  await sse(server, sitesRequest());
+  assert.ok((await page(server, "/sites")).includes("Plain Multi"));
+  // The account is removed and the hook is NOT called (a provider service that
+  // forgot to wire `onMutated`): the stored listing still has the group, and the
+  // page must not show it.
+  await store.removeHostingProfile("plain");
+  const markup = await page(server, "/sites");
+  assert.ok(!markup.includes("Plain Multi"), "removed account is hidden");
+  const cachedRoute = await sse(
+    server,
+    authorized("/_dashboard/sites?cached=1&include_envs=true"),
+  );
+  assert.ok(!cachedRoute.recorder.body.includes("Plain Multi"));
+  // Re-pointed at another provider under the same name: still not shown.
+  await store.upsertHostingProfile("plain", {
+    provider: "kinsta",
+    credential: stored("elsewhere"),
+  });
+  assert.ok(!(await page(server, "/sites")).includes("Plain Multi"));
+  // With the hook, the stored rows are gone as well.
+  sites.invalidate({ profile: "plain" });
+  assert.equal(sites.snapshot("__all__", true), undefined);
+  assert.equal(base.runtime.inventory.snapshot("plain", true), undefined);
 });
 
 test("5c: a failing provider is a group error, and the others still render", async () => {
@@ -560,6 +552,7 @@ test("5c-2: one offline provider keeps its last sites while healthy providers re
         },
       }),
     },
+    inventory: inventoryStore(() => now),
     now: () => now,
   });
 
@@ -590,7 +583,10 @@ test("5c-2: one offline provider keeps its last sites while healthy providers re
     NOW,
     "the page timestamp does not claim the retained provider data is fresh",
   );
-  assert.equal(service.snapshot("__all__", true), refreshed);
+  // What is stored is what was returned (it is the same listing, now read back).
+  const stored = service.snapshot("__all__", true);
+  assert.deepEqual(stored.groups, refreshed.groups);
+  assert.equal(stored.storedAt, refreshed.storedAt);
 
   const markup = renderSitesResult({
     ...refreshed,
@@ -619,6 +615,7 @@ test("cached snapshots survive TTL without provider calls", async () => {
         },
       }),
     },
+    inventory: inventoryStore(() => now),
     now: () => now,
   });
   // The service is provider-only: nothing in it can reach a site CLI.
@@ -659,6 +656,7 @@ test("5d: invalidation supersedes an older in-flight provider load", async () =>
         },
       }),
     },
+    inventory: inventoryStore(() => NOW),
     now: () => NOW,
   });
   const request = {
@@ -889,7 +887,7 @@ test("Hostinger Agency environments offer no Setup; classic ones do", async () =
     hostingProfiles: {
       host: {
         provider: "hostinger",
-        credential: { type: "env", name: "HOSTINGER_API_TOKEN" },
+        credential: stored("HOSTINGER_API_TOKEN"),
       },
     },
     pushes: {},
@@ -910,4 +908,295 @@ test("Hostinger Agency environments offer no Setup; classic ones do", async () =
   assert.equal(links[0].searchParams.get("profile"), "host");
   assert.equal(links[0].searchParams.get("env"), "classic.example.test");
   assert.ok(!markup.includes("env=agency%3Aexample&amp;site"));
+});
+
+/* -------------------------------------------------------------------------- */
+/* The durable inventory behind the service                                   */
+/* -------------------------------------------------------------------------- */
+
+function oneProfileStore() {
+  return {
+    listHostingProfiles: async () => [
+      { name: "prod", profile: CONFIG.hostingProfiles.prod },
+    ],
+    requireHostingProfile: async () => ({
+      name: "prod",
+      profile: CONFIG.hostingProfiles.prod,
+    }),
+  };
+}
+
+function countingHosting(counter, label = "Live") {
+  return {
+    clientFromEntry: async () => ({
+      listSites: async () => {
+        counter.calls += 1;
+        return [serviceSite(label)];
+      },
+    }),
+  };
+}
+
+const LIST_ALL = { profile: "__all__", includeEnvs: true, refresh: false };
+
+/** The port, with `put` and nothing else replaced. */
+function inventoryWith(real, overrides) {
+  return {
+    epoch: () => real.epoch(),
+    get: (...args) => real.get(...args),
+    snapshot: (...args) => real.snapshot(...args),
+    put: (...args) => real.put(...args),
+    invalidate: () => real.invalidate(),
+    forget: (name) => real.forget(name),
+    ...overrides,
+  };
+}
+
+test("concurrent loads of one key collapse into a single provider round", async () => {
+  const counter = { calls: 0 };
+  const gate = deferred();
+  const service = createSitesService({
+    store: oneProfileStore(),
+    hosting: {
+      clientFromEntry: async () => ({
+        listSites: async () => {
+          counter.calls += 1;
+          return gate.promise;
+        },
+      }),
+    },
+    inventory: inventoryStore(() => NOW),
+    now: () => NOW,
+  });
+  const first = service.list(LIST_ALL);
+  const second = service.list(LIST_ALL);
+  await new Promise((resolve) => setImmediate(resolve));
+  gate.resolve([serviceSite("Once")]);
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(counter.calls, 1);
+  assert.equal(a.groups[0].sites[0].displayName, "Once");
+  assert.equal(b.groups[0].sites[0].displayName, "Once");
+});
+
+test("the stored listing is what a rebuilt service reads: a restart does not turn the inventory cold", async () => {
+  const counter = { calls: 0 };
+  const inventory = inventoryStore(() => NOW);
+  const options = {
+    store: oneProfileStore(),
+    hosting: countingHosting(counter),
+    inventory,
+    now: () => NOW,
+  };
+  await createSitesService(options).list(LIST_ALL);
+  assert.equal(counter.calls, 1);
+
+  const reborn = createSitesService(options);
+  const warm = reborn.warm("__all__", true);
+  assert.equal(warm.cached, true);
+  assert.equal(warm.storedAt, NOW);
+  assert.equal(warm.expiresAt, NOW + 300_000);
+  assert.equal((await reborn.list(LIST_ALL)).cached, true);
+  assert.equal(counter.calls, 1, "the reborn service answered from storage");
+  // Names and domains for the push pages come from the same rows.
+  const resolve = reborn.envResolver();
+  assert.deepEqual(
+    resolve({
+      profile: "prod",
+      siteId: "shared",
+      envId: "shared-env",
+      storedName: "",
+    }),
+    { name: "shared-env display", domain: "shared-env.example.com" },
+  );
+  assert.equal(reborn.resolveSite("prod", "shared").label, "Live");
+});
+
+test("the TTL is five minutes: warm until then, a snapshot afterwards", async () => {
+  let now = NOW;
+  const counter = { calls: 0 };
+  const service = createSitesService({
+    store: oneProfileStore(),
+    hosting: countingHosting(counter),
+    inventory: inventoryStore(() => now),
+    now: () => now,
+  });
+  await service.list(LIST_ALL);
+  now += 299_999;
+  assert.ok(service.warm("__all__", true));
+  now += 1;
+  assert.equal(service.warm("__all__", true), undefined);
+  assert.ok(service.snapshot("__all__", true), "the snapshot has no TTL");
+  assert.equal((await service.list(LIST_ALL)).cached, false);
+  assert.equal(counter.calls, 2);
+});
+
+test("the page timestamp stays conservative across a restart when a provider falls back to its snapshot", async () => {
+  let now = NOW;
+  let fail = false;
+  const inventory = inventoryStore(() => now);
+  const options = () => ({
+    store: oneProfileStore(),
+    hosting: {
+      clientFromEntry: async () => ({
+        listSites: async () => {
+          if (fail) throw new CliError("network_error", "Offline.");
+          return [serviceSite("Remembered")];
+        },
+      }),
+    },
+    inventory,
+    now: () => now,
+  });
+  await createSitesService(options()).list(LIST_ALL);
+  now += 3_600_000;
+  fail = true;
+  const result = await createSitesService(options()).list({
+    ...LIST_ALL,
+    refresh: true,
+  });
+  assert.equal(result.groups[0].stale, true);
+  assert.equal(result.groups[0].sites[0].displayName, "Remembered");
+  assert.equal(result.storedAt, NOW, "not the time of the failed refresh");
+  // And the stored copy carries the same conservative stamp, not the store's clock.
+  assert.equal(
+    createSitesService(options()).snapshot("__all__", true).storedAt,
+    NOW,
+  );
+});
+
+test("a fill that keeps being invalidated is retried three times and then returned uncached", async () => {
+  const counter = { calls: 0 };
+  const puts = [];
+  const inventory = inventoryWith(
+    inventoryStore(() => NOW),
+    {
+      put: (...args) => {
+        puts.push(args[3]);
+        return "stale_epoch";
+      },
+    },
+  );
+  const service = createSitesService({
+    store: oneProfileStore(),
+    hosting: countingHosting(counter),
+    inventory,
+    now: () => NOW,
+  });
+  const result = await service.list(LIST_ALL);
+  assert.equal(counter.calls, 3);
+  assert.equal(puts.length, 3);
+  assert.equal(result.cached, false);
+  assert.equal(result.groups[0].sites[0].displayName, "Live");
+  assert.equal(service.warm("__all__", true), undefined, "nothing was stored");
+});
+
+test("a listing too large to store is still returned; it is just not cached", async () => {
+  const counter = { calls: 0 };
+  const service = createSitesService({
+    store: oneProfileStore(),
+    hosting: countingHosting(counter),
+    inventory: inventoryWith(
+      inventoryStore(() => NOW),
+      {
+        put: () => "too_large",
+      },
+    ),
+    now: () => NOW,
+  });
+  const result = await service.list(LIST_ALL);
+  assert.equal(result.groups.length, 1);
+  assert.equal(service.warm("__all__", true), undefined);
+  await service.list(LIST_ALL);
+  assert.equal(counter.calls, 2);
+});
+
+test("a row this build cannot read is treated as nothing cached, never as an error", async () => {
+  const counter = { calls: 0 };
+  const inventory = inventoryStore(() => NOW);
+  for (const garbage of [
+    null,
+    "text",
+    { groups: "no" },
+    { groups: [{ profile: 1 }] },
+    { groups: [{ profile: "p", provider: "not-a-provider", sites: [] }] },
+    { groups: [{ profile: "p", provider: "kinsta", sites: "no" }] },
+  ]) {
+    inventory.invalidate();
+    inventory.put("__all__", true, garbage, inventory.epoch());
+    const service = createSitesService({
+      store: oneProfileStore(),
+      hosting: countingHosting(counter),
+      inventory,
+      now: () => NOW,
+    });
+    assert.equal(service.warm("__all__", true), undefined);
+    assert.equal(service.snapshot("__all__", true), undefined);
+    assert.equal(
+      service.envResolver()({
+        profile: "p",
+        siteId: "s",
+        envId: "e",
+        storedName: "",
+      }).name,
+      "e",
+    );
+    assert.equal(service.resolveSite("p", "s"), undefined);
+    assert.equal((await service.list(LIST_ALL)).groups.length, 1);
+  }
+});
+
+test("invalidate drops the cache and the __all__ snapshot, and the named profile's rows", async () => {
+  const counter = { calls: 0 };
+  const inventory = inventoryStore(() => NOW);
+  const service = createSitesService({
+    store: oneProfileStore(),
+    hosting: countingHosting(counter),
+    inventory,
+    now: () => NOW,
+  });
+  await service.list(LIST_ALL);
+  await service.list({ profile: "prod", includeEnvs: true, refresh: false });
+  await service.list({ profile: "prod", includeEnvs: false, refresh: false });
+  const epoch = inventory.epoch();
+  service.invalidate({ profile: "prod" });
+  assert.ok(inventory.epoch() > epoch);
+  assert.equal(service.warm("__all__", true), undefined);
+  assert.equal(service.snapshot("__all__", true), undefined);
+  assert.equal(service.snapshot("prod", true), undefined);
+  assert.equal(service.snapshot("prod", false), undefined);
+});
+
+test("restrictToProfiles keeps only accounts that exist now, with the provider they have now", () => {
+  const group = (profile, provider) => ({ profile, provider, sites: [] });
+  const result = {
+    profile: "__all__",
+    includeEnvs: true,
+    cached: true,
+    storedAt: 1,
+    expiresAt: null,
+    groups: [
+      group("a", "kinsta"),
+      group("b", "kinsta"),
+      group("c", "pantheon"),
+    ],
+  };
+  const kept = restrictToProfiles(
+    result,
+    new Map([
+      ["a", "kinsta"],
+      ["c", "wpengine"],
+    ]),
+  );
+  assert.deepEqual(
+    kept.groups.map((entry) => entry.profile),
+    ["a"],
+  );
+  // Nothing to remove: the same object comes back, and absent stays absent.
+  const all = new Map([
+    ["a", "kinsta"],
+    ["b", "kinsta"],
+    ["c", "pantheon"],
+  ]);
+  assert.equal(restrictToProfiles(result, all), result);
+  assert.equal(restrictToProfiles(undefined, all), undefined);
 });

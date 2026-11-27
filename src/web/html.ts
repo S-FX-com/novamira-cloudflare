@@ -44,11 +44,14 @@
  * `Url` exists so that `href` cannot carry a scheme. `url()` is the only
  * constructor, it requires a leading `/`, and it rejects protocol-relative and
  * backslash-prefixed paths, so `javascript:` and `data:` URLs are not
- * expressible. A future external link (Phase 7's release URL) needs a separate
- * `externalUrl()` with an `http:`/`https:` allowlist; do not widen this one.
+ * expressible. The one external link the dashboard prints that is not a fixed
+ * product URL — the deployment's AGPL source link — goes through
+ * {@link externalHref}, a separate constructor with an `https:` allowlist; do not
+ * widen `url()`.
  */
 
 import { CliError } from "../errors.js";
+import { httpsUrl } from "./public-url.js";
 
 /**
  * Brand keys. They are ambient declarations with no runtime value, so exporting
@@ -413,7 +416,7 @@ export function unsafeRawHtml(markup: string): Html {
 }
 
 /**
- * The rendered string, and the only way markup leaves the type. `server.ts`, the
+ * The rendered string, and the only way markup leaves the type. The response adapter, the
  * SSE wrapper, and the conventions test are its only callers.
  */
 export function renderHtml(node: Html): string {
@@ -504,15 +507,36 @@ export function hrefAttr(target: Url): Attr {
 const SAFE_PATH = /^\/[A-Za-z0-9\-._~!$&'()*+,;=:@%/]*$/;
 
 /** Fixed product links; no caller-supplied external URLs. */
-export function aboutHref(link: "website" | "source" | "license"): Attr {
+export function aboutHref(link: "website" | "license"): Attr {
   return attr(
     "href",
     {
       website: "https://novamira.ai",
-      source: "https://github.com/use-novamira/novamira-hq",
       license: "https://www.gnu.org/licenses/agpl-3.0.html",
     }[link],
   );
+}
+
+/**
+ * An `href` to an operator-configured external URL: the deployment's AGPL
+ * section 13 source link.
+ *
+ * Only a plain `https:` URL (no credentials, no whitespace or control
+ * characters) is expressible, so a `javascript:` or `data:` value cannot reach
+ * an attribute whatever the configuration says; anything else is an internal
+ * error naming the fix, never the value. The attribute value is the URL as the
+ * platform normalizes it.
+ */
+export function externalHref(value: string): Attr {
+  let normalized: string;
+  try {
+    normalized = httpsUrl(value, "An external link");
+  } catch {
+    throw internalError(
+      "An external link must be an https URL without credentials.",
+    );
+  }
+  return attr("href", normalized);
 }
 
 /**

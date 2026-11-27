@@ -7,8 +7,8 @@
  * **The rule this file exists to state.** The dashboard renders credential
  * *references* — `credentialSource(ref)` from `src/config/schema.ts`, which
  * spells them `env:NAME`, `file:PATH`, `stored:ID` — and never a secret value. A
- * provider secret travels exactly once, in the body of a local HTTP request,
- * straight to the credential store. It never appears in HTML, in a URL, in a
+ * provider secret travels exactly once, in the body of the request that saves
+ * it, straight to the credential store. It never appears in HTML, in a URL, in a
  * query string, in an SSE frame, in a log, or in an error. {@link ConfigView} is
  * built to make that structural: there is no field on it that could hold one.
  *
@@ -28,15 +28,15 @@
  *
  * **`HostingProfileView.credentialAvailable` is a deliberate departure from
  * Go.** Go's `credentialAvailable` (`server.go:1654-1657`) called
- * `credential.Resolve()`, which for a `stored` reference probes the OS keychain
+ * `credential.Resolve()`, which for a `stored` reference decrypts the secret
  * — on **every page render**, once per profile. An operator with twelve profiles
- * would pay twelve keychain round trips per navigation, and on Linux with a
- * locked keyring several of those block. HQ answers cheaply instead:
+ * would pay twelve decryptions per navigation. HQ answers cheaply instead:
  *
- * - `env` → the named variable is present and non-empty in the server's injected
- *   `environment` record (no I/O at all);
- * - `file` → `true`; the path is checked when the credential is actually used;
- * - `stored` → `true`; the keychain is probed when the credential is used.
+ * - `stored` → `true`; the secret is decrypted when the credential is used;
+ * - anything else → `false`. The hosted service keeps provider secrets only as
+ *   stored references: an `env:` or `file:` reference names nothing the service
+ *   can read (its environment is empty by design) and is refused by the schema,
+ *   so a profile that still carries one has no usable credential.
  *
  * The failure mode of a wrong `true` is that the connection cell says "Not
  * checked" instead of "No credential" — and the operator finds out from **Check
@@ -205,9 +205,7 @@ export function providerLabelFor(provider: string): string {
 }
 
 export interface HostingProfileViewContext {
-  /** The server's injected environment record; nothing here reads `process.env`. */
-  readonly environment: NodeJS.ProcessEnv;
-  /** From `services/providers.ts`'s in-memory map; `null` when never checked. */
+  /** From `services/providers.ts`; `null` when never checked since the service started. */
   readonly lastCheckedMillis: number | null;
 }
 
@@ -215,17 +213,8 @@ export interface HostingProfileViewContext {
  * The cheap `credentialAvailable` rule. See this file's header for why it is not
  * `credential.Resolve()`.
  */
-function credentialAvailable(
-  credential: CredentialRef,
-  environment: NodeJS.ProcessEnv,
-): boolean {
-  switch (credential.type) {
-    case "env":
-      return (environment[credential.name] ?? "") !== "";
-    case "file":
-    case "stored":
-      return true;
-  }
+function credentialAvailable(credential: CredentialRef): boolean {
+  return credential.type === "stored";
 }
 
 export function hostingProfileView(
@@ -239,10 +228,7 @@ export function hostingProfileView(
     credential: credentialSource(profile.credential),
     companyId: profile.companyId ?? null,
     apiBaseUrl: profile.apiBaseUrl ?? null,
-    credentialAvailable: credentialAvailable(
-      profile.credential,
-      context.environment,
-    ),
+    credentialAvailable: credentialAvailable(profile.credential),
     lastCheckedMillis: context.lastCheckedMillis,
   };
 }

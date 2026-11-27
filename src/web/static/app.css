@@ -1944,3 +1944,11 @@ dd {
   .env-subrow .env-name { padding-left: 0; }
   .env-subrow .site-state { justify-self: start; flex-wrap: wrap; }
 }
+
+/* Signed-in user and Sign out, in the sidebar (hosted build). */
+.sidebar-identity { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-top: 18px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.12); }
+.sidebar-user { min-width: 0; color: rgba(255, 255, 255, 0.7); font-size: 12px; overflow-wrap: anywhere; }
+.sidebar-signout { margin: 0; }
+.sidebar-signout-button { padding: 4px 0; border: 0; background: none; color: var(--gold); font: inherit; font-size: 12px; text-decoration: underline; cursor: pointer; }
+.sidebar-signout-button:hover { color: #fff; }
+.sidebar-signout-button:focus-visible { outline: 2px solid var(--gold); outline-offset: 4px; }

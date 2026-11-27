@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * The barrel `src/web/server.ts` builds its dependency record from.
+ * The barrel `src/web/app.ts` builds its services from.
  *
  * **What a service is here.** The dashboard's own mutable state, plus the read
  * and write paths its handlers need, with no markup and no HTTP in sight. In Go
@@ -31,12 +31,22 @@ export {
 } from "./providers.js";
 
 export {
+  acknowledgementFor,
+  type AcknowledgementPort,
+  type AppAcknowledgement,
+} from "./acknowledgements.js";
+
+export {
   createSitesService,
   displayLabel,
+  restrictToProfiles,
   SITES_CACHE_TTL_MS,
   type EnvDisplay,
   type EnvResolution,
   type EnvResolver,
+  type InventoryChange,
+  type InventoryPort,
+  type InventoryRecord,
   type ResolvedSite,
   type SiteGroup,
   type SitesListOptions,

@@ -14,10 +14,18 @@
  * have one.
  *
  * **What HQ does instead.** The table is data. Method, path, and auth policy are
- * declared per row; the dispatcher in `server.ts` enforces all three before a
+ * declared per row; the dispatcher in `app.ts` enforces all three before a
  * handler runs, so a handler cannot forget. A handler is a pure function from
- * {@link DashboardRequest} to {@link DashboardResponse} and never touches
- * `IncomingMessage`, `ServerResponse` or the socket.
+ * {@link DashboardRequest} to {@link DashboardResponse} and never touches a
+ * `Request`, a `Response` or a socket.
+ *
+ * **The table is built per request.** The context a handler closes over carries
+ * the signed-in actor, that session's CSRF token and the request's abort signal
+ * (`createRouteContext` in `app.ts`), and a Durable Object serves many requests
+ * interleaved at every `await`, so there is no process-wide "current request" to
+ * read them from. Building the table is a few dozen closures; anything a handler
+ * factory keeps in its own closure therefore lives for one request only, and
+ * state that must outlast one belongs in an injected service.
  *
  * **Deferred rows are declared, not stubbed.** {@link DEFERRED_ROUTES} lists the
  * paths a later phase will add, with the phase that owns them. They are *not*
@@ -40,7 +48,7 @@
  * **Every `/_dashboard/*` row is `token`, including the GETs.** Go left
  * `/_dashboard/sites` unauthenticated. That GET reaches live provider APIs, so a
  * cross-origin `<img>` or `<script>` could burn an operator's provider rate
- * limit, and its response is patched straight into the DOM. See `server.ts` for
+ * limit, and its response is patched straight into the DOM. See `app.ts` for
  * the guard itself.
  *
  * That last rule is checked rather than remembered: {@link createRouteTable}
@@ -50,22 +58,27 @@
  * future author typed `auth: "token"`, which is exactly the per-handler
  * discipline this table exists to replace.
  *
- * **The token is on the context now.** 6a's comment here said "`token` is not a
- * parameter", and that stopped being true the moment a handler had to *render a
- * page*: `patchPage` builds the root signal object, which carries the token, so
- * the provider handlers need it and 6b-2's and 6b-3's will too. It is a field on
- * {@link RouteContext} rather than a second positional argument so that a
- * handler factory takes one thing, and so that adding a service to the record
- * stays a one-line diff for the batch that adds it.
+ * **The token is on the context.** `patchPage` builds the root signal object,
+ * which carries the token, so every handler that renders a page needs it. It is
+ * a field on {@link RouteContext} rather than a second positional argument so
+ * that a handler factory takes one thing. It is the session's CSRF token, not a
+ * per-process secret: the Worker derives it from the session id and a signing
+ * key, so any isolate can verify it.
+ *
+ * **Static assets are not a route.** `/assets/*` is served by the Worker from its
+ * assets binding, after the session check; the dashboard app has no asset rows
+ * and an `/assets/...` path that reaches it is an honest 404.
  */
 
+import type { Actor } from "../cloudflare/actor.js";
 import { PROVIDER_KINDS, isProviderKind } from "../config/schema.js";
+import type { HistoryReader } from "../storage/ports.js";
 import { createHostingToolsHandler } from "./handlers/hosting-tools.js";
 import { createRestoreHandler } from "./handlers/restore.js";
 import { CliError } from "../errors.js";
 import { createAcknowledgementHandler } from "./handlers/acknowledgement.js";
+import { actorLabel } from "./identity.js";
 import { renderAcknowledgement } from "./views/acknowledgement.js";
-import type { HistoryStore } from "../history/index.js";
 import {
   createPushRemoveHandler,
   createPushSaveHandler,
@@ -85,12 +98,13 @@ import {
 import { createSitesHandler } from "./handlers/sites.js";
 import { htmlResponse, type DashboardResponse } from "./responses.js";
 import type { DashboardRequest } from "./request.js";
+import { acknowledgementFor } from "./services/acknowledgements.js";
+import type { AcknowledgementPort } from "./services/acknowledgements.js";
 import type { PushService } from "./services/pushes.js";
 import type { ProviderService } from "./services/providers.js";
 import type { SetupJobService } from "./services/setup-jobs.js";
-import type { SitesService } from "./services/sites.js";
+import { restrictToProfiles, type SitesService } from "./services/sites.js";
 import { defaultDashboardSignals, ALL_PROFILES_SENTINEL } from "./signals.js";
-import { serveAsset } from "./static.js";
 import { renderDocument } from "./views/layout.js";
 import { renderPageBody, type PageModel } from "./views/pages.js";
 import { setupViewForJob } from "./views/setup.js";
@@ -119,30 +133,35 @@ export interface Route {
 }
 
 /**
- * The dashboard's dependency record. `server.ts` builds it once per process.
+ * The dashboard's per-request dependency record. `createRouteContext` in
+ * `app.ts` builds one for every request.
  *
- * It grew one field per 6b batch: 6b-2 added `sites`, `pushes` and
- * `environment`; 6b-3 added `setupJobs` and `setupPollMs`. Keep it a flat list
- * so a future batch's diff does not collide.
+ * Keep it a flat list so a work package's diff does not collide with another's.
+ * The field names are a contract with the handlers that read them.
  */
 export interface RouteContext {
   readonly hostingTools?: import("./services/hosting-tools.js").HostingToolsService;
   readonly restore?: import("./services/restore.js").RestoreService;
-  readonly appAcknowledgement?: import("../config/app-acknowledgement.js").AppAcknowledgement;
   readonly pushExecution?: import("./services/push-execution.js").PushExecutionService;
-  readonly history: Pick<HistoryStore, "list">;
-  /** Reads `config.json` and projects it into the view model. */
+  readonly history: HistoryReader;
+  /** Reads the configuration and projects it into the view model. */
   loadConfigView: () => Promise<ConfigView>;
   /** HQ's own version, as the About page and the sidebar pill show it. */
   readonly version: string;
   /**
-   * The per-process mutation token.
+   * This request's CSRF token: the session's, from the signed-in user's
+   * `DashboardRequestContext.csrfToken`.
    *
    * Handlers need it because rendering a page means rendering the root
-   * `data-signals` object, which is the token's one and only appearance in the
-   * dashboard's output.
+   * `data-signals` object, which is the token's one appearance in the
+   * dashboard's output. A request to an `auth: "token"` route must send it back
+   * in the `X-Novamira-Dashboard-Token` header.
    */
   readonly token: string;
+  /** Who is acting. Verified by the Durable Object; display fields are labels only. */
+  readonly actor: Actor;
+  /** Aborts when the client disconnects or an event stream runs out of time. */
+  readonly signal: AbortSignal;
   /** The clock, for check stamps and cache TTLs. */
   readonly now: () => number;
   /** Provider-profile mutation and the `lastChecked` map. */
@@ -153,21 +172,22 @@ export interface RouteContext {
   readonly pushes: PushService;
   /** The Novamira-setup job registry and its `provisionNovamira` runner. */
   readonly setupJobs: SetupJobService;
+  /** Per-user first-run acknowledgement; see {@link acknowledgementFor}. */
+  readonly acknowledgements: AcknowledgementPort;
   /**
    * How long `/_dashboard/setup/jobs/<id>/stream` waits between renders, in
    * milliseconds. Defaults to Go's one second; a contract test shortens it so a
    * job that finishes between two ticks can be observed without waiting.
    */
   readonly setupPollMs?: number;
+  /** The AGPL section 13 source link, shown on the About page. Always https. */
+  readonly sourceUrl: string;
   /**
-   * The injected process environment.
-   *
-   * `normalizeSiteUrl` reads `NOVAMIRA_HQ_ALLOW_INSECURE_HTTP` from a record
-   * rather than from `process.env`, which is what lets a contract test exercise
-   * the opt-in without mutating the process it runs in. Nothing under
-   * `src/web/` reads `process.env`.
+   * The deployment's public origin (`https://hq.example`), when known. The How
+   * to use page states the MCP endpoint from it; without it the page says
+   * nothing about MCP.
    */
-  readonly environment: NodeJS.ProcessEnv;
+  readonly publicOrigin?: string;
   /** Diagnostics sink. A handler routes an error `code` here, never to the page. */
   readonly onDiagnostic?: (label: string, payload: unknown) => void;
   /**
@@ -233,27 +253,13 @@ export const PAGE_ROUTE_PATHS: readonly string[] = Object.freeze(
   Object.keys(PAGE_PATHS),
 );
 
-/** Build the shipped table. */
-/** Serves a dashboard asset, or reports that there is no such asset. */
-const assetHandler: RouteHandler = async (request) => {
-  const response = await serveAsset(
-    request.path,
-    request.method,
-    request.headers["if-none-match"],
-  );
-  if (response === undefined) {
-    throw new CliError("not_found", "No such dashboard asset.");
-  }
-  return response;
-};
-
 /**
- * The per-page extras, read from process-local state only.
+ * The per-page extras, read from stored state only.
  *
  * Neither push page may trigger a provider call — Go's did not either
- * (`server.go:782`, `:931`) — so both of those are warm-cache lookups that return
- * "we have not looked yet" rather than going and looking, and the setup page
- * is a lookup in the job registry. An absent value is a state each renderer
+ * (`server.go:782`, `:931`) — so both of those are warm-inventory lookups that
+ * return "we have not looked yet" rather than going and looking, and the setup
+ * page is a lookup in the job registry. An absent value is a state each renderer
  * has words for, not a hole to fill with invented data.
  *
  * A returned `notice` is the page-load notice — currently only "Setup job not
@@ -412,10 +418,14 @@ function pageHandler(context: RouteContext, page: DashboardPage): RouteHandler {
     // wait for one after the other.
     const [view, acknowledged] = await Promise.all([
       context.loadConfigView(),
-      reviewNotice || !context.appAcknowledgement
+      reviewNotice
         ? Promise.resolve(true)
-        : context.appAcknowledgement.accepted(),
+        : acknowledgementFor(
+            context.acknowledgements,
+            context.actor,
+          ).accepted(),
     ]);
+    const identity = { label: actorLabel(context.actor) };
     if (reviewNotice || !acknowledged) {
       const signals = defaultDashboardSignals(context.token);
       return htmlResponse(
@@ -424,6 +434,7 @@ function pageHandler(context: RouteContext, page: DashboardPage): RouteHandler {
           view,
           signals,
           notice: EMPTY_NOTICE,
+          identity,
           activeNav: false,
           body: renderAcknowledgement(reviewNotice),
         }),
@@ -470,9 +481,14 @@ function pageHandler(context: RouteContext, page: DashboardPage): RouteHandler {
     // overwritten by one, and so the notice reaching the toast and the notice
     // reaching the body are one value.
     const notice = extras.notice ?? EMPTY_NOTICE;
+    // The stored snapshot may predate a removed or re-pointed hosting account;
+    // only the accounts that exist now, with the provider they have now, show.
     const sitesSnapshot =
       renderedPage === "sites"
-        ? context.sites.snapshot(ALL_PROFILES_SENTINEL, true)
+        ? restrictToProfiles(
+            context.sites.snapshot(ALL_PROFILES_SENTINEL, true),
+            new Map(view.profiles.map((entry) => [entry.name, entry.provider])),
+          )
         : undefined;
     const model: PageModel = {
       ...(sitesSnapshot ? { sitesSnapshot } : {}),
@@ -481,6 +497,10 @@ function pageHandler(context: RouteContext, page: DashboardPage): RouteHandler {
       notice,
       signals,
       providerOnboarding,
+      sourceUrl: context.sourceUrl,
+      ...(context.publicOrigin === undefined
+        ? {}
+        : { publicOrigin: context.publicOrigin }),
       ...(renderedPage === "history"
         ? {
             history: await context.history.list(),
@@ -494,6 +514,7 @@ function pageHandler(context: RouteContext, page: DashboardPage): RouteHandler {
         view,
         signals,
         notice,
+        identity,
         activeNav: !providerOnboarding,
         body: renderPageBody(renderedPage, model),
       }),
@@ -501,23 +522,9 @@ function pageHandler(context: RouteContext, page: DashboardPage): RouteHandler {
   };
 }
 
+/** Build the shipped table. */
 export function createRouteTable(context: RouteContext): readonly Route[] {
-  const routes: Route[] = [
-    {
-      method: "GET",
-      path: "/assets/",
-      prefix: true,
-      auth: "public",
-      handler: assetHandler,
-    },
-    {
-      method: "HEAD",
-      path: "/assets/",
-      prefix: true,
-      auth: "public",
-      handler: assetHandler,
-    },
-  ];
+  const routes: Route[] = [];
   for (const [path, page] of Object.entries(PAGE_PATHS)) {
     routes.push({
       method: "GET",
@@ -639,7 +646,7 @@ export function createRouteTable(context: RouteContext): readonly Route[] {
       auth: "token",
       handler: createSetupStartHandler(context),
     },
-    // The only prefix row outside `/assets/`. The job id is part of the path,
+    // The only prefix row. The job id is part of the path,
     // and so is the optional `/stream` suffix; `parseSetupJobPath` refuses
     // anything else under the prefix with a `404`, so `prefix: true` widens the
     // match without widening what is served.
@@ -686,6 +693,11 @@ export type RouteMatch =
  * `undefined` is "no such path" (404). An `allow` list is "that path exists,
  * that method does not" (405 plus an `Allow` header), which is the distinction
  * Go's per-handler `if r.Method != …` checks made by accident and inconsistently.
+ *
+ * A `HEAD` request is answered by the `GET` row of a **public** path — a page —
+ * and by no other: a `token` row is an action (`GET /_dashboard/sites` reaches a
+ * provider), and a header-only probe must never be able to trigger one. The
+ * `Allow` list of a 405 says the same thing.
  */
 export function matchRoute(
   table: readonly Route[],
@@ -693,6 +705,7 @@ export function matchRoute(
   path: string,
 ): RouteMatch | undefined {
   const allow = new Set<string>();
+  let headFallback: Route | undefined;
   for (const route of table) {
     const matches =
       route.prefix === true ? path.startsWith(route.path) : path === route.path;
@@ -702,7 +715,14 @@ export function matchRoute(
     if (route.method === method) {
       return { route };
     }
+    if (route.method === "GET" && route.auth === "public") {
+      headFallback ??= route;
+      allow.add("HEAD");
+    }
     allow.add(route.method);
+  }
+  if (method === "HEAD" && headFallback !== undefined) {
+    return { route: headFallback };
   }
   if (allow.size === 0) {
     return undefined;

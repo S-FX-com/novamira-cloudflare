@@ -2,175 +2,77 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * The dashboard server: the loopback bind guard, the mutation token, the
- * DNS-rebinding guard, the route table, the status map, the static-asset
- * allowlist and the app shell.
+ * The dashboard's route table and the pipeline around it: pages, the app shell,
+ * 404 and 405, the mutation-token invariant, the frozen route surface, removed
+ * routes, the status map, and the build's asset directories.
  *
- * Fully offline. Almost every case drives `server.dispatch`, which takes a plain
- * request object and returns a plain response — no socket, no `node:http`
- * objects at all. Exactly three cases bind, all on `127.0.0.1:0`, to prove the
- * wire adapter and the listener agree with `dispatch`: the header/status case,
- * the `Host` guard (which `fetch` cannot exercise, because `Host` is a forbidden
- * header name in undici), and the oversized-body case.
+ * Fully offline and socket-free: the pipeline is driven through
+ * `app.dispatch(request)` with a plain request object, and `app.handle` where a
+ * real `Response` is the point. The guards that used to live here — the loopback
+ * bind, `Host`, `Origin`, `Sec-Fetch-Site` — belong to the Worker now and are
+ * tested there; the token guard, the body cap, HEAD and the security headers are
+ * in `web-app-contract.test.mjs`.
  */
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import http from "node:http";
-import { tmpdir } from "node:os";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { renderHtml } from "../dist/web/html.js";
+import { fileURLToPath } from "node:url";
 
-import { defaultFileSecurity } from "../dist/config/file-security.js";
-import { atomicWriteFile } from "../dist/config/atomic-write.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
+import { actorKey } from "../dist/cloudflare/actor.js";
 import { CliError } from "../dist/errors.js";
 import {
-  createDashboardServer,
   createRouteTable,
-  parseListenAddress,
-  requireLoopbackHost,
   DEFERRED_ROUTES,
   PAGE_ROUTE_PATHS,
-  SECURITY_HEADERS,
-  STATIC_ASSETS,
 } from "../dist/web/index.js";
+import {
+  TOKEN,
+  TOKEN_HEADER,
+  actor,
+  fixture,
+  request,
+  unescapeHtml,
+  webRequest,
+} from "./web-app-support.mjs";
 
-const TOKEN = "a".repeat(64);
-const TOKEN_HEADER = "x-novamira-dashboard-token";
-
-test("app acknowledgement and the push routes use token-protected POST routes", async () => {
-  let accepted = false;
-  const { server, cleanup } = await fixture({
-    appAcknowledgement: {
-      accepted: async () => accepted,
-      accept: async () => {
-        accepted = true;
-      },
-    },
-  });
-  try {
-    const initial = await server.dispatch(request("/sites"));
-    assert.match(renderHtml(initial.body), /Before you start/);
-    for (const path of [
-      "/_dashboard/app/acknowledge",
-      "/_dashboard/pushes/plan",
-      "/_dashboard/pushes/apply",
-    ]) {
-      assert.equal((await server.dispatch(request(path))).status, 405);
-      assert.equal(
-        (await server.dispatch(request(path, { method: "POST" }))).status,
-        403,
-      );
-    }
-    assert.equal(accepted, false);
-    const patches = [];
-    const stream = {
-      patchSignals() {},
-      patchElements(value) {
-        patches.push(value);
-      },
-      close() {},
-    };
-    const acknowledgement = await server.dispatch(
-      request("/_dashboard/app/acknowledge", {
-        method: "POST",
-        headers: { [TOKEN_HEADER]: TOKEN },
-      }),
-    );
-    assert.equal(acknowledgement.kind, "sse");
-    await acknowledgement.run(stream);
-    assert.equal(accepted, true);
-    assert.ok(patches.length >= 3);
-    const repainted = patches.map(renderHtml).join("");
-    assert.match(repainted, /<h1>Add hosting account<\/h1>/);
-    assert.doesNotMatch(repainted, /Add site|Connect your agents/);
-    const page = await server.dispatch(request("/sites"));
-    assert.doesNotMatch(renderHtml(page.body), /Before you start/);
-    const review = await server.dispatch(request("/?review-notice=1"));
-    assert.match(renderHtml(review.body), /Before you start/);
-    assert.doesNotMatch(
-      renderHtml(review.body),
-      /I understand and accept|\/_dashboard\/app\/acknowledge/,
-    );
-    assert.equal(accepted, true);
-  } finally {
-    await cleanup();
-  }
-});
-
-const CONFIG = {
-  version: 1,
-  hostingProfiles: {
-    main: {
-      provider: "kinsta",
-      credential: { type: "env", name: "KINSTA_API_KEY" },
-      companyId: "company-1",
+const TEST_ROUTES = [
+  {
+    method: "GET",
+    path: "/_dashboard/test/guarded",
+    auth: "token",
+    handler: () => ({
+      kind: "text",
+      status: 200,
+      contentType: "text/plain; charset=utf-8",
+      body: "reached",
+    }),
+  },
+  // Deliberately NOT under `/_dashboard/`: that prefix may not carry a public
+  // row, and `createRouteTable` refuses to build a table that contains one.
+  {
+    method: "GET",
+    path: "/test/cli-error",
+    auth: "public",
+    handler: () => {
+      throw new CliError("rate_limited", "Slow down.");
     },
   },
-  pushes: {},
-};
-
-async function fixture(overrides = {}) {
-  const home = await mkdtemp(join(tmpdir(), "novamira-hq-web-"));
-  const environment = { NOVAMIRA_HQ_HOME: home };
-  const paths = platformPaths(environment, process.platform, home);
-  const security = defaultFileSecurity();
-  await atomicWriteFile(paths.configFile, JSON.stringify(CONFIG), security);
-  const store = new ConfigStore(
-    paths.configFile,
-    new ProfileLockManager(paths.stateDir, security),
-    security,
-  );
-  const server = createDashboardServer({
-    version: "0.1.0-test",
-    paths,
-    store,
-    hosting: {},
-    history: { list: async () => [] },
-    credentials: async () => {
-      throw new Error("the dashboard must not build a credential store here");
+  {
+    method: "GET",
+    path: "/test/plain-error",
+    auth: "public",
+    handler: () => {
+      throw new Error("a stack trace that must not reach the browser");
     },
-    environment,
-    fetch: async () => {
-      throw new Error("the dashboard must not make an outbound request here");
-    },
-    now: () => 1_700_000_000_000,
-    randomToken: () => TOKEN,
-    ...overrides,
-  });
-  return {
-    server,
-    paths,
-    home,
-    cleanup: async () => {
-      await server.close();
-      await rm(home, { recursive: true, force: true });
-    },
-  };
-}
-
-function request(path, options = {}) {
-  const target = new URL(path, "http://127.0.0.1:8787");
-  return {
-    method: options.method ?? "GET",
-    path: decodeURIComponent(target.pathname),
-    query: target.searchParams,
-    headers: { host: "127.0.0.1:8787", ...options.headers },
-    // Required rather than optional, so a looping handler cannot forget it; a
-    // synthesized request passes a signal that simply never aborts.
-    signal: new AbortController().signal,
-    body: async () => options.body ?? "",
-  };
-}
+  },
+];
 
 /**
- * The minimum `RouteContext`. 6b moved the token onto the context and added the
- * service record, so building a table means supplying both.
+ * The minimum `RouteContext`. A test that only wants the *table* still has to
+ * supply the context a handler would close over, which is the point: a handler
+ * cannot be constructed without the things it needs.
  */
 function routeContext(overrides = {}) {
   return {
@@ -179,8 +81,12 @@ function routeContext(overrides = {}) {
       pushes: [],
       version: "0.0.0-test",
     }),
+    version: "0.0.0-test",
     token: TOKEN,
+    actor: actor(),
+    signal: new AbortController().signal,
     now: () => 1_700_000_000_000,
+    history: { list: async () => [] },
     providers: {
       upsert: async () => ({ name: "x" }),
       remove: async () => ({ name: "x" }),
@@ -198,6 +104,7 @@ function routeContext(overrides = {}) {
         expiresAt: null,
         groups: [],
       }),
+      snapshot: () => undefined,
       warm: () => undefined,
       invalidate: () => undefined,
       envResolver:
@@ -206,139 +113,91 @@ function routeContext(overrides = {}) {
       resolveSite: () => undefined,
     },
     pushes: { upsert: async () => "x", remove: async () => "x" },
-    environment: {},
+    setupJobs: { snapshot: () => undefined, latestForTarget: () => undefined },
+    acknowledgements: {
+      forUser: () => ({ accepted: async () => true, accept: async () => {} }),
+    },
+    sourceUrl: "https://source.example/novamira-hq",
     ...overrides,
   };
 }
 
+async function accepted(f) {
+  f.runtime.acknowledgements.record(actorKey(actor()));
+}
+
 /* -------------------------------------------------------------------------- */
-/* 1-4: the loopback guard                                                    */
+/* Per-user acknowledgement through the push routes                           */
 /* -------------------------------------------------------------------------- */
 
-test("requireLoopbackHost accepts every loopback spelling", () => {
-  for (const host of [
-    "",
-    "localhost",
-    "LOCALHOST",
-    "127.0.0.1",
-    "127.1.2.3",
-    "127.255.255.254",
-    "::1",
-    "[::1]",
-    "0:0:0:0:0:0:0:1",
-    "::ffff:127.0.0.1",
-    "::ffff:127.9.9.9",
-  ])
-    assert.doesNotThrow(() => requireLoopbackHost(host), host);
-});
-
-test("requireLoopbackHost rejects everything else with usage_error", () => {
-  for (const host of [
-    "0.0.0.0",
-    "::",
-    "192.168.1.10",
-    "10.0.0.1",
-    "example.com",
-    "localhost.evil.example",
-    "127.0.0.1.nip.io",
-    "::ffff:192.168.1.1",
-    "fe80::1",
-  ]) {
-    assert.throws(
-      () => requireLoopbackHost(host),
-      (error) => {
-        assert.ok(error instanceof CliError, host);
-        assert.equal(error.code, "usage_error", host);
-        assert.equal(error.details.flag, "--listen", host);
-        return true;
-      },
-      host,
-    );
-  }
-});
-
-test("parseListenAddress accepts the five shapes and rejects the rest", () => {
-  assert.deepEqual(parseListenAddress(":8787"), {
-    hostname: "127.0.0.1",
-    port: 8787,
-  });
-  assert.deepEqual(parseListenAddress("8787"), {
-    hostname: "127.0.0.1",
-    port: 8787,
-  });
-  assert.deepEqual(parseListenAddress("127.0.0.1:8787"), {
-    hostname: "127.0.0.1",
-    port: 8787,
-  });
-  assert.deepEqual(parseListenAddress("localhost:8787"), {
-    hostname: "localhost",
-    port: 8787,
-  });
-  assert.deepEqual(parseListenAddress("[::1]:8787"), {
-    hostname: "::1",
-    port: 8787,
-  });
-  assert.deepEqual(parseListenAddress("127.0.0.1:0"), {
-    hostname: "127.0.0.1",
-    port: 0,
-  });
-  for (const value of ["127.0.0.1", ":abc", ":70000", "", "   "])
-    assert.throws(() => parseListenAddress(value), CliError, value);
-});
-
-test("a --listen naming a routable host parses, then fails the loopback guard", () => {
-  // The two halves are separate on purpose: parsing does not decide policy, and
-  // the guard is a pure value check that runs again on the bound address.
-  for (const value of ["example.com:8787", "0.0.0.0:8787", "[::]:8787"]) {
-    const address = parseListenAddress(value);
-    assert.equal(address.port, 8787, value);
-    assert.throws(
-      () => requireLoopbackHost(address.hostname),
-      (error) => {
-        assert.equal(error.code, "usage_error", value);
-        assert.equal(error.details.flag, "--listen", value);
-        return true;
-      },
-      value,
-    );
-  }
-});
-
-test("a non-loopback bind is refused before any socket is opened", async () => {
-  const { server, cleanup } = await fixture();
+test("app acknowledgement and the push routes use token-protected POST routes", async () => {
+  const f = await fixture();
   try {
-    await assert.rejects(
-      () => server.listen({ hostname: "0.0.0.0", port: 0 }),
-      (error) => error.code === "usage_error",
+    const initial = await f.app.dispatch(request("/sites"));
+    assert.match(initial.body.markup, /Before you start/);
+    for (const path of [
+      "/_dashboard/app/acknowledge",
+      "/_dashboard/pushes/plan",
+      "/_dashboard/pushes/apply",
+    ]) {
+      assert.equal((await f.app.dispatch(request(path))).status, 405);
+      assert.equal(
+        (await f.app.dispatch(request(path, { method: "POST" }))).status,
+        403,
+      );
+    }
+    assert.equal(
+      f.runtime.acknowledgements.isAccepted(actorKey(actor())),
+      false,
     );
-    // Nothing to close: `listen` threw before `createServer`.
-    await server.closed();
+    const patches = [];
+    const stream = {
+      patchSignals() {},
+      patchElements(value) {
+        patches.push(value);
+      },
+      close() {},
+    };
+    const acknowledgement = await f.app.dispatch(
+      request("/_dashboard/app/acknowledge", {
+        method: "POST",
+        headers: { [TOKEN_HEADER]: TOKEN },
+      }),
+    );
+    assert.equal(acknowledgement.kind, "sse");
+    await acknowledgement.run(stream);
+    assert.equal(
+      f.runtime.acknowledgements.isAccepted(actorKey(actor())),
+      true,
+    );
+    assert.ok(patches.length >= 3);
+    const { renderHtml } = await import("../dist/web/html.js");
+    const repainted = patches.map(renderHtml).join("");
+    assert.match(repainted, /<h1>Add hosting account<\/h1>/);
+    assert.doesNotMatch(repainted, /Add site|Connect your agents/);
+    const page = await f.app.dispatch(request("/sites"));
+    assert.doesNotMatch(page.body.markup, /Before you start/);
+    const review = await f.app.dispatch(request("/?review-notice=1"));
+    assert.match(review.body.markup, /Before you start/);
+    assert.doesNotMatch(
+      review.body.markup,
+      /I understand and accept|\/_dashboard\/app\/acknowledge/,
+    );
   } finally {
-    await cleanup();
-  }
-});
-
-test("binding 127.0.0.1:0 reports the real port", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
-    assert.equal(bound.hostname, "127.0.0.1");
-    assert.ok(bound.port > 0);
-    assert.equal(bound.url, `http://127.0.0.1:${bound.port}`);
-  } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
 /* -------------------------------------------------------------------------- */
-/* 6-10: pages, headers, 404 and 405                                          */
+/* Pages, 404 and 405                                                         */
 /* -------------------------------------------------------------------------- */
 
 test("every routed page renders the shell with all three patch targets", async () => {
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   try {
+    await accepted(f);
     for (const path of PAGE_ROUTE_PATHS) {
-      const response = await server.dispatch(request(path));
+      const response = await f.app.dispatch(request(path));
       assert.equal(response.kind, "html", path);
       assert.equal(response.status, 200, path);
       const markup = response.body.markup;
@@ -347,13 +206,14 @@ test("every routed page renders the shell with all three patch targets", async (
       assert.ok(markup.startsWith("<!doctype html>"), path);
     }
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
 test("#main carries its per-page class, and renderPlaceholderBody is gone", async () => {
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   try {
+    await accepted(f);
     for (const [path, page] of [
       ["/", "sites"],
       ["/hosting-accounts", "providers"],
@@ -363,7 +223,7 @@ test("#main carries its per-page class, and renderPlaceholderBody is gone", asyn
       ["/push/new", "push-new"],
       ["/novamira-setup", "novamira-setup"],
     ]) {
-      const markup = (await server.dispatch(request(path))).body.markup;
+      const markup = (await f.app.dispatch(request(path))).body.markup;
       assert.ok(
         markup.includes(
           `<main id="main" tabindex="-1" class="main main-${page}">`,
@@ -372,7 +232,7 @@ test("#main carries its per-page class, and renderPlaceholderBody is gone", asyn
       );
     }
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
   // 6a's empty body is deleted, not deprecated: `views/pages.ts` replaced it.
   const layout = await import("../dist/web/views/layout.js");
@@ -382,10 +242,11 @@ test("#main carries its per-page class, and renderPlaceholderBody is gone", asyn
 });
 
 test("the nav active link follows the two page aliases", async () => {
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   const activeHref = (markup) =>
     /<a class="nav-link active" href="([^"]+)"/.exec(markup)?.[1];
   try {
+    await accepted(f);
     for (const [path, href] of [
       ["/", "/sites"],
       ["/hosting-accounts", "/hosting-accounts"],
@@ -395,18 +256,19 @@ test("the nav active link follows the two page aliases", async () => {
       ["/push", "/push"],
       ["/push/new", "/push"],
     ]) {
-      const response = await server.dispatch(request(path));
+      const response = await f.app.dispatch(request(path));
       assert.equal(activeHref(response.body.markup), href, path);
     }
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
 test("How to use it explains the complete handoff and links to both entry paths", async () => {
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   try {
-    const response = await server.dispatch(request("/how-to-use"));
+    await accepted(f);
+    const response = await f.app.dispatch(request("/how-to-use"));
     const markup = response.body.markup;
     for (const want of [
       "<h1>How to use it</h1>",
@@ -420,11 +282,13 @@ test("How to use it explains the complete handoff and links to both entry paths"
       "never holds a site's credentials",
     ])
       assert.ok(markup.includes(want), want);
-    // The local-machine hand-offs of the desktop app are gone, link and copy.
+    // The local-machine hand-offs of the desktop app are gone, link and copy;
+    // without a configured public origin the page says nothing about MCP at all.
     for (const gone of [
       "/sites?new=cli",
       "/configure-ai",
       "/mcp",
+      "MCP",
       "Configure AI",
       "Configure MCP",
       "this computer",
@@ -432,14 +296,68 @@ test("How to use it explains the complete handoff and links to both entry paths"
     ])
       assert.ok(!markup.includes(gone), gone);
   } finally {
-    await cleanup();
+    await f.cleanup();
+  }
+});
+
+test("How to use it states the real MCP endpoint when the public origin is configured", async () => {
+  const f = await fixture({ publicOrigin: "https://hq.example" });
+  try {
+    await accepted(f);
+    const markup = (await f.app.dispatch(request("/how-to-use"))).body.markup;
+    assert.match(
+      markup,
+      /<code class="mcp-endpoint">https:\/\/hq\.example\/mcp<\/code>/,
+    );
+    // Stated as text for people to copy, never as a link, form or request.
+    assert.doesNotMatch(markup, /(?:href|action|data-on[^=]*)="[^"]*\/mcp/);
+    assert.match(markup, /hosting only|These tools cover hosting only/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a public origin or source URL that is not plain https is refused at construction", async () => {
+  const { createDashboardApp } = await import("../dist/web/app.js");
+  const f = await fixture();
+  try {
+    for (const bad of [
+      { publicOrigin: "http://hq.example" },
+      { publicOrigin: "https://hq.example/app" },
+      { publicOrigin: "javascript:alert(1)" },
+      { publicOrigin: "https://user:pw@hq.example" },
+      { sourceUrl: "http://source.example" },
+      { sourceUrl: "javascript:alert(1)" },
+      { sourceUrl: "https://source.example/a b" },
+      { sourceUrl: "data:text/html,<b>" },
+      { sourceUrl: "" },
+      { sourceUrl: "//source.example/x" },
+    ])
+      assert.throws(
+        () => createDashboardApp({ ...f.dependencies, ...bad }),
+        (error) => {
+          assert.equal(error.code, "config_error", JSON.stringify(bad));
+          return true;
+        },
+        JSON.stringify(bad),
+      );
+    // And the accepted forms are normalized.
+    const ok = createDashboardApp({
+      ...f.dependencies,
+      sourceUrl: "https://source.example/novamira-hq#readme",
+      publicOrigin: "https://hq.example/",
+    });
+    assert.ok(ok);
+  } finally {
+    await f.cleanup();
   }
 });
 
 test("the sidebar offers one direct Add hosting account link", async () => {
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   try {
-    const markup = (await server.dispatch(request("/hosting-accounts"))).body
+    await accepted(f);
+    const markup = (await f.app.dispatch(request("/hosting-accounts"))).body
       .markup;
     // An anchor is inline, a <button> is inline-block. The pair that keeps the
     // link a full-width button is this element plus `.new-button`'s `display`
@@ -465,7 +383,7 @@ test("the sidebar offers one direct Add hosting account link", async () => {
     assert.match(rule, /display:\s*(flex|inline-flex|block|grid)/);
     assert.match(rule, /width:\s*100%/);
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
@@ -484,104 +402,44 @@ test("the dashboard uses flat gold accents without yellow glows", async () => {
   assert.match(css, /input:focus,[^}]*outline:\s*2px solid var\(--gold\)/s);
 });
 
-test("every response carries all five security headers over the wire", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
-    for (const path of ["/", "/assets/app.css", "/nope"]) {
-      const response = await fetch(bound.url + path);
-      for (const [name, value] of Object.entries(SECURITY_HEADERS))
-        assert.equal(response.headers.get(name), value, `${path} ${name}`);
-      await response.arrayBuffer();
-    }
-    const page = await fetch(bound.url + "/");
-    assert.equal(page.headers.get("content-type"), "text/html; charset=utf-8");
-    assert.equal(page.headers.get("cache-control"), "no-store");
-    await page.text();
-  } finally {
-    await cleanup();
-  }
-});
-
 test("an unknown path is a not_found failure envelope", async () => {
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   try {
-    const response = await server.dispatch(request("/nope"));
+    const response = await f.app.dispatch(request("/nope"));
     assert.equal(response.kind, "json");
     assert.equal(response.status, 404);
     assert.equal(response.envelope.ok, false);
     assert.equal(response.envelope.error.code, "not_found");
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
 test("a wrong method on a known path is 405 with Allow", async () => {
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   try {
-    const response = await server.dispatch(
+    const response = await f.app.dispatch(
       request("/hosting-accounts", { method: "POST" }),
     );
     assert.equal(response.status, 405);
-    assert.equal(response.headers.Allow, "GET");
+    assert.equal(response.headers.Allow, "GET, HEAD");
     assert.equal(response.envelope.error.code, "usage_error");
-    const asset = await server.dispatch(
-      request("/assets/app.css", { method: "POST" }),
-    );
-    assert.equal(asset.status, 405);
-    assert.equal(asset.headers.Allow, "GET, HEAD");
+    // Static assets are the Worker's: the app answers no `/assets/` path.
+    for (const method of ["GET", "HEAD", "POST"]) {
+      const asset = await f.app.dispatch(
+        request("/assets/app.css", { method }),
+      );
+      assert.equal(asset.status, 404, method);
+      assert.equal(asset.envelope.error.code, "not_found");
+    }
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
 /* -------------------------------------------------------------------------- */
-/* 11-14: the mutation token                                                  */
+/* The token invariant                                                        */
 /* -------------------------------------------------------------------------- */
-
-const TEST_ROUTES = [
-  {
-    method: "GET",
-    path: "/_dashboard/test/guarded",
-    auth: "token",
-    handler: () => ({
-      kind: "text",
-      status: 200,
-      contentType: "text/plain; charset=utf-8",
-      body: "reached",
-    }),
-  },
-  // The three below are deliberately NOT under `/_dashboard/`: that prefix may
-  // not carry a public row, and `createRouteTable` refuses to build a table that
-  // contains one.
-  {
-    method: "POST",
-    path: "/test/echo",
-    auth: "public",
-    handler: async (incoming) => ({
-      kind: "text",
-      status: 200,
-      contentType: "text/plain; charset=utf-8",
-      body: String((await incoming.body()).length),
-    }),
-  },
-  {
-    method: "GET",
-    path: "/test/cli-error",
-    auth: "public",
-    handler: () => {
-      throw new CliError("rate_limited", "Slow down.");
-    },
-  },
-  {
-    method: "GET",
-    path: "/test/plain-error",
-    auth: "public",
-    handler: () => {
-      throw new Error("a stack trace that must not reach the browser");
-    },
-  },
-];
 
 test("a public route under /_dashboard/ is refused when the table is built", () => {
   for (const auth of ["public", undefined]) {
@@ -624,64 +482,15 @@ test("a public route under /_dashboard/ is refused when the table is built", () 
     );
 });
 
-test("a token route refuses a missing, short, long or wrong token", async () => {
-  const { server, cleanup } = await fixture({ extraRoutes: TEST_ROUTES });
+test("the token appears in the root data-signals, which round-trips to the declared keys", async () => {
+  const f = await fixture();
   try {
-    for (const headers of [
-      {},
-      { [TOKEN_HEADER]: "" },
-      { [TOKEN_HEADER]: "b".repeat(63) },
-      { [TOKEN_HEADER]: "b".repeat(65) },
-      { [TOKEN_HEADER]: "b".repeat(64) },
-    ]) {
-      const response = await server.dispatch(
-        request("/_dashboard/test/guarded", { headers }),
-      );
-      assert.equal(response.status, 403, JSON.stringify(headers));
-      assert.equal(response.envelope.error.code, "usage_error");
-      assert.equal(
-        response.envelope.error.message,
-        "The dashboard mutation token is missing or invalid.",
-      );
-      assert.equal(response.envelope.error.details, undefined);
-      const body = JSON.stringify(response.envelope);
-      assert.ok(!body.includes(TOKEN));
-      assert.ok(!body.includes("b".repeat(63)));
-    }
-  } finally {
-    await cleanup();
-  }
-});
-
-test("the correct token reaches the handler", async () => {
-  const { server, cleanup } = await fixture({ extraRoutes: TEST_ROUTES });
-  try {
-    assert.equal(server.token, TOKEN);
-    const response = await server.dispatch(
-      request("/_dashboard/test/guarded", {
-        headers: { [TOKEN_HEADER]: TOKEN },
-      }),
-    );
-    assert.equal(response.status, 200);
-    assert.equal(response.body, "reached");
-  } finally {
-    await cleanup();
-  }
-});
-
-test("the token appears exactly once, inside the root data-signals", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
-    const response = await fetch(bound.url + "/");
-    for (const [, value] of response.headers)
-      assert.ok(!value.includes(TOKEN), "no header may carry the token");
-    const markup = await response.text();
-    assert.equal(markup.split(TOKEN).length - 1, 1);
+    await accepted(f);
+    const markup = (await f.app.dispatch(request("/"))).body.markup;
     const signals = /<div class="shell" data-signals="([^"]*)"/.exec(markup);
     assert.ok(signals, "the shell carries the root signal object");
     const parsed = JSON.parse(unescapeHtml(signals[1]));
-    assert.equal(parsed.token, server.token);
+    assert.equal(parsed.token, f.app.token);
     assert.deepEqual(Object.keys(parsed).sort(), [
       "hostingTools",
       "providerForm",
@@ -693,236 +502,20 @@ test("the token appears exactly once, inside the root data-signals", async () =>
     ]);
     assert.ok(!("siteForm" in parsed));
   } finally {
-    await cleanup();
-  }
-});
-
-function unescapeHtml(value) {
-  return value
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#39;", "'")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&");
-}
-
-/* -------------------------------------------------------------------------- */
-/* 15-17: the DNS-rebinding guard                                             */
-/* -------------------------------------------------------------------------- */
-
-function rawRequest(port, path, headers) {
-  return new Promise((resolve, reject) => {
-    const message = http.request(
-      { host: "127.0.0.1", port, path, method: "GET", headers },
-      (response) => {
-        const chunks = [];
-        response.on("data", (chunk) => chunks.push(chunk));
-        response.on("end", () =>
-          resolve({
-            status: response.statusCode,
-            headers: response.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
-          }),
-        );
-      },
-    );
-    message.on("error", reject);
-    message.end();
-  });
-}
-
-test("the Host guard refuses a rebound name and a mismatched port", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
-    for (const host of [
-      "evil.example",
-      `evil.example:${bound.port}`,
-      "127.0.0.1:1",
-      "localhost.evil.example",
-      // An omitted host component is a malformed authority, not the "omitted
-      // means loopback" spelling a *listen address* is allowed.
-      `:${bound.port}`,
-      // Malformed suffixes on a bracketed authority must be refused outright,
-      // never read as a bracketed loopback host that ignores the bogus suffix.
-      "[::1]garbage",
-      "[::1]:",
-      "[::1]:abc",
-      `[::1]:${bound.port}junk`,
-      "[::1]:8787:8787",
-    ]) {
-      const response = await rawRequest(bound.port, "/", { host });
-      assert.equal(response.status, 403, host);
-      assert.equal(
-        JSON.parse(response.body).error.message,
-        "The dashboard accepts loopback requests only.",
-      );
-    }
-    for (const host of [
-      `127.0.0.1:${bound.port}`,
-      `localhost:${bound.port}`,
-      `[::1]:${bound.port}`,
-      "localhost",
-    ]) {
-      const response = await rawRequest(bound.port, "/", { host });
-      assert.equal(response.status, 200, host);
-    }
-  } finally {
-    await cleanup();
-  }
-});
-
-test("the Origin and Sec-Fetch-Site guards", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
-    const forbidden = [
-      { origin: "http://evil.example" },
-      { origin: `https://127.0.0.1:${bound.port}` },
-      { origin: `http://127.0.0.1:${bound.port + 1}` },
-      // The opaque origin: what a sandboxed iframe, a `data:`/`srcdoc`
-      // document, or a request that followed a cross-origin redirect sends. It
-      // is a present Origin that is not a loopback origin, so it is refused —
-      // the guard has no exemption for it.
-      { origin: "null" },
-      { origin: "file://" },
-      { "sec-fetch-site": "cross-site" },
-      { "sec-fetch-site": "same-site" },
-    ];
-    for (const headers of forbidden) {
-      const response = await rawRequest(bound.port, "/", {
-        host: `127.0.0.1:${bound.port}`,
-        ...headers,
-      });
-      assert.equal(response.status, 403, JSON.stringify(headers));
-    }
-    const allowed = [
-      {},
-      { origin: `http://127.0.0.1:${bound.port}` },
-      { origin: `http://localhost:${bound.port}` },
-      { "sec-fetch-site": "same-origin" },
-      { "sec-fetch-site": "none" },
-    ];
-    for (const headers of allowed) {
-      const response = await rawRequest(bound.port, "/", {
-        host: `127.0.0.1:${bound.port}`,
-        ...headers,
-      });
-      assert.equal(response.status, 200, JSON.stringify(headers));
-    }
-  } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
 /* -------------------------------------------------------------------------- */
-/* 18-23: static assets                                                       */
-/* -------------------------------------------------------------------------- */
-
-test("all assets, including legal notices, are served with their content types", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    for (const asset of STATIC_ASSETS) {
-      const response = await server.dispatch(request(`/assets/${asset.path}`));
-      assert.equal(response.kind, "asset", asset.path);
-      assert.equal(response.status, 200, asset.path);
-      assert.equal(response.contentType, asset.contentType, asset.path);
-      assert.equal(response.cacheControl, "no-cache", asset.path);
-      assert.ok(response.contentLength > 0, asset.path);
-      const source = await readFile(
-        new URL(
-          `../${asset.path === "third-party-notices.txt" ? "dist" : "src"}/web/static/${asset.path}`,
-          import.meta.url,
-        ),
-      );
-      assert.deepEqual(Buffer.from(response.body), source, asset.path);
-      assert.equal(
-        response.etag,
-        `"${createHash("sha256").update(source).digest("hex").slice(0, 16)}"`,
-        asset.path,
-      );
-    }
-  } finally {
-    await cleanup();
-  }
-});
-
-test("HEAD keeps the headers and drops the body; If-None-Match is 304", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    const get = await server.dispatch(request("/assets/app.css"));
-    const head = await server.dispatch(
-      request("/assets/app.css", { method: "HEAD" }),
-    );
-    assert.equal(head.status, 200);
-    assert.equal(head.contentType, get.contentType);
-    assert.equal(head.contentLength, get.contentLength);
-    assert.equal(head.etag, get.etag);
-    assert.equal(head.body, undefined);
-
-    const cached = await server.dispatch(
-      request("/assets/app.css", { headers: { "if-none-match": get.etag } }),
-    );
-    assert.equal(cached.status, 304);
-    assert.equal(cached.body, undefined);
-  } finally {
-    await cleanup();
-  }
-});
-
-test("traversal and off-allowlist asset paths are 404", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    for (const path of [
-      "/assets/../../package.json",
-      "/assets/..%2f..%2fpackage.json",
-      "/assets/%2e%2e/%2e%2e/package.json",
-      "/assets/fonts/../../../etc/passwd",
-      "/assets/app.css%00.png",
-      "/assets/nope.js",
-      "/assets/",
-      "/assets/.hidden",
-    ]) {
-      const response = await server.dispatch(request(path));
-      assert.equal(response.kind, "json", path);
-      assert.equal(response.status, 404, path);
-      assert.equal(response.envelope.error.code, "not_found", path);
-    }
-  } finally {
-    await cleanup();
-  }
-});
-
-test("the build ships all assets under dist/web/static", async () => {
-  for (const asset of STATIC_ASSETS) {
-    const bytes = await readFile(
-      new URL(`../dist/web/static/${asset.path}`, import.meta.url),
-    );
-    assert.ok(bytes.byteLength > 0, asset.path);
-  }
-  for (const licence of [
-    "fonts/montserrat-OFL.txt",
-    "fonts/jetbrains-mono-OFL.txt",
-  ]) {
-    const text = await readFile(
-      new URL(`../dist/web/static/${licence}`, import.meta.url),
-      "utf8",
-    );
-    assert.match(text, /SIL OPEN FONT LICENSE/i, licence);
-  }
-});
-
-/* -------------------------------------------------------------------------- */
-/* 24-28: deferred routes, error mapping, the body cap, adapter agreement     */
+/* The frozen surface and the removed routes                                  */
 /* -------------------------------------------------------------------------- */
 
 /**
- * The shipped route surface, exactly as the route contract
- * lists it. This is what replaces the old "the deferred rows still 404"
- * assertion now that `DEFERRED_ROUTES` is empty: with nothing left to defer, the
- * property worth pinning is the *positive* one — the dashboard answers these
- * paths and no others — so a route added without a contract row, a test row and
- * a reviewer's attention fails here.
+ * The shipped route surface, exactly as the route contract lists it. With
+ * nothing left to defer, the property worth pinning is the *positive* one — the
+ * dashboard answers these paths and no others — so a route added without a
+ * contract row, a test row and a reviewer's attention fails here. The two asset
+ * rows are gone: `/assets/*` is served by the Worker's assets binding.
  */
 const SHIPPED_ROUTES = [
   "GET /about",
@@ -935,7 +528,6 @@ const SHIPPED_ROUTES = [
   "GET /_dashboard/setup/jobs/",
   "GET /_dashboard/setup/start",
   "GET /_dashboard/sites",
-  "GET /assets/",
   "GET /push",
   "GET /backup-restore",
   "GET /backup-create",
@@ -954,7 +546,6 @@ const SHIPPED_ROUTES = [
   "GET /novamira-setup",
   "GET /providers",
   "GET /sites",
-  "HEAD /assets/",
   "GET /_dashboard/app/acknowledge",
   "GET /_dashboard/pushes/plan",
   "GET /_dashboard/pushes/apply",
@@ -962,16 +553,13 @@ const SHIPPED_ROUTES = [
 ];
 
 test("the deferred-route list is empty and the shipped surface is frozen", async () => {
-  // 6b-1 moved the three provider rows out of this list and into the table,
-  // 6b-2 `/sites`, 6b-3 the two setup rows. Nothing is deferred any more, and
-  // the local-machine surface was removed for good rather than deferred.
   assert.deepEqual([...DEFERRED_ROUTES], []);
 
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   try {
     // The mechanism still works: a row declared here would have to 404.
     for (const entry of DEFERRED_ROUTES) {
-      const response = await server.dispatch(
+      const response = await f.app.dispatch(
         request(entry.path, { headers: { [TOKEN_HEADER]: TOKEN } }),
       );
       assert.equal(response.status, 404, entry.path);
@@ -979,19 +567,21 @@ test("the deferred-route list is empty and the shipped surface is frozen", async
 
     // Every path in the table answers something other than 404, and no path
     // outside it does. `matchRoute` collapses the method, so the surface is
-    // listed as `GET <path>` plus the one `HEAD` row; a POST-only path is
-    // reachable by GET as a 405, which is the distinction being pinned.
+    // listed as `GET <path>`; a POST-only path is reachable by GET as a 405,
+    // which is the distinction being pinned.
     const table = createRouteTable(routeContext());
     const surface = [
       ...new Set(table.map((route) => `${"GET"} ${route.path}`)),
-      "HEAD /assets/",
     ].sort();
     assert.deepEqual(surface, [...SHIPPED_ROUTES].sort());
     for (const route of table)
       if (route.path.startsWith("/_dashboard/"))
         assert.equal(route.auth, "token", route.path);
+    // Nothing is served from an asset prefix, and no row is HEAD-only.
+    assert.ok(table.every((route) => !route.path.startsWith("/assets")));
+    assert.ok(table.every((route) => route.method !== "HEAD"));
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
@@ -1054,12 +644,13 @@ test("the removed local-machine and site-connection routes exist nowhere", async
   for (const route of table)
     assert.ok(!REMOVED_PATHS.includes(route.path), route.path);
   assert.ok(!PAGE_ROUTE_PATHS.some((path) => REMOVED_PATHS.includes(path)));
-  const { server, cleanup } = await fixture();
+  const f = await fixture();
   try {
+    await accepted(f);
     for (const path of REMOVED_PATHS) {
       for (const method of ["GET", "POST", "HEAD"]) {
         for (const headers of [{}, { [TOKEN_HEADER]: TOKEN }]) {
-          const response = await server.dispatch(
+          const response = await f.app.dispatch(
             request(path, { method, headers }),
           );
           assert.equal(response.status, 404, `${method} ${path}`);
@@ -1068,50 +659,44 @@ test("the removed local-machine and site-connection routes exist nowhere", async
       }
     }
     // Nothing a page renders links to, posts to or loads one of them.
-    for (const path of PAGE_ROUTE_PATHS.filter(
-      (value) => value !== "/assets/",
-    )) {
-      const markup = (await server.dispatch(request(path))).body.markup;
+    for (const path of PAGE_ROUTE_PATHS) {
+      const markup = (await f.app.dispatch(request(path))).body.markup;
       for (const removed of REMOVED_PATHS)
         assert.ok(!markup.includes(removed), `${path} mentions ${removed}`);
     }
     // ...nor does any shipped browser script.
     // (The vendored Datastar runtime is not ours to scan.)
-    for (const asset of STATIC_ASSETS.filter(
-      (entry) => entry.path.endsWith(".js") && entry.path !== "datastar.js",
-    )) {
-      const script = await readFile(
-        new URL(`../src/web/static/${asset.path}`, import.meta.url),
-        "utf8",
-      );
+    const staticRoot = fileURLToPath(
+      new URL("../src/web/static/", import.meta.url),
+    );
+    for (const name of await readdir(staticRoot)) {
+      if (!name.endsWith(".js") || name === "datastar.js") continue;
+      const script = await readFile(join(staticRoot, name), "utf8");
       for (const removed of REMOVED_PATHS)
-        assert.ok(
-          !script.includes(removed),
-          `${asset.path} mentions ${removed}`,
-        );
+        assert.ok(!script.includes(removed), `${name} mentions ${removed}`);
     }
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
 test("the setup-jobs prefix row matches both shapes and is token-guarded", async () => {
-  // The only prefix row outside `/assets/`. It has to match a job id and a job
-  // id plus `/stream`, and it has to be guarded like every other
-  // `/_dashboard/*` row — `createRouteTable` refuses to build a table where it
-  // is not, so the guard below is the check that the row *exists* at all.
-  const { server, cleanup } = await fixture();
+  // The only prefix row. It has to match a job id and a job id plus `/stream`,
+  // and it has to be guarded like every other `/_dashboard/*` row —
+  // `createRouteTable` refuses to build a table where it is not, so the guard
+  // below is the check that the row *exists* at all.
+  const f = await fixture();
   try {
     for (const path of [
       "/_dashboard/setup/jobs/abc123",
       "/_dashboard/setup/jobs/abc123/stream",
     ]) {
-      const anonymous = await server.dispatch(request(path));
+      const anonymous = await f.app.dispatch(request(path));
       assert.equal(anonymous.status, 403, path);
       assert.equal(anonymous.envelope.error.code, "usage_error");
       // With the token the row is reached, and the unknown id is its own 404 —
       // a *routing* 404 would answer "No such dashboard route." instead.
-      const authorized = await server.dispatch(
+      const authorized = await f.app.dispatch(
         request(path, { headers: { [TOKEN_HEADER]: TOKEN } }),
       );
       assert.equal(authorized.status, 404, path);
@@ -1119,7 +704,7 @@ test("the setup-jobs prefix row matches both shapes and is token-guarded", async
     }
     // A POST to the prefix is a 405 with an Allow header, not a 404: the path
     // exists, the method does not.
-    const wrongMethod = await server.dispatch(
+    const wrongMethod = await f.app.dispatch(
       request("/_dashboard/setup/jobs/abc123", {
         method: "POST",
         headers: { [TOKEN_HEADER]: TOKEN },
@@ -1128,135 +713,178 @@ test("the setup-jobs prefix row matches both shapes and is token-guarded", async
     assert.equal(wrongMethod.status, 405);
     assert.equal(wrongMethod.headers.Allow, "GET");
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
+/* -------------------------------------------------------------------------- */
+/* Error mapping, and dispatch against the Web adapter                        */
+/* -------------------------------------------------------------------------- */
+
 test("a handler failure becomes the mapped status and a redacted envelope", async () => {
-  const { server, cleanup } = await fixture({ extraRoutes: TEST_ROUTES });
+  const f = await fixture({ extraRoutes: TEST_ROUTES });
   try {
-    const mapped = await server.dispatch(request("/test/cli-error"));
+    const mapped = await f.app.dispatch(request("/test/cli-error"));
     assert.equal(mapped.status, 429);
     assert.equal(mapped.envelope.error.code, "rate_limited");
 
-    const plain = await server.dispatch(request("/test/plain-error"));
+    const plain = await f.app.dispatch(request("/test/plain-error"));
     assert.equal(plain.status, 500);
     assert.equal(plain.envelope.error.code, "internal_error");
     const body = JSON.stringify(plain.envelope);
     assert.ok(!body.includes("stack trace"));
     assert.ok(!body.includes("web-server-contract"));
+    // A diagnostic carries the code and the path, never the message.
+    assert.deepEqual(f.diagnostics.map((entry) => entry.payload.code).sort(), [
+      "internal_error",
+      "rate_limited",
+    ]);
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });
 
-test("a request body over 256 KiB is 413", async () => {
-  const { server, cleanup } = await fixture({ extraRoutes: TEST_ROUTES });
+test("dispatch and the Web adapter agree", async () => {
+  const f = await fixture();
   try {
-    const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
-    const small = await fetch(bound.url + "/test/echo", {
-      method: "POST",
-      body: "x".repeat(1024),
-    });
-    assert.equal(small.status, 200);
-    assert.equal(await small.text(), "1024");
-
-    // The refusal must be *observable*: the server stops reading at the cap but
-    // does not tear the connection down before the response is written, so the
-    // client sees the documented status rather than a connection reset.
-    const big = await fetch(bound.url + "/test/echo", {
-      method: "POST",
-      body: "x".repeat(300_000),
-    });
-    assert.equal(big.status, 413);
-    assert.equal(JSON.parse(await big.text()).error.code, "usage_error");
-  } finally {
-    await cleanup();
-  }
-});
-
-test("dispatch and the node:http adapter agree", async () => {
-  const { server, cleanup } = await fixture();
-  try {
-    const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
+    await accepted(f);
     for (const path of ["/about", "/nope"]) {
-      // The server is bound, so the Host guard now checks the port too; the
-      // hand-built request must name the same one the socket did.
-      const direct = await server.dispatch(
-        request(path, { headers: { host: `127.0.0.1:${bound.port}` } }),
-      );
-      const overWire = await fetch(bound.url + path);
+      const direct = await f.app.dispatch(request(path));
+      const overWire = await f.app.handle(webRequest(path));
       assert.equal(overWire.status, direct.status, path);
       const text = await overWire.text();
       if (direct.kind === "html") assert.equal(text, direct.body.markup, path);
       else assert.equal(text, `${JSON.stringify(direct.envelope)}\n`, path);
     }
   } finally {
-    await cleanup();
+    await f.cleanup();
+  }
+});
+
+test("a POST route that reads its body still streams its patches through the adapter", async () => {
+  // The regression this pins: on Node an `IncomingMessage` emitted `close` as
+  // soon as its body had been consumed and the old SDK wiring ended the response
+  // from it, so every `POST` under `/_dashboard/` answered a real mutation with
+  // `200` and zero bytes. The Web adapter reads the body first and streams after.
+  const f = await fixture();
+  try {
+    const response = await f.app.handle(
+      webRequest("/_dashboard/pushes/save", {
+        method: "POST",
+        headers: { [TOKEN_HEADER]: TOKEN, "content-type": "application/json" },
+        body: JSON.stringify({ pushForm: {} }),
+      }),
+    );
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /text\/event-stream/);
+    const body = await response.text();
+    assert.notEqual(body, "", "the SSE stream wrote nothing");
+    assert.match(body, /^event: datastar-patch-elements$/m);
+  } finally {
+    await f.cleanup();
   }
 });
 
 /* -------------------------------------------------------------------------- */
-/* A POST route that reads its body still gets to stream                      */
+/* The build's asset directories                                              */
 /* -------------------------------------------------------------------------- */
 
-/** `rawRequest`, with a method and a body. */
-function rawPost(port, path, headers, body) {
-  return new Promise((resolve, reject) => {
-    const payload = Buffer.from(body, "utf8");
-    const message = http.request(
-      {
-        host: "127.0.0.1",
-        port,
-        path,
-        method: "POST",
-        headers: {
-          ...headers,
-          "content-type": "application/json",
-          "content-length": String(payload.byteLength),
-        },
-      },
-      (response) => {
-        const chunks = [];
-        response.on("data", (chunk) => chunks.push(chunk));
-        response.on("end", () =>
-          resolve({
-            status: response.statusCode,
-            headers: response.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
-          }),
-        );
-      },
-    );
-    message.on("error", reject);
-    message.end(payload);
-  });
+async function filesUnder(directory, prefix = "") {
+  const found = [];
+  for (const entry of await readdir(join(directory, prefix), {
+    withFileTypes: true,
+  })) {
+    const relative = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+    if (entry.isDirectory())
+      found.push(...(await filesUnder(directory, relative)));
+    else found.push(relative);
+  }
+  return found.sort();
 }
 
-test("a POST SSE route that reads its body still writes its patches", async () => {
-  // The regression this pins: on Node an `IncomingMessage` emits `close` as soon
-  // as its body has been *consumed*, and the Datastar SDK ends the response from
-  // `req.on("close")`. Every `POST` under `/_dashboard/` reads its signals from
-  // the body, so every one of them answered a real mutation with `200` and zero
-  // bytes — the browser saw no patch and no toast while the write went through.
-  //
-  // Only a real socket shows it. A synthesized `DashboardRequest` resolves
-  // `body()` from a string and never emits anything, which is why the whole
-  // suite was green while the dashboard's every button did nothing.
-  const { server, cleanup } = await fixture();
-  try {
-    const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
-    const response = await rawPost(
-      bound.port,
-      "/_dashboard/pushes/save",
-      { host: `127.0.0.1:${bound.port}`, [TOKEN_HEADER]: TOKEN },
-      JSON.stringify({ pushForm: {} }),
+const REQUIRED_ASSETS = [
+  "app.css",
+  "datastar.js",
+  "relative-time.js",
+  "sites-filter.js",
+  "ui-feedback.js",
+  "novamira-hq-logo-white.svg",
+  "fonts/montserrat-var.woff2",
+  "fonts/montserrat-OFL.txt",
+  "fonts/jetbrains-mono-var.woff2",
+  "fonts/jetbrains-mono-OFL.txt",
+];
+
+test("the build ships all assets under dist/web/static and public/assets", async () => {
+  const dist = new URL("../dist/web/static/", import.meta.url);
+  const assets = new URL("../public/assets/", import.meta.url);
+  for (const asset of REQUIRED_ASSETS) {
+    for (const root of [dist, assets]) {
+      const bytes = await readFile(new URL(asset, root));
+      assert.ok(bytes.byteLength > 0, `${root.pathname}${asset}`);
+    }
+  }
+  for (const root of [dist, assets]) {
+    const notices = await readFile(
+      new URL("third-party-notices.txt", root),
+      "utf8",
     );
-    assert.equal(response.status, 200);
-    assert.match(response.headers["content-type"], /text\/event-stream/);
-    assert.notEqual(response.body, "", "the SSE stream wrote nothing");
-    assert.match(response.body, /^event: datastar-patch-elements$/m);
+    assert.match(notices, /LEGAL AND THIRD-PARTY NOTICES/);
+  }
+  for (const licence of [
+    "fonts/montserrat-OFL.txt",
+    "fonts/jetbrains-mono-OFL.txt",
+  ]) {
+    const text = await readFile(new URL(licence, assets), "utf8");
+    assert.match(text, /SIL OPEN FONT LICENSE/i, licence);
+  }
+});
+
+test("public/assets is exactly the source assets plus the notices, byte for byte", async () => {
+  const source = fileURLToPath(new URL("../src/web/static/", import.meta.url));
+  const assets = fileURLToPath(new URL("../public/assets/", import.meta.url));
+  const expected = [
+    ...(await filesUnder(source)),
+    "third-party-notices.txt",
+  ].sort();
+  assert.deepEqual(await filesUnder(assets), expected);
+  for (const relative of await filesUnder(source)) {
+    assert.deepEqual(
+      await readFile(join(assets, relative)),
+      await readFile(join(source, relative)),
+      relative,
+    );
+  }
+  assert.deepEqual(
+    await readFile(join(assets, "third-party-notices.txt")),
+    await readFile(
+      fileURLToPath(
+        new URL("../dist/web/static/third-party-notices.txt", import.meta.url),
+      ),
+    ),
+  );
+  assert.ok((await stat(assets)).isDirectory());
+});
+
+test("every /assets/ URL a page references is in the deployable asset directory", async () => {
+  const f = await fixture();
+  try {
+    await accepted(f);
+    const assets = fileURLToPath(new URL("../public/assets/", import.meta.url));
+    const available = new Set(await filesUnder(assets));
+    const referenced = new Set();
+    for (const path of PAGE_ROUTE_PATHS) {
+      const markup = (await f.app.dispatch(request(path))).body.markup;
+      for (const match of markup.matchAll(/(?:href|src)="\/assets\/([^"]+)"/g))
+        referenced.add(match[1]);
+    }
+    const css = await readFile(join(assets, "app.css"), "utf8");
+    for (const match of css.matchAll(/url\(\s*["']?\/assets\/([^)"']+)/g))
+      referenced.add(match[1]);
+    assert.ok(referenced.size >= 6, [...referenced].join(", "));
+    for (const asset of referenced)
+      assert.ok(available.has(asset), `${asset} is referenced but not shipped`);
   } finally {
-    await cleanup();
+    await f.cleanup();
   }
 });

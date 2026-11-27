@@ -33,6 +33,7 @@
  * with no visible cause.
  */
 
+import { utf8Length } from "./bytes.js";
 import { CliError } from "../errors.js";
 import { asRecord } from "../json.js";
 import type { DashboardRequest } from "./request.js";
@@ -236,7 +237,7 @@ export function readQuerySignals(
 ): Readonly<Record<string, unknown>> {
   const raw = request.query.get("datastar");
   if (raw === null || raw === "") return {};
-  if (Buffer.byteLength(raw, "utf8") > MAX_QUERY_SIGNAL_BYTES) {
+  if (utf8Length(raw) > MAX_QUERY_SIGNAL_BYTES) {
     throw new CliError(
       "schema_validation_failed",
       `The dashboard request's signal query exceeds the ${String(MAX_QUERY_SIGNAL_BYTES)} byte limit.`,
