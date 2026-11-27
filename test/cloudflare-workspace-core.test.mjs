@@ -98,14 +98,19 @@ async function newSession(world, identity = ALICE, extra = {}) {
 
 test("boot runs migrations 1 to 4, pins the workspace id and wires the services seam", async () => {
   const world = await createWorld();
+  const applied = rows(
+    world,
+    "SELECT id, name FROM _sql_schema_migrations ORDER BY id",
+  );
+  // Id 3 belongs to the jobs package (a real migration or this package's
+  // placeholder, see the workspaceMigrations test): only its presence is pinned.
   assert.deepEqual(
-    rows(world, "SELECT id, name FROM _sql_schema_migrations ORDER BY id"),
-    [
-      { id: 1, name: "core" },
-      { id: 2, name: "runtime" },
-      { id: 3, name: "reserved-3" },
-      { id: 4, name: "worker" },
-    ],
+    applied.map((row) => row.id),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(
+    applied.filter((row) => row.id !== 3).map((row) => row.name),
+    ["core", "runtime", "worker"],
   );
   assert.deepEqual(
     rows(world, "SELECT value FROM meta WHERE key = 'workspace_id'"),

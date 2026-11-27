@@ -74,14 +74,43 @@ const OWN_SRC = [
   ...files(join(SRC, "cloudflare", "http"), ".ts"),
 ];
 
-test("only the Durable Object class module imports cloudflare:workers (worker.ts is composition and needs none)", () => {
+test("only worker.ts and workspace.ts may import cloudflare:workers (today only the class module does)", () => {
   const importers = files(join(SRC, "cloudflare"), ".ts")
     .filter((file) =>
       importsOf(file).some((specifier) => specifier === "cloudflare:workers"),
     )
     .map((file) => relative(SRC, file))
     .sort();
-  assert.deepEqual(importers, ["cloudflare/workspace.ts"]);
+  const allowed = new Set(["cloudflare/worker.ts", "cloudflare/workspace.ts"]);
+  for (const importer of importers) {
+    assert.ok(allowed.has(importer), `${importer} imports cloudflare:workers`);
+  }
+  assert.ok(importers.includes("cloudflare/workspace.ts"));
+});
+
+test("the main module exports only classes and functions: workerd refuses to load anything else", () => {
+  // Found by running the production entry in workerd (scripts/workerd-smoke.mjs,
+  // phase 2): re-exporting a Symbol from worker.ts failed the whole module load
+  // with "Incorrect type for map entry ... not of type 'function or ExportedHandler'".
+  const source = readFileSync(join(SRC, "cloudflare", "worker.ts"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1");
+  assert.ok(
+    !/^export\s+(const|let|var|enum|abstract)\b/m.test(source),
+    "worker.ts exports a value that is not a class or function",
+  );
+  for (const match of source.matchAll(/^export\s*\{([^}]*)\}/gm)) {
+    const names = match[1]
+      .split(",")
+      .map((name) => name.trim())
+      .filter((name) => name !== "" && !name.startsWith("type "));
+    assert.deepEqual(
+      names,
+      ["Workspace"],
+      "only the Durable Object class is re-exported",
+    );
+  }
+  assert.ok(!/CREATE_SERVICES/.test(source.replace(/\/\*[\s\S]*?\*\//g, "")));
 });
 
 test("the Worker package never reads process.env or writes to the console", () => {

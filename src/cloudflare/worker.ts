@@ -21,7 +21,11 @@ import { logToRuntime } from "./worker/log.js";
 import { createWorkerHandler, type WorkspaceStub } from "./worker/pipeline.js";
 import { WORKSPACE_ID } from "./worker/workspace-id.js";
 
-export { CREATE_SERVICES, Workspace } from "./workspace.js";
+// Every named export of the main module must be a class or a function: workerd
+// refuses to load a module that exports anything else (a symbol, a constant).
+// `CREATE_SERVICES` therefore lives only in `workspace.ts`; a composition that
+// overrides the services seam imports it from there.
+export { Workspace } from "./workspace.js";
 
 /**
  * The one workspace's stub. `WORKSPACE` is typed without the class (the hand

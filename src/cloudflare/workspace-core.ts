@@ -96,6 +96,13 @@ export const ALARM_BACKOFF_BASE_MS = 1_000;
 export const ALARM_BACKOFF_MAX_MS = 5 * 60 * 1_000;
 /** After this many failed runs in a row with nothing due, stop re-arming. */
 export const ALARM_MAX_IDLE_RETRIES = 3;
+/**
+ * An engine that does not throw but keeps reporting work that is already
+ * overdue (it is not making progress) would re-arm every `ALARM_MIN_DELAY_MS`.
+ * After this many consecutive such runs the delay doubles per run, up to the cap.
+ */
+export const ALARM_OVERDUE_GRACE_RUNS = 20;
+export const ALARM_OVERDUE_MAX_MS = 30 * 1_000;
 /** `fetch` re-checks that an alarm is armed when work is due at most this often. */
 export const WATCHDOG_INTERVAL_MS = 60 * 1_000;
 /** In-memory session-touch throttle entries kept before the table is pruned. */
@@ -382,6 +389,7 @@ class WorkspaceCore implements WorkspaceHandle {
   #alarmRunning = false;
   #wakeRequested = false;
   #failures = 0;
+  #overdueStreak = 0;
   #lastWatchdogAt = Number.NEGATIVE_INFINITY;
 
   private constructor(parts: {
@@ -998,6 +1006,8 @@ class WorkspaceCore implements WorkspaceHandle {
 
   async wake(): Promise<void> {
     this.#wakeRequested = true;
+    // New work is progress: an overdue-streak slowdown does not apply to it.
+    this.#overdueStreak = 0;
     if (this.#alarmRunning) {
       // The running alarm re-arms to "now" in its `finally`.
       return;
@@ -1086,7 +1096,14 @@ class WorkspaceCore implements WorkspaceHandle {
     try {
       this.#failures = failed ? this.#failures + 1 : 0;
       const now = this.#now();
-      const due = earliest(this.#dueAt(now), this.#wakeRequested ? now : null);
+      const reported = this.#dueAt(now);
+      const due = earliest(reported, this.#wakeRequested ? now : null);
+      // New work (`wake()`) is progress; work that stays overdue run after run is not.
+      const overdue =
+        !this.#wakeRequested &&
+        reported !== null &&
+        reported <= now + ALARM_MIN_DELAY_MS;
+      this.#overdueStreak = overdue ? this.#overdueStreak + 1 : 0;
       let at: number;
       if (failed) {
         if (due === null && this.#failures > ALARM_MAX_IDLE_RETRIES) {
@@ -1103,7 +1120,12 @@ class WorkspaceCore implements WorkspaceHandle {
         if (due === null) {
           return;
         }
-        at = Math.max(due, now + ALARM_MIN_DELAY_MS);
+        const excess = this.#overdueStreak - ALARM_OVERDUE_GRACE_RUNS;
+        const delay =
+          excess <= 0
+            ? ALARM_MIN_DELAY_MS
+            : Math.min(ALARM_OVERDUE_MAX_MS, ALARM_MIN_DELAY_MS * 2 ** excess);
+        at = Math.max(due, now + delay);
       }
       await this.#storage.setAlarm(at);
     } catch (error) {

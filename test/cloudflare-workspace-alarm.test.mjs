@@ -15,6 +15,8 @@ import {
   ALARM_BACKOFF_MAX_MS,
   ALARM_MAX_IDLE_RETRIES,
   ALARM_MIN_DELAY_MS,
+  ALARM_OVERDUE_GRACE_RUNS,
+  ALARM_OVERDUE_MAX_MS,
   WATCHDOG_INTERVAL_MS,
 } from "../dist/cloudflare/workspace-core.js";
 import { newSessionId } from "../dist/cloudflare/auth/index.js";
@@ -150,6 +152,44 @@ test("a failing engine backs off exponentially, never spins, and a success reset
     ALARM_BACKOFF_BASE_MS,
     "the backoff restarted from one step",
   );
+});
+
+test("an engine that never throws but never catches up is slowed down after a grace period; new work resets it", async () => {
+  const world = await createWorld();
+  world.app.engine.next = world.clock.now() - 1; // overdue, forever
+  const delays = [];
+  for (let index = 0; index < ALARM_OVERDUE_GRACE_RUNS + 14; index += 1) {
+    const before = world.clock.now();
+    await world.workspace.alarm();
+    delays.push(lastSet(world).at - before);
+  }
+  const grace = delays.slice(0, ALARM_OVERDUE_GRACE_RUNS);
+  assert.ok(
+    grace.every((delay) => delay === ALARM_MIN_DELAY_MS),
+    "full speed inside the grace period",
+  );
+  const escalated = delays.slice(ALARM_OVERDUE_GRACE_RUNS);
+  assert.deepEqual(escalated.slice(0, 3), [
+    ALARM_MIN_DELAY_MS * 2,
+    ALARM_MIN_DELAY_MS * 4,
+    ALARM_MIN_DELAY_MS * 8,
+  ]);
+  assert.equal(escalated.at(-1), ALARM_OVERDUE_MAX_MS, "capped");
+  assert.ok(escalated.every((delay) => delay <= ALARM_OVERDUE_MAX_MS));
+
+  // New work (wake) is progress: back to full speed.
+  await world.app.serviceDeps.wake();
+  const before = world.clock.now();
+  await world.workspace.alarm();
+  assert.equal(lastSet(world).at - before, ALARM_MIN_DELAY_MS);
+
+  // An engine that catches up (deadline in the future) also resets the streak.
+  world.app.engine.next = world.clock.now() + 5_000;
+  await world.workspace.alarm();
+  world.app.engine.next = world.clock.now() - 1;
+  const again = world.clock.now();
+  await world.workspace.alarm();
+  assert.equal(lastSet(world).at - again, ALARM_MIN_DELAY_MS);
 });
 
 test("a failing engine with nothing due is retried a few times and then left to the watchdog", async () => {

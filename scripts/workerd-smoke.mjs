@@ -55,8 +55,17 @@
  * - the Durable Object's RPC surface does not expose `env`, `ctx` or the
  *   services seam.
  *
- * The wrangler process is started in its own process group and is killed in a
- * `finally` and on SIGINT/SIGTERM; the script verifies it is gone.
+ * PHASE 2 then bundles the PRODUCTION entry, `src/cloudflare/worker.ts`,
+ * unchanged (no generated entry, default services), and sends it Worker-side
+ * requests with `Host: hq.s-fx.com` (wrangler dev builds `request.url` from the
+ * Host header, so the guard passes without any rewrite). It proves that module
+ * itself loads in workerd: it caught a real bug, a re-exported Symbol, which
+ * workerd refuses to load ("not of type 'function or ExportedHandler'"). Note:
+ * wrangler dev's proxy rewrites `Location` headers that name the request host
+ * from `https:` to `http:`; that is the dev proxy, not the Worker.
+ *
+ * The wrangler processes are started in their own process groups and are killed
+ * in a `finally` and on SIGINT/SIGTERM; the script verifies they are gone.
  */
 
 import { Buffer } from "node:buffer";
@@ -444,7 +453,7 @@ export default {
 `.replace("__PUBLIC_ORIGIN__", PUBLIC_ORIGIN);
 }
 
-function writeProject(dir, { entraUrl }) {
+function writeProject(dir, { entraUrl, realEntry = false }) {
   const real = parseJsonc(readFileSync(join(ROOT, "wrangler.jsonc"), "utf8"));
   const publicDir = join(dir, "public");
   mkdirSync(join(publicDir, "assets"), { recursive: true });
@@ -456,12 +465,16 @@ function writeProject(dir, { entraUrl }) {
     "smoke notices\n",
   );
 
-  const entry = join(dir, "smoke-entry.mjs");
-  writeFileSync(entry, entrySource());
+  // Phase 1 bundles the generated entry (real pipeline + real Workspace class
+  // with a services override); phase 2 bundles the PRODUCTION entry untouched.
+  const entry = realEntry
+    ? join(ROOT, "src", "cloudflare", "worker.ts")
+    : join(dir, "smoke-entry.mjs");
+  if (!realEntry) writeFileSync(entry, entrySource());
 
   const config = {
     ...real,
-    name: "novamira-hq-smoke",
+    name: realEntry ? "novamira-hq-smoke-real" : "novamira-hq-smoke",
     main: entry,
     assets: { ...real.assets, directory: publicDir },
     vars: {
@@ -1456,8 +1469,138 @@ async function run() {
   }
 }
 
+/**
+ * Phase 2: the PRODUCTION entry (`src/cloudflare/worker.ts`) and nothing else
+ * under test, to prove that module itself loads in workerd (the re-exported
+ * Durable Object class, the `CREATE_SERVICES` symbol, the helper exports, the
+ * handler) and routes. Only Worker-side routes are reachable without Entra, and
+ * the request is sent with the real public `Host` so the guard can pass.
+ */
+async function runRealEntry() {
+  const scratch = mkdtempSync(join(tmpdir(), "hq-smoke-real-"));
+  let wrangler;
+  try {
+    note(`phase 2 (production entry) scratch directory: ${scratch}`);
+    writeProject(scratch, { entraUrl: "http://127.0.0.1:9", realEntry: true });
+    const port = await freePort();
+    const inspectorPort = await freePort();
+    wrangler = startWrangler(scratch, port, inspectorPort);
+    const base = `http://127.0.0.1:${String(port)}`;
+    const publicHost = new URL(PUBLIC_ORIGIN).host;
+    const b = browser(base);
+    const hostHeaders = { host: publicHost };
+    const first = await until(
+      "the production entry to answer",
+      async () => {
+        if (wrangler.exited)
+          throw new Error(
+            `wrangler exited early:\n${wrangler.lines.slice(-30).join("\n")}`,
+          );
+        return b.request("/auth/signed-out", { headers: hostHeaders });
+      },
+      { timeoutMs: 90_000, everyMs: 400 },
+    );
+    const body = await first.text();
+    note(
+      `observed: GET /auth/signed-out with Host ${publicHost} -> ${String(first.status)}`,
+    );
+    check(
+      "production entry: src/cloudflare/worker.ts loads in workerd and handleRequest answers (200, or 421 if wrangler dev keeps the connection host)",
+      (first.status === 200 && /signed out/i.test(body)) ||
+        first.status === 421,
+      { status: first.status },
+    );
+    check(
+      "production entry: the response carries the security headers",
+      first.headers.get("x-content-type-options") === "nosniff" &&
+        first.headers.get("x-frame-options") === "DENY" &&
+        first.headers
+          .get("content-security-policy")
+          ?.includes("default-src 'self'") === true,
+    );
+    if (first.status === 200) {
+      const login = await b.request("/auth/login?returnTo=%2Fproviders", {
+        headers: hostHeaders,
+      });
+      check(
+        "production entry: /auth/login redirects to the tenant-pinned Entra authorize endpoint",
+        login.status === 302 &&
+          (login.headers.get("location") ?? "").startsWith(
+            `https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/authorize?`,
+          ),
+        login.status,
+      );
+      const page = await b.request("/providers", {
+        headers: hostHeaders,
+        cookies: false,
+      });
+      check(
+        "production entry: an anonymous page load redirects to sign-in",
+        page.status === 302 &&
+          (page.headers.get("location") ?? "").includes(
+            "/auth/login?returnTo=%2Fproviders",
+          ),
+        page.headers.get("location"),
+      );
+      const api = await b.request("/_dashboard/sites", {
+        kind: "xhr",
+        headers: hostHeaders,
+        cookies: false,
+      });
+      check(
+        "production entry: an anonymous fetch is a 401 JSON",
+        api.status === 401,
+        api.status,
+      );
+      const asset = await b.request("/assets/app.css", {
+        kind: "xhr",
+        headers: hostHeaders,
+        cookies: false,
+      });
+      check(
+        "production entry: assets need a session",
+        asset.status === 401,
+        asset.status,
+      );
+      const reserved = await b.request("/authorize", {
+        kind: "xhr",
+        headers: hostHeaders,
+        cookies: false,
+      });
+      check(
+        "production entry: reserved protocol routes are 404 until composed",
+        reserved.status === 404,
+        reserved.status,
+      );
+    } else {
+      note(
+        "the Host guard rejected the loopback connection host; Worker-side routes are covered by phase 1 (request rewrite) instead",
+      );
+    }
+    const errors = wrangler.lines.filter((line) =>
+      /\b(ERROR|Uncaught|TypeError|Illegal invocation|not exported|No such module)\b/.test(
+        line,
+      ),
+    );
+    check(
+      "production entry: wrangler's output contains no ERROR / Uncaught / TypeError / missing-export lines",
+      errors.length === 0,
+      errors.slice(0, 3),
+    );
+  } finally {
+    const stopped = await stopWrangler(wrangler);
+    if (!KEEP) rmSync(scratch, { recursive: true, force: true });
+    check(
+      "production entry: the wrangler process group is gone",
+      stopped.gone,
+      stopped,
+    );
+  }
+}
+
 try {
   await run();
+  await runRealEntry();
 } catch (error) {
   check(
     "the smoke run completed without an exception",
