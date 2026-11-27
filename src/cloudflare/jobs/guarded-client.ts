@@ -174,7 +174,11 @@ export function guardCleanupClient(
     getSite: (id) => client.getSite(id),
     listEnvironments: (id) => client.listEnvironments(id),
     read: (request) => client.read(request),
-    action: (request) => client.action(request),
+    // A cleanup removes this run's own temporary artefact through
+    // `cleanupSetupLeftovers` and nothing else: it can read, but it has no way
+    // to send any other provider action.
+    action: () =>
+      Promise.reject(new CliError("provider_unsupported", NOT_CLEANABLE)),
     operationStatus: (id) => client.operationStatus(id),
     ...(inspect === undefined ? {} : { inspectNovamira: inspect }),
     ...(cleanup === undefined
