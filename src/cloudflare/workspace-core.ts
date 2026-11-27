@@ -54,6 +54,7 @@ import { MIGRATIONS } from "./do/migrations/index.js";
 import { runMigrations, type Migration, type SqlStore } from "./do/sql.js";
 import { createCoreStores, type CoreStores } from "./do/stores/core-stores.js";
 import type { ActorIdentity } from "./do/stores/core-types.js";
+import { currentJobActor } from "./jobs/actor-context.js";
 import {
   createRuntimeStores,
   type RuntimeStores,
@@ -122,8 +123,17 @@ export interface WorkspaceEngine {
   runAlarm(): Promise<void>;
   /** The earliest time the engine needs the alarm, or `null`. */
   nextWakeAt(): number | null;
-  /** Called once at boot, after `jobs.interruptOrphans()`: engine-side orphan handling. */
-  interruptOrphans(): void;
+  /**
+   * Called once at boot, BEFORE the shell's own `jobs.interruptOrphans()`: the
+   * engine interrupts (and audits, `job.interrupted`) the running jobs a dead
+   * instance left behind. Returns the ids it interrupted.
+   */
+  interruptOrphans(): readonly string[] | undefined;
+  /**
+   * The kill switch's job step: abort every job THIS instance is running for
+   * `principalKey`. Optional so an engine that runs nothing needs no stub.
+   */
+  cancelJobsFor?(principalKey: string): readonly string[];
   /** The engine's operations surface; opaque to the shell. */
   readonly operations: unknown;
 }
@@ -143,8 +153,19 @@ export interface WorkspaceServiceDeps {
   readonly now: Clock;
   readonly random: RandomBytes;
   readonly log: LogSink;
+  /** The Worker's bindings (non-secret settings such as `SOURCE_URL` are read from it). */
+  readonly env: object;
   /** Ask for the alarm to run as soon as possible (after enqueueing a job). */
   readonly wake: () => Promise<void>;
+  /** Keep work alive after a response ends (`ctx.waitUntil`); never throws. */
+  readonly waitUntil: (work: Promise<unknown>) => void;
+  /**
+   * The actor of the request being served in this async chain (`undefined` in
+   * an alarm). The core stores' actor getter reads the same context.
+   */
+  readonly currentActor: () => Actor | undefined;
+  /** Run `run` with `actor` as the request actor (what `dashboard.handle` and `mcp.handle` run under). */
+  readonly runAs: <T>(actor: Actor, run: () => Promise<T>) => Promise<T>;
 }
 
 export type CreateServices = (deps: WorkspaceServiceDeps) => WorkspaceServices;
@@ -185,6 +206,8 @@ export interface WorkspaceCoreDeps {
   readonly random?: RandomBytes;
   readonly log?: LogSink;
   readonly createServices?: CreateServices;
+  /** `ctx.waitUntil` of the Durable Object. Defaults to dropping the work (tests). */
+  readonly waitUntil?: (work: Promise<unknown>) => void;
   readonly migrations?: readonly Migration[];
   /** Identifies this instance's job claims; random per instance by default. */
   readonly ownerToken?: string;
@@ -361,7 +384,7 @@ class WorkspaceCore implements WorkspaceHandle {
   readonly #now: Clock;
   readonly #log: LogSink;
   /** The request's verified principal, read by the core stores for attribution. */
-  readonly #actors: AsyncLocalStorage<ActorIdentity>;
+  readonly #actors: AsyncLocalStorage<Actor>;
   readonly #services: WorkspaceServices;
   readonly #touched = new Map<string, number>();
   #alarmRunning = false;
@@ -377,7 +400,7 @@ class WorkspaceCore implements WorkspaceHandle {
     readonly runtime: RuntimeStores;
     readonly now: Clock;
     readonly log: LogSink;
-    readonly actors: AsyncLocalStorage<ActorIdentity>;
+    readonly actors: AsyncLocalStorage<Actor>;
     readonly services: WorkspaceServices;
   }) {
     this.#storage = parts.storage;
@@ -413,12 +436,23 @@ class WorkspaceCore implements WorkspaceHandle {
     const keyRing = await loadKeyRing(deps.env, deps.subtle);
     runMigrations(sql, deps.migrations ?? MIGRATIONS, now);
 
-    const actors = new AsyncLocalStorage<ActorIdentity>();
+    // ONE request-actor context. The core stores' actor getter, the MCP
+    // handler's `runAs` and `deps.currentActor()` all read it. An alarm has no
+    // request, so a job's own actor (`withJobActor`) takes precedence, which is
+    // what lets the history journal attribute an alarm-run job to its starter.
+    const actors = new AsyncLocalStorage<Actor>();
+    const identityOf = (actor: Actor | undefined): ActorIdentity | undefined =>
+      actor === undefined
+        ? undefined
+        : {
+            oid: actor.oid,
+            ...(actor.upn === undefined ? {} : { upn: actor.upn }),
+          };
     const core = createCoreStores({
       sql,
       keyRing,
       workspaceId,
-      actor: () => actors.getStore(),
+      actor: () => identityOf(currentJobActor() ?? actors.getStore()),
       now,
       random,
       ...(deps.subtle === undefined ? {} : { subtle: deps.subtle }),
@@ -445,7 +479,11 @@ class WorkspaceCore implements WorkspaceHandle {
       now,
       random,
       log,
+      env: deps.env,
       wake: () => waker.wake(),
+      waitUntil: deps.waitUntil ?? (() => undefined),
+      currentActor: () => actors.getStore(),
+      runAs: (actor, run) => actors.run(actor, run),
     });
     const instance = new WorkspaceCore({
       storage: deps.storage,
@@ -458,8 +496,7 @@ class WorkspaceCore implements WorkspaceHandle {
       services,
     });
     waker.wake = () => instance.wake();
-    runtime.jobs.interruptOrphans();
-    services.engine.interruptOrphans();
+    instance.recoverOrphans();
     await instance.ensureAlarm();
     return instance;
   }
@@ -550,11 +587,35 @@ class WorkspaceCore implements WorkspaceHandle {
   }
 
   #withActor<T>(actor: Actor, run: () => Promise<T>): Promise<T> {
-    const identity: ActorIdentity = {
-      oid: actor.oid,
-      ...(actor.upn === undefined ? {} : { upn: actor.upn }),
-    };
-    return this.#actors.run(identity, run);
+    return this.#actors.run(actor, run);
+  }
+
+  /**
+   * Boot-time recovery of the jobs a dead predecessor left `running`. The
+   * ENGINE goes first: it interrupts them and writes one `job.interrupted`
+   * audit row each. The shell's own pass afterwards only catches what an
+   * engine that runs nothing (the default services) left, so nothing is
+   * interrupted without a trace.
+   */
+  recoverOrphans(): void {
+    let handled: readonly string[] = [];
+    try {
+      handled = this.#services.engine.interruptOrphans() ?? [];
+    } catch (error) {
+      emit(this.#log, {
+        event: "workspace.engine_orphans_failed",
+        errorName: errorName(error),
+      });
+    }
+    for (const id of this.#runtime.jobs.interruptOrphans()) {
+      this.#audit("system", "job.interrupted", id);
+    }
+    if (handled.length > 0) {
+      emit(this.#log, {
+        event: "workspace.orphans_interrupted",
+        count: handled.length,
+      });
+    }
   }
 
   #grantActive(grantId: string, principalKey: string): boolean {
@@ -931,15 +992,34 @@ class WorkspaceCore implements WorkspaceHandle {
         new TypeError("killPrincipal needs a canonical tid:oid principal key."),
       );
     }
+    // Disable first (sessions, grants and mutating MCP tools are cut the
+    // instant this returns), then abort the jobs this instance is running for
+    // the principal: each runner settles its own job (`failed` when nothing was
+    // sent, `needs_verification` once anything was). Nothing is re-sent.
     const report = this.#runtime.maintenance.killPrincipal(key, {
       by: input.by,
       ...(input.reason === undefined ? {} : { reason: input.reason }),
     });
+    let cancelled: readonly string[] = [];
+    try {
+      cancelled = this.#services.engine.cancelJobsFor?.(key) ?? [];
+    } catch (error) {
+      emit(this.#log, {
+        event: "workspace.cancel_jobs_failed",
+        errorName: errorName(error),
+      });
+    }
+    if (cancelled.length > 0) {
+      this.#audit(input.by, "principal.jobs_cancelled", key, {
+        jobs: cancelled.length,
+      });
+    }
     return Promise.resolve({
       principalKey: key,
       sessionsRevoked: report.sessionsRevoked,
       confirmationsDeleted: report.confirmationsDeleted,
       queuedJobsFailed: report.queuedJobsFailed.length,
+      runningJobsCancelled: cancelled.length,
       grantIds: report.grantIds,
     });
   }

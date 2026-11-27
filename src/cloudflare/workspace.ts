@@ -22,10 +22,10 @@ import { DurableObject } from "cloudflare:workers";
 
 import { fromDurableObjectStorage } from "./do/sql.js";
 import type { Env } from "./env.js";
+import { createWorkspaceServices } from "./services.js";
 import { logToRuntime } from "./worker/log.js";
 import {
   bootWorkspace,
-  defaultCreateServices,
   type WorkspaceHandle,
   type WorkspaceServiceDeps,
   type WorkspaceServices,
@@ -41,8 +41,13 @@ import type { Actor } from "./actor.js";
 
 /**
  * Where the dashboard application, the MCP handler and the job engine are
- * plugged in. Override it in a subclass (`class X extends Workspace`) to
- * compose the real services; the default answers 503 and runs nothing.
+ * plugged in. The production class composes the real services
+ * (`createWorkspaceServices`, `services.ts`); a test subclasses the Workspace
+ * and overrides this method, either with fakes or with
+ * `createWorkspaceServices(deps, { baseFetch })` to fake only the platform edge.
+ * It is keyed by a symbol so it can never be called over RPC, and it must not
+ * be re-exported from the Worker's main module (workerd refuses any non-class,
+ * non-function export).
  */
 export const CREATE_SERVICES: unique symbol = Symbol(
   "novamira.hq.createServices",
@@ -63,13 +68,18 @@ export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
         },
         env,
         log: logToRuntime,
+        waitUntil: (work) => {
+          // Keep-alive only: a rejection is the work's own business (it has
+          // settled its job or its stream already).
+          ctx.waitUntil(work.catch(() => undefined));
+        },
         createServices: (deps) => this[CREATE_SERVICES](deps),
       });
     });
   }
 
   [CREATE_SERVICES](deps: WorkspaceServiceDeps): WorkspaceServices {
-    return defaultCreateServices(deps);
+    return createWorkspaceServices(deps);
   }
 
   #core(): WorkspaceHandle {

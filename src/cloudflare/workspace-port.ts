@@ -103,6 +103,11 @@ export interface KillPrincipalReport {
   readonly sessionsRevoked: number;
   readonly confirmationsDeleted: number;
   readonly queuedJobsFailed: number;
+  /**
+   * Running jobs of this principal whose runner was told to stop (the engine's
+   * `cancelJobsFor`); each settles itself, nothing is re-sent.
+   */
+  readonly runningJobsCancelled?: number;
   /** The caller revokes each of these in the OAuth library, then calls `removeGrant`. */
   readonly grantIds: readonly string[];
 }

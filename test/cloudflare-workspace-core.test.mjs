@@ -834,6 +834,7 @@ test("killPrincipal reports counts, validates the key and writes one audit row",
     sessionsRevoked: 1,
     confirmationsDeleted: 0,
     queuedJobsFailed: 0,
+    runningJobsCancelled: 0,
     grantIds: ["g1"],
   });
   const audit = rows(

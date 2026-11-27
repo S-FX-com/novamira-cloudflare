@@ -86,6 +86,9 @@ export function fakeApp() {
       interruptOrphans() {
         this.orphanCalls += 1;
       },
+      /** What `cancelJobsFor` saw: the key and whether the principal was already disabled. */
+      cancelCalls: [],
+      cancelResult: [],
       operations: { fake: true },
     },
     serviceDeps: undefined,
@@ -126,6 +129,15 @@ export function fakeApp() {
         },
         interruptOrphans: () => {
           app.engine.orphanCalls += 1;
+        },
+        cancelJobsFor: (principalKey) => {
+          const principal =
+            app.serviceDeps?.runtime.principals.get(principalKey);
+          app.engine.cancelCalls.push({
+            principalKey,
+            disabledAlready: principal?.disabledAt != null,
+          });
+          return [...app.engine.cancelResult];
         },
         operations: app.engine.operations,
       },
