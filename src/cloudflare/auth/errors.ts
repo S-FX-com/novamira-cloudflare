@@ -41,6 +41,8 @@ export type AuthDeniedCode =
   | "idp_unavailable"
   /** A state-changing request lacked a valid CSRF token. */
   | "csrf_invalid"
+  /** The Entra account is valid, but an administrator disabled it in HQ. */
+  | "principal_disabled"
   /** Anything unexpected; the page says nothing specific. */
   | "internal_error";
 
@@ -104,6 +106,7 @@ export type AuthDeniedReason =
   // Other.
   | "csrf_missing"
   | "csrf_mismatch"
+  | "principal_disabled"
   | "internal";
 
 /**

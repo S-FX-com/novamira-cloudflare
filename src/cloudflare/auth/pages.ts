@@ -94,6 +94,12 @@ const PAGES: Readonly<Record<AuthDeniedCode, PageText>> = {
     body: "Reload the page and try again.",
     action: { href: "/", label: "Back to Novamira HQ" },
   },
+  principal_disabled: {
+    status: 403,
+    heading: "Access has been disabled",
+    body: "An administrator has disabled your access to Novamira HQ. Ask an administrator to re-enable it, then sign in again.",
+    action: null,
+  },
   internal_error: {
     status: 500,
     heading: "Something went wrong",
@@ -165,6 +171,26 @@ function htmlResponse(
 export interface PageOptions {
   /** `Set-Cookie` values to attach (the login cookie is cleared on every exit). */
   readonly setCookies?: readonly string[];
+}
+
+/**
+ * A static page with the same chrome, headers and no-store policy as the
+ * sign-in pages, for the Worker's own failures (a broken configuration, an
+ * unexpected error). Every argument must be a constant or a value the Worker
+ * itself generated (a correlation id); it is HTML-escaped regardless.
+ */
+export function plainPage(
+  status: number,
+  title: string,
+  heading: string,
+  body: string,
+  options: PageOptions & { readonly action?: PageText["action"] } = {},
+): Response {
+  return htmlResponse(
+    status,
+    document(title, heading, body, options.action ?? null),
+    options.setCookies ?? [],
+  );
 }
 
 /**

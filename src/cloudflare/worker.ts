@@ -1,19 +1,54 @@
 // SPDX-FileCopyrightText: 2026 Ovation S.r.l. <dev@novamira.ai>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-/** Placeholder entry; replaced by the real Worker during assembly. */
-import { DurableObject } from "cloudflare:workers";
+/**
+ * The Worker entry (DESIGN §2): the stateless request pipeline in front of the
+ * one Workspace Durable Object.
+ *
+ * With `workspace.ts`, the only module that imports `cloudflare:workers`; it is
+ * composition only. The pipeline itself (`worker/pipeline.ts`) and the asset
+ * server (`assets.ts`) are plain modules that run under `node --test`.
+ *
+ * {@link handleRequest} is the pipeline as a plain
+ * `async (request, env, ctx)` function. The MCP composition wraps it as the OAuth
+ * provider's `defaultHandler` and supplies the reserved protocol routes through
+ * the pipeline's `protocol` option: the one place those are added.
+ */
 
 import type { Env } from "./env.js";
+import { logToRuntime } from "./worker/log.js";
+import { createWorkerHandler, type WorkspaceStub } from "./worker/pipeline.js";
+import { WORKSPACE_ID } from "./worker/workspace-id.js";
 
-export class Workspace extends DurableObject<Env> {
-  override fetch(): Response {
-    return new Response("not implemented", { status: 501 });
-  }
+export { CREATE_SERVICES, Workspace } from "./workspace.js";
+
+/**
+ * The one workspace's stub. `WORKSPACE` is typed without the class (the hand
+ * written `Env` cannot import it), so the stub is narrowed here, once, to the
+ * RPC surface of `workspace-port.ts`.
+ */
+function workspaceStub(env: Env): WorkspaceStub {
+  const namespace = env.WORKSPACE;
+  return namespace.get(
+    namespace.idFromName(WORKSPACE_ID),
+  ) as unknown as WorkspaceStub;
+}
+
+// Module scope: the configuration and the JWKS cache live as long as the isolate.
+const handler = createWorkerHandler<Env>({
+  workspace: workspaceStub,
+  assets: (env) => env.ASSETS,
+  log: logToRuntime,
+});
+
+export function handleRequest(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext,
+): Promise<Response> {
+  return handler(request, env, ctx);
 }
 
 export default {
-  fetch(): Response {
-    return new Response("not implemented", { status: 501 });
-  },
-};
+  fetch: handleRequest,
+} satisfies ExportedHandler<Env>;
