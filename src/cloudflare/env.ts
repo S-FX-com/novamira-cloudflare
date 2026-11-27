@@ -26,6 +26,21 @@ export interface Env {
   readonly ENTRA_REQUIRED_ROLES?: string;
   readonly ADMIN_OIDS?: string;
   readonly SOURCE_URL?: string;
+  /**
+   * Extra exact origins (comma or space separated) accepted in the `Origin`
+   * header of `/mcp`, for example a browser-based MCP client such as
+   * `http://localhost:6274`. The public origin is always accepted; a request
+   * without an `Origin` (every non-browser client) is accepted. Optional.
+   */
+  readonly MCP_ALLOWED_ORIGINS?: string;
+  /**
+   * Restrict OAuth client-ID-metadata-document clients to these host names
+   * (comma or space separated, exact, lower-case, for example
+   * `claude.ai, chatgpt.com`). Empty or unset allows any public https host,
+   * which is what lets a new MCP client work without a deploy; set it to close
+   * the anonymous metadata fetch to a known client list. Optional.
+   */
+  readonly MCP_TRUSTED_CLIENT_HOSTS?: string;
 
   // Secrets (wrangler secrets; never in `vars`, never in process.env).
   readonly ENTRA_CLIENT_SECRET: string;
