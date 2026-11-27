@@ -26,7 +26,7 @@ export function renderHostingTools(view: HostingToolsView): Html {
   const report =
     view.result === undefined ? "" : JSON.stringify(view.result, null, 2);
   return html`<section class="page flow-page hosting-tools"><header class="page-head"><div><h1>Hosting tools</h1><p>${view.target.profile} · ${view.target.site}</p><p class="field-help">Environment: ${view.target.env}</p></div><a class="button secondary"${hrefAttr(url("/sites"))}>Back to Sites</a></header>
-    <p>Choose what to load. Reports are fetched on demand, not monitored continuously. Provider activity is separate from local HQ Activity.</p>
+    <p>Choose what to load. Reports are fetched on demand, not monitored continuously. Provider activity is separate from Novamira HQ's own history.</p>
     ${view.error ? renderNotice({ level: "danger", message: view.error }) : false}
     ${options.length === 0 ? html`<p>No supported hosting tools are available for this account.</p>` : false}
     <div class="hosting-tools-sections">${sections.map(

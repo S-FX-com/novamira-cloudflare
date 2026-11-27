@@ -782,7 +782,7 @@ test("23: ds.on cannot bind submit, and refuses an unknown event or modifier", (
 test("24: every @post and @get carries the token header and a filterSignals scope", async () => {
   const built = [
     post(url("/_dashboard/providers/save"), { include: ["providerForm"] }),
-    post(url("/_dashboard/connect"), { include: [] }),
+    post(url("/_dashboard/setup/start"), { include: ["setup"] }),
     get(url("/_dashboard/sites", { include_envs: true }), {
       include: ["sites"],
     }),

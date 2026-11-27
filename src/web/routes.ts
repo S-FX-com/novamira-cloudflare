@@ -282,7 +282,7 @@ function pageExtras(
         ...(id && !job
           ? {
               error:
-                "This job is no longer available in this session. Check Activity and the hosting provider before retrying.",
+                "This job is no longer available. Check Hosting history and the hosting provider before retrying.",
             }
           : {}),
         jobs: context.restore?.list() ?? [],

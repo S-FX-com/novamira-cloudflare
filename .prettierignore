@@ -7,3 +7,4 @@ legal/licenses
 src/web/static
 worker-configuration.d.ts
 .wrangler/
+wrangler.jsonc

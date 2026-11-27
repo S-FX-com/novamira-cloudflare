@@ -3,7 +3,7 @@
 
 /**
  * Contract test for `src/provisioning/` — the provisioning service's own units,
- * with no commander, no `Renderer`, no `CommandIo` and no provider client
+ * with no command framework, no `Renderer`, no `CommandIo` and no provider client
  * anywhere in this file. That is the point: Phase 6's dashboard calls the same
  * modules directly, so anything that needs the CLI to be exercised would be in
  * the wrong layer.
