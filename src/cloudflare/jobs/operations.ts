@@ -38,9 +38,11 @@ import { prepareBackupRestore } from "../../hosting/backup-restore.js";
 import { applyHqCapabilityPolicy } from "../../hosting/capabilities.js";
 import { asRecord } from "../../json.js";
 import { normalizeSiteUrl } from "../../provisioning/site-url.js";
+import { MANUAL_CLEANUP_RETRY_MS } from "../../hosting/setup-run.js";
 import { redactText } from "../../output/redact.js";
 import { actorKey, type Actor } from "../actor.js";
 import type { Job, JobKind } from "../do/stores/jobs.js";
+import type { Obligation } from "../do/stores/ledger.js";
 import type {
   HostingOperations,
   JobEventView,
@@ -121,6 +123,36 @@ export interface RestoreDisplay {
 export interface JobDetail extends JobView {
   readonly meta: unknown;
   readonly operationId: string | null;
+  /**
+   * Temporary files of this job that are not yet confirmed removed (a setup's
+   * cleanup obligations). Empty once everything is verified gone or resolved.
+   */
+  readonly cleanup: readonly CleanupObligationView[];
+}
+
+/** One open cleanup obligation as the job page shows it. No secret, ever. */
+export interface CleanupObligationView {
+  /** The id the operator action takes. */
+  readonly id: string;
+  /** `hostinger-helper`, `cpanel-installer` or `whm-session`. */
+  readonly kind: string;
+  readonly provider: string;
+  readonly createdAt: number;
+  readonly attempts: number;
+  readonly lastAttemptAt: number | null;
+  /** Redacted, at most 500 characters. */
+  readonly lastError: string | null;
+  /** HQ cannot finish this one by itself; the operator confirms it by hand. */
+  readonly manual: boolean;
+}
+
+/** What an operator's resolution of a cleanup obligation answers. */
+export interface CleanupResolution {
+  readonly obligationId: string;
+  readonly jobId: string | null;
+  readonly kind: string;
+  /** Obligations of the same job that are still open. */
+  readonly remaining: number;
 }
 
 /**
@@ -165,6 +197,19 @@ export interface DashboardHostingOperations extends HostingOperations {
     actor: Actor,
     input?: JobListInput,
   ): Promise<readonly JobDetail[]>;
+  /**
+   * An operator confirms that a temporary setup artefact HQ could not remove by
+   * itself (`cleanup.manual_required`) is gone, by hand. Dashboard only, a
+   * note is required, nothing happens on the provider: the obligation is ended
+   * and the decision is audited with the actor and the (redacted) note.
+   * Unknown, already ended, or still-running-job obligations and any
+   * non-dashboard caller are refused.
+   */
+  resolveCleanupObligation(
+    actor: Actor,
+    obligationId: string,
+    input: { readonly note: string },
+  ): Promise<CleanupResolution>;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -238,11 +283,32 @@ function toView(job: Job, events: readonly JobEventView[]): JobView {
   };
 }
 
-function toDetail(job: Job, events: readonly JobEventView[]): JobDetail {
+function toObligationView(obligation: Obligation): CleanupObligationView {
+  return {
+    id: obligation.id,
+    kind: obligation.kind,
+    provider: obligation.provider,
+    createdAt: obligation.createdAt,
+    attempts: obligation.attempts,
+    lastAttemptAt: obligation.lastAttemptAt,
+    lastError: obligation.lastError,
+    // A removal HQ cannot do is put off by a day; an ordinary retry never is.
+    manual:
+      obligation.lastAttemptAt !== null &&
+      obligation.dueAt - obligation.lastAttemptAt >= MANUAL_CLEANUP_RETRY_MS,
+  };
+}
+
+function toDetail(
+  job: Job,
+  events: readonly JobEventView[],
+  cleanup: readonly Obligation[],
+): JobDetail {
   return {
     ...toView(job, events),
     meta: job.meta,
     operationId: job.operationId,
+    cleanup: cleanup.map(toObligationView),
   };
 }
 
@@ -256,7 +322,8 @@ export function createHostingOperations(
   dependencies: OperationsDependencies,
 ): DashboardHostingOperations {
   const { config, hosting, stores, wake, now } = dependencies;
-  const { confirmations, jobs, principals, grants, audit, history } = stores;
+  const { confirmations, jobs, principals, grants, audit, history, ledger } =
+    stores;
 
   const record = (
     actor: Actor | "system",
@@ -867,6 +934,97 @@ export function createHostingOperations(
     );
   }
 
+  /* ---- operator: a cleanup HQ cannot finish by itself ---------------------- */
+
+  const OBLIGATION_ID = /^[0-9a-f]{32}$/u;
+
+  function resolveCleanupObligation(
+    actor: Actor,
+    obligationId: string,
+    input: { readonly note: string },
+  ): Promise<CleanupResolution> {
+    // Dashboard only, and an unknown id is the same "Not found" as everything
+    // else: nothing here tells a caller which ids exist.
+    if (actor.channel !== "dashboard")
+      return Promise.reject(new CliError("not_found", "Not found."));
+    // Runtime check: a JSON body can carry anything, whatever the type says.
+    const rawNote: unknown = input.note;
+    const note = redactText(
+      typeof rawNote === "string" ? rawNote.trim() : "",
+    ).slice(0, NOTE_LIMIT);
+    if (note === "")
+      return Promise.reject(
+        new CliError(
+          "usage_error",
+          "Say what you checked before marking the cleanup resolved.",
+        ),
+      );
+    const refuse = (reason: string, subject: string): CliError => {
+      record(actor, "cleanup.resolve", subject, { outcome: "refused", reason });
+      return new CliError("not_found", "Not found.");
+    };
+    // No `await` from here on: the read, the decision and the removal of the
+    // obligation happen in one turn of the Durable Object, so two operators
+    // cannot both end the same obligation.
+    const obligation = OBLIGATION_ID.test(obligationId)
+      ? ledger.get(obligationId)
+      : undefined;
+    if (obligation === undefined)
+      return Promise.reject(refuse("unknown", "cleanup"));
+    const owner =
+      obligation.jobId === null ? undefined : jobs.get(obligation.jobId);
+    if (owner?.status === "running")
+      return Promise.reject(
+        new CliError(
+          "conflict",
+          "This setup is still running; it removes its own temporary files. Try again when it has ended.",
+        ),
+      );
+    // The decision is on record BEFORE the obligation goes away; if it cannot
+    // be recorded nothing changes.
+    try {
+      audit.append({
+        actor,
+        kind: "cleanup.resolve",
+        subject: obligation.profile,
+        detail: {
+          outcome: "resolved",
+          obligation: obligation.id,
+          kind: obligation.kind,
+          provider: obligation.provider,
+          job: obligation.jobId,
+          attempts: obligation.attempts,
+          lastError: obligation.lastError,
+          note,
+        },
+      });
+    } catch {
+      return Promise.reject(
+        new CliError(
+          "internal_error",
+          "The decision could not be recorded in the audit trail, so nothing was changed.",
+        ),
+      );
+    }
+    if (!ledger.clear(obligation.id))
+      return Promise.reject(refuse("already_resolved", obligation.profile));
+    let remaining = 0;
+    if (obligation.jobId !== null) {
+      remaining = ledger.listForJob(obligation.jobId).length;
+      jobs.appendEvent(
+        obligation.jobId,
+        "warn",
+        `Cleanup of the temporary ${obligation.kind} marked resolved by ${labelOf(actor)} without a check by HQ. Note: ${note}`,
+      );
+    }
+    return Promise.resolve({
+      obligationId: obligation.id,
+      jobId: obligation.jobId,
+      kind: obligation.kind,
+      remaining,
+    });
+  }
+
   return {
     planPush,
     applyPush,
@@ -886,7 +1044,9 @@ export function createHostingOperations(
     getJobDetail(actor, jobId, options) {
       const job = jobs.get(jobId);
       return Promise.resolve(
-        job === undefined ? undefined : toDetail(job, eventsOf(job, options)),
+        job === undefined
+          ? undefined
+          : toDetail(job, eventsOf(job, options), ledger.listForJob(job.id)),
       );
     },
 
@@ -910,11 +1070,12 @@ export function createHostingOperations(
             ...(input.profile === undefined ? {} : { profile: input.profile }),
             ...(input.limit === undefined ? {} : { limit: input.limit }),
           })
-          .map((job) => toDetail(job, [])),
+          .map((job) => toDetail(job, [], ledger.listForJob(job.id))),
       );
     },
 
     resolveNeedsVerification,
+    resolveCleanupObligation,
 
     latestJobForTarget(actor, kind, profile, targetEnvId) {
       const job = jobs

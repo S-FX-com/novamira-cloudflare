@@ -160,7 +160,9 @@ function isPlacement(value: unknown): value is Placement {
   return value === true || value === false || value === "unknown";
 }
 
-function readTemporary(value: unknown): TemporaryReport | undefined {
+export function parseTemporaryReport(
+  value: unknown,
+): TemporaryReport | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return undefined;
   const report: Partial<Record<TemporaryKind, TemporaryEvidence>> = {};
@@ -189,7 +191,7 @@ export function placementOf(error: unknown): Placement | undefined {
 /** The per-artefact evidence an adapter stamped on `error`, if any. */
 export function temporaryOf(error: unknown): TemporaryReport | undefined {
   if (error instanceof CliError) {
-    const report = readTemporary(error.details?.temporary);
+    const report = parseTemporaryReport(error.details?.temporary);
     if (report !== undefined) return report;
   }
   if (typeof error === "object" && error !== null)

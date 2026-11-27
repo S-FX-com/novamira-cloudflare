@@ -78,9 +78,7 @@ export async function provisionProviderApi(
     ...(cpanel && request.temporaryInstaller === true
       ? { allowTemporaryInstaller: true }
       : {}),
-    ...(dependencies.runId === undefined
-      ? {}
-      : { runId: dependencies.runId }),
+    ...(dependencies.runId === undefined ? {} : { runId: dependencies.runId }),
     ...(dependencies.signal === undefined
       ? {}
       : { signal: dependencies.signal }),
