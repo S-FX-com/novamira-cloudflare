@@ -558,6 +558,24 @@ test("a correctly signed but malformed actor is invalid_actor (verified before p
   );
 });
 
+test("a blank, null or non-string display name is dropped, not fatal", async () => {
+  for (const display of [
+    { upn: null, name: null },
+    { upn: "", name: "   " },
+    { upn: 5, name: {} },
+    {},
+  ]) {
+    const { upn, name, ...bare } = mcpActor;
+    void upn;
+    void name;
+    const record = await actorHeaders({ ...bare, ...display }, NOW, key);
+    const result = await verifyActorHeaders(asHeaders(record), key, NOW);
+    assert.equal(result.ok, true);
+    assert.equal(result.actor.upn, undefined);
+    assert.equal(result.actor.name, undefined);
+  }
+});
+
 test("malformed actors are never signed", async () => {
   for (const actor of [
     { channel: "session" },

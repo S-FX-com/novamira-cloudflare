@@ -242,14 +242,13 @@ export function normalizeActor(raw: unknown): Actor | null {
   }
   const input = raw as Record<string, unknown>;
   const channel = input.channel;
-  const upn = input.upn === undefined ? undefined : cleanDisplay(input.upn);
-  const name = input.name === undefined ? undefined : cleanDisplay(input.name);
-  if (upn === null || name === null) {
-    return null;
-  }
+  // Display strings are cosmetic: a missing, blank or odd one is dropped, never
+  // a reason to refuse (or fail to sign) an otherwise valid actor.
+  const upn = cleanDisplay(input.upn);
+  const name = cleanDisplay(input.name);
   const display = {
-    ...(upn === undefined ? {} : { upn }),
-    ...(name === undefined ? {} : { name }),
+    ...(upn === null ? {} : { upn }),
+    ...(name === null ? {} : { name }),
   };
 
   if (channel === "session") {
