@@ -16,12 +16,14 @@ import type { Migration } from "../sql.js";
  * removes it, and the alarm's housekeeping removes the rows whose session the
  * store has already swept.
  *
- * This is migration **4**: the ids are `runMigrations`' contiguous 1..n. Id 3
- * belongs to the jobs package; `workspaceMigrations()` in `workspace-core.ts`
- * keeps the sequence gapless whether or not that package ships a schema.
+ * This is migration **3**: the ids are `runMigrations`' contiguous 1..n. An
+ * earlier draft numbered it 4 and reserved id 3 with a no-op placeholder for a
+ * jobs schema that was never needed. No production database existed yet, so it
+ * was renumbered before the first deploy. **From the first deploy on, an applied
+ * migration is never edited or renumbered.**
  */
 export const worker: Migration = {
-  id: 4,
+  id: 3,
   name: "worker",
   up(sql) {
     sql.exec(`CREATE TABLE session_hints (

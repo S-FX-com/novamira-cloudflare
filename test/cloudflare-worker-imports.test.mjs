@@ -68,7 +68,7 @@ const OWN_SRC = [
   join(SRC, "cloudflare", "workspace.ts"),
   join(SRC, "cloudflare", "workspace-core.ts"),
   join(SRC, "cloudflare", "assets.ts"),
-  join(SRC, "cloudflare", "do", "migrations", "004-worker.ts"),
+  join(SRC, "cloudflare", "do", "migrations", "003-worker.ts"),
   ...files(join(SRC, "cloudflare", "worker"), ".ts"),
   ...files(join(SRC, "cloudflare", "auth"), ".ts"),
   ...files(join(SRC, "cloudflare", "http"), ".ts"),

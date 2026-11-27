@@ -51,7 +51,6 @@ import { isLoginHint } from "./auth/entra.js";
 import { CredentialCryptoError } from "./do/crypto/errors.js";
 import { loadKeyRing, type KeyRing } from "./do/crypto/index.js";
 import { MIGRATIONS } from "./do/migrations/index.js";
-import { worker as workerMigration } from "./do/migrations/004-worker.js";
 import { runMigrations, type Migration, type SqlStore } from "./do/sql.js";
 import { createCoreStores, type CoreStores } from "./do/stores/core-stores.js";
 import type { ActorIdentity } from "./do/stores/core-types.js";
@@ -198,27 +197,6 @@ export interface WorkspaceHandle extends WorkspaceRpc {
   fetch(request: Request): Promise<Response>;
   alarm(): Promise<void>;
   wake(): Promise<void>;
-}
-
-/**
- * The migration list the Workspace runs: the registered ones, plus this
- * package's migration 4, with a no-op placeholder for any id below it that the
- * registry does not define (id 3 belongs to the jobs package and may carry no
- * schema), because `runMigrations` rejects a gap.
- */
-export function workspaceMigrations(
-  base: readonly Migration[] = MIGRATIONS,
-): readonly Migration[] {
-  const list = [...base];
-  if (list.some((migration) => migration.id === workerMigration.id)) {
-    return list;
-  }
-  while (list.length < workerMigration.id - 1) {
-    const id = list.length + 1;
-    list.push({ id, name: `reserved-${String(id)}`, up: () => undefined });
-  }
-  list.push(workerMigration);
-  return list;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -433,7 +411,7 @@ class WorkspaceCore implements WorkspaceHandle {
 
     const config = parseAuthConfig(deps.env);
     const keyRing = await loadKeyRing(deps.env, deps.subtle);
-    runMigrations(sql, deps.migrations ?? workspaceMigrations(), now);
+    runMigrations(sql, deps.migrations ?? MIGRATIONS, now);
 
     const actors = new AsyncLocalStorage<ActorIdentity>();
     const core = createCoreStores({

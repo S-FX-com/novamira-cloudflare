@@ -6,7 +6,7 @@
  * (`node --test test/*.test.mjs` does not pick it up).
  *
  * `createWorld()` wires the REAL pipeline to the REAL Workspace core (real
- * stores over `node:sqlite`, real migrations 1 to 4, the real key ring) through a
+ * stores over `node:sqlite`, real migrations 1 to 3, the real key ring) through a
  * fake namespace stub that structured-clones every RPC argument and result like
  * the platform does, with the mock Entra as the identity provider, a manual clock,
  * a recording alarm slot and a recording fake dashboard/MCP application.
@@ -18,10 +18,7 @@ import { createNodeSqliteStore } from "../dist/cloudflare/do/node-sqlite.js";
 import { createJwksCache } from "../dist/cloudflare/auth/jwt.js";
 import { parseAuthConfig } from "../dist/cloudflare/auth/config.js";
 import { createPipeline } from "../dist/cloudflare/worker/pipeline.js";
-import {
-  bootWorkspace,
-  workspaceMigrations,
-} from "../dist/cloudflare/workspace-core.js";
+import { bootWorkspace } from "../dist/cloudflare/workspace-core.js";
 import {
   PUBLIC_ORIGIN,
   authEnv,

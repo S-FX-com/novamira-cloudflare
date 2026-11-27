@@ -20,11 +20,9 @@ import {
 import { createNodeSqliteStore } from "../dist/cloudflare/do/node-sqlite.js";
 import { core as coreMigration } from "../dist/cloudflare/do/migrations/001-core.js";
 import { runtime as runtimeMigration } from "../dist/cloudflare/do/migrations/002-runtime.js";
-import { worker as workerMigration } from "../dist/cloudflare/do/migrations/004-worker.js";
-import {
-  bootWorkspace,
-  workspaceMigrations,
-} from "../dist/cloudflare/workspace-core.js";
+import { worker as workerMigration } from "../dist/cloudflare/do/migrations/003-worker.js";
+import { MIGRATIONS } from "../dist/cloudflare/do/migrations/index.js";
+import { bootWorkspace } from "../dist/cloudflare/workspace-core.js";
 import {
   PUBLIC_ORIGIN,
   createWorld,
@@ -96,22 +94,17 @@ async function newSession(world, identity = ALICE, extra = {}) {
 /* Boot                                                                        */
 /* -------------------------------------------------------------------------- */
 
-test("boot runs migrations 1 to 4, pins the workspace id and wires the services seam", async () => {
+test("boot runs migrations 1 to 3, pins the workspace id and wires the services seam", async () => {
   const world = await createWorld();
   const applied = rows(
     world,
     "SELECT id, name FROM _sql_schema_migrations ORDER BY id",
   );
-  // Id 3 belongs to the jobs package (a real migration or this package's
-  // placeholder, see the workspaceMigrations test): only its presence is pinned.
-  assert.deepEqual(
-    applied.map((row) => row.id),
-    [1, 2, 3, 4],
-  );
-  assert.deepEqual(
-    applied.filter((row) => row.id !== 3).map((row) => row.name),
-    ["core", "runtime", "worker"],
-  );
+  assert.deepEqual(applied, [
+    { id: 1, name: "core" },
+    { id: 2, name: "runtime" },
+    { id: 3, name: "worker" },
+  ]);
   assert.deepEqual(
     rows(world, "SELECT value FROM meta WHERE key = 'workspace_id'"),
     [{ value: "s-fx" }],
@@ -150,28 +143,23 @@ test("a later master key becomes the current key without disturbing the earlier 
   assert.deepEqual([...world.app.serviceDeps.keyRing.versions], [1, 2]);
 });
 
-test("workspaceMigrations keeps the ids gapless whatever the registry holds", () => {
-  const ids = (list) => list.map((migration) => migration.id);
+test("the registered migrations are exactly core, runtime and worker, gapless from 1 (no placeholder)", () => {
   assert.deepEqual(
-    ids(workspaceMigrations([coreMigration, runtimeMigration])),
-    [1, 2, 3, 4],
+    MIGRATIONS.map((migration) => [migration.id, migration.name]),
+    [
+      [1, "core"],
+      [2, "runtime"],
+      [3, "worker"],
+    ],
   );
-  assert.equal(
-    workspaceMigrations([coreMigration, runtimeMigration])[2].name,
-    "reserved-3",
-  );
-  const jobs = { id: 3, name: "jobs", up: () => undefined };
   assert.deepEqual(
-    workspaceMigrations([coreMigration, runtimeMigration, jobs]).map(
-      (m) => m.name,
-    ),
-    ["core", "runtime", "jobs", "worker"],
+    MIGRATIONS,
+    [coreMigration, runtimeMigration, workerMigration],
+    "the registry is the three modules, in order",
   );
-  const registered = [coreMigration, runtimeMigration, jobs, workerMigration];
-  assert.deepEqual(
-    workspaceMigrations(registered),
-    registered,
-    "already registered upstream: untouched",
+  assert.ok(
+    MIGRATIONS.every((migration) => !/reserved/u.test(migration.name)),
+    "no reserved placeholder remains",
   );
 });
 
@@ -203,7 +191,7 @@ test("booting again over the same database applies nothing and interrupts the de
     "needs_verification",
     "a running job of a dead instance is never replayed",
   );
-  assert.equal(rows(world, "SELECT id FROM _sql_schema_migrations").length, 4);
+  assert.equal(rows(world, "SELECT id FROM _sql_schema_migrations").length, 3);
 });
 
 test("a boot failure answers 503 and refuses every RPC, without echoing a setting or a key", async () => {

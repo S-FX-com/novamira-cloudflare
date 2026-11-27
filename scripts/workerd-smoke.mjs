@@ -32,7 +32,7 @@
  *
  * What it proves (each line printed with what was OBSERVED):
  *
- * - the Durable Object boots and migrates (migrations 1 to 4), pins the
+ * - the Durable Object boots and migrates (migrations 1 to 3), pins the
  *   workspace id and loads the key ring from the real secrets;
  * - anonymous routes behave and never need a session;
  * - a full mock sign-in (login redirect, code exchange from inside workerd,
@@ -991,9 +991,9 @@ async function run() {
     /* ---- Durable Object facts -------------------------------------------- */
     const db = await json(await b.request("/_probe/db", { kind: "xhr" }));
     check(
-      "the Durable Object booted and migrated 1 to 4",
-      JSON.stringify(db.migrations.map((m) => m.id)) === "[1,2,3,4]" &&
-        db.migrations[3].name === "worker",
+      "the Durable Object booted and migrated 1 to 3",
+      JSON.stringify(db.migrations.map((m) => m.id)) === "[1,2,3]" &&
+        db.migrations[2].name === "worker",
       db.migrations,
     );
     check(
