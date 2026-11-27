@@ -486,7 +486,9 @@ function writeProject(dir, { entraUrl, realEntry = false }) {
     },
   };
   delete config.$schema;
-  delete config.kv_namespaces; // OAUTH_KV is not used until the MCP composition
+  // The production entry composes the OAuth provider, which needs OAUTH_KV. An
+  // explicit local id keeps `wrangler dev` from trying to provision one.
+  config.kv_namespaces = [{ binding: "OAUTH_KV", id: "smoke-oauth-kv" }];
   writeFileSync(join(dir, "wrangler.jsonc"), JSON.stringify(config, null, 2));
 
   // Secrets: the three required ones, plus a decoy that `secrets.required` should
@@ -1562,15 +1564,62 @@ async function runRealEntry() {
         asset.status === 401,
         asset.status,
       );
-      const reserved = await b.request("/authorize", {
+      // The OAuth provider is composed in the production entry: the protocol
+      // routes are served by the library, not by the session gate.
+      const discovery = await b.request(
+        "/.well-known/oauth-authorization-server",
+        { kind: "xhr", headers: hostHeaders, cookies: false },
+      );
+      const discoveryBody = await discovery.text();
+      check(
+        "production entry: OAuth authorization-server metadata is served anonymously by the library (token endpoint advertised, no registration endpoint)",
+        discovery.status === 200 &&
+          /"token_endpoint":"[^"]*\/oauth\/token"/.test(discoveryBody) &&
+          !discoveryBody.includes("registration_endpoint"),
+        discovery.status,
+      );
+      const authorize = await b.request("/authorize", {
         kind: "xhr",
         headers: hostHeaders,
         cookies: false,
       });
       check(
-        "production entry: reserved protocol routes are 404 until composed",
-        reserved.status === 404,
-        reserved.status,
+        "production entry: /authorize without parameters is the consent handler's own 400 (not the session gate, not a 404)",
+        authorize.status === 400,
+        authorize.status,
+      );
+      const mcp = await b.request("/mcp", {
+        method: "POST",
+        kind: "xhr",
+        headers: hostHeaders,
+        cookies: false,
+      });
+      check(
+        "production entry: /mcp without a bearer token is 401 with a Bearer challenge",
+        mcp.status === 401 &&
+          /^Bearer/.test(mcp.headers.get("www-authenticate") ?? ""),
+        mcp.status,
+      );
+      const register = await b.request("/oauth/register", {
+        method: "POST",
+        kind: "xhr",
+        headers: hostHeaders,
+        cookies: false,
+      });
+      check(
+        "production entry: dynamic client registration is off (404)",
+        register.status === 404,
+        register.status,
+      );
+      const adminAnonymous = await b.request("/admin", {
+        kind: "xhr",
+        headers: hostHeaders,
+        cookies: false,
+      });
+      check(
+        "production entry: /admin needs a session like every gated path (401)",
+        adminAnonymous.status === 401,
+        adminAnonymous.status,
       );
     } else {
       note(
