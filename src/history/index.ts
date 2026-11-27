@@ -2,213 +2,56 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { randomUUID } from "node:crypto";
-import type { WorkflowKind, WorkflowStatus } from "../operation-context.js";
+import type { WorkflowStatus } from "../operation-context.js";
 import { lstat, open } from "node:fs/promises";
 import { constants } from "node:fs";
 import { atomicWriteFile } from "../config/atomic-write.js";
 import type { VerifiedFileSecurity } from "../config/file-security.js";
-import type { ProfileLockManager } from "../config/lock.js";
 import { historyFilePath, type PlatformPaths } from "../config/paths.js";
-import { isProviderKind, type ProviderKind } from "../config/schema.js";
-import { CliError, ERROR_CODES, type ErrorCode } from "../errors.js";
-import {
-  isActionRequestKind,
-  type ActionRequestKind,
-} from "../hosting/client.js";
+import type { ProviderKind } from "../config/schema.js";
+import { CliError, type ErrorCode } from "../errors.js";
 import { asRecord } from "../json.js";
-import { redactText } from "../output/redact.js";
+import type { HistoryJournal, LockManager } from "../storage/ports.js";
+import {
+  HISTORY_LIMIT,
+  historyStorageError,
+  isEvictable,
+  parseEntry,
+  type HistoryBeginInput,
+  type HistoryEntry,
+  type HistoryStatus,
+} from "./entry.js";
 
-export type HistoryChannel = "cli" | "dashboard" | "mcp";
-export type HistoryStatus =
-  "needs_verification" | "accepted" | "succeeded" | "failed";
-export interface HistoryEntry {
-  readonly pushJobId?: string;
-  readonly pushName?: string;
-  readonly sourceUrl?: string;
-  readonly targetUrl?: string;
-  readonly workflowId?: string;
-  readonly workflowKind?: WorkflowKind;
-  readonly workflowStatus?: WorkflowStatus;
-  readonly workflowErrorCode?: ErrorCode;
-  readonly sourceEnvironmentId?: string;
-  readonly scope?: string;
-  readonly id: string;
-  readonly profile: string;
-  readonly provider: ProviderKind;
-  readonly channel: HistoryChannel;
-  readonly action: ActionRequestKind;
-  readonly siteId?: string;
-  readonly environmentId?: string;
-  readonly operationId?: string;
-  readonly status: HistoryStatus;
-  readonly startedAt: string;
-  readonly updatedAt: string;
-  readonly errorCode?: ErrorCode;
-}
+// The entry model and its pure rules moved to `./entry.ts` so the Workspace
+// Durable Object's SQL journal validates rows with the very same code. They are
+// re-exported here so every existing import path keeps working.
+export {
+  HISTORY_LIMIT,
+  attentionEntries,
+  historyText,
+  needsAttention,
+} from "./entry.js";
+export type {
+  HistoryBeginInput,
+  HistoryChannel,
+  HistoryEntry,
+  HistoryStatus,
+} from "./entry.js";
 
-export const HISTORY_LIMIT = 500;
 const MAX_BYTES = 2 * 1024 * 1024;
 const LOCK_KEY = "__hosting_history__";
-const STRING_KEYS = [
-  "pushJobId",
-  "pushName",
-  "sourceUrl",
-  "targetUrl",
-  "id",
-  "profile",
-  "siteId",
-  "environmentId",
-  "operationId",
-  "workflowId",
-  "sourceEnvironmentId",
-  "scope",
-] as const;
-const KEYS = new Set([
-  ...STRING_KEYS,
-  "provider",
-  "channel",
-  "action",
-  "status",
-  "startedAt",
-  "updatedAt",
-  "errorCode",
-  "workflowKind",
-  "workflowStatus",
-  "workflowErrorCode",
-]);
-
-export function needsAttention(entry: HistoryEntry): boolean {
-  return (
-    entry.workflowStatus !== "succeeded" &&
-    (entry.workflowStatus === "failed" ||
-      entry.status === "failed" ||
-      entry.status === "needs_verification" ||
-      entry.status === "accepted")
-  );
-}
-
-/** Old failed attempts stop alerting after a newer successful equivalent action. */
-export function attentionEntries(
-  entries: readonly HistoryEntry[],
-): readonly HistoryEntry[] {
-  return entries.filter(
-    (entry) =>
-      needsAttention(entry) &&
-      !(
-        (entry.status === "failed" || entry.workflowStatus === "failed") &&
-        entries.some(
-          (newer) =>
-            newer.startedAt > entry.startedAt &&
-            newer.profile === entry.profile &&
-            newer.provider === entry.provider &&
-            newer.action === entry.action &&
-            newer.environmentId === entry.environmentId &&
-            newer.siteId === entry.siteId &&
-            (newer.status === "succeeded" ||
-              newer.workflowStatus === "succeeded"),
-        )
-      ),
-  );
-}
-
-/** Bounded text only; neither request bodies nor provider messages belong here. */
-export function historyText(
-  value: string,
-  secrets: readonly string[] = [],
-): string {
-  return (
-    redactText(value, secrets)
-      // eslint-disable-next-line no-control-regex -- journal strings must not inject terminal controls
-      .replace(/[\u0000-\u001f\u007f]/g, " ")
-      .slice(0, 200)
-  );
-}
-
 function storageError(): CliError {
-  return new CliError(
-    "config_error",
-    "Hosting history is unreadable or unsafe. Check Novamira HQ state storage before continuing.",
-  );
-}
-
-function parseEntry(value: unknown): HistoryEntry {
-  const row = asRecord(value);
-  if (row === undefined) throw storageError();
-  if (Object.keys(row).some((key) => !KEYS.has(key))) throw storageError();
-  for (const key of STRING_KEYS) {
-    const field = row[key];
-    if (field === undefined && key !== "id" && key !== "profile") continue;
-    if (
-      typeof field !== "string" ||
-      field.length === 0 ||
-      field.length > 200 ||
-      historyText(field) !== field
-    )
-      throw storageError();
-  }
-  if (
-    !isProviderKind(row.provider) ||
-    !isActionRequestKind(row.action) ||
-    !(["cli", "dashboard", "mcp"] as readonly unknown[]).includes(
-      row.channel,
-    ) ||
-    !(
-      [
-        "needs_verification",
-        "accepted",
-        "succeeded",
-        "failed",
-      ] as readonly unknown[]
-    ).includes(row.status)
-  )
-    throw storageError();
-  for (const key of ["startedAt", "updatedAt"]) {
-    const field = row[key];
-    if (
-      typeof field !== "string" ||
-      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(field) ||
-      !Number.isFinite(Date.parse(field))
-    )
-      throw storageError();
-  }
-  if (
-    row.errorCode !== undefined &&
-    !(ERROR_CODES as readonly unknown[]).includes(row.errorCode)
-  )
-    throw storageError();
-  if (
-    row.workflowErrorCode !== undefined &&
-    !(ERROR_CODES as readonly unknown[]).includes(row.workflowErrorCode)
-  )
-    throw storageError();
-  if (
-    row.workflowId !== undefined &&
-    (!(["novamira-setup", "backup-restore"] as readonly unknown[]).includes(
-      row.workflowKind,
-    ) ||
-      !(["running", "succeeded", "failed"] as readonly unknown[]).includes(
-        row.workflowStatus,
-      ))
-  )
-    throw storageError();
-  if (
-    row.workflowId === undefined &&
-    (row.workflowKind !== undefined ||
-      row.workflowStatus !== undefined ||
-      row.workflowErrorCode !== undefined)
-  )
-    throw storageError();
-  return row as unknown as HistoryEntry;
+  return historyStorageError();
 }
 
 /** Atomic, private, cross-process serialized storage. Reads never create files. */
-export class HistoryStore {
+export class HistoryStore implements HistoryJournal {
   readonly file: string;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
     paths: Pick<PlatformPaths, "stateDir">,
-    private readonly locks: ProfileLockManager,
+    private readonly locks: LockManager,
     private readonly security: VerifiedFileSecurity,
     private readonly now: () => number = Date.now,
   ) {
@@ -222,26 +65,7 @@ export class HistoryStore {
       .reverse();
   }
 
-  async begin(
-    input: Pick<
-      HistoryEntry,
-      | "profile"
-      | "pushJobId"
-      | "pushName"
-      | "sourceUrl"
-      | "targetUrl"
-      | "provider"
-      | "channel"
-      | "action"
-      | "siteId"
-      | "environmentId"
-      | "sourceEnvironmentId"
-      | "scope"
-      | "workflowId"
-      | "workflowKind"
-      | "workflowStatus"
-    >,
-  ): Promise<string> {
+  async begin(input: HistoryBeginInput): Promise<string> {
     const timestamp = new Date(this.now()).toISOString();
     const row = parseEntry({
       ...input,
@@ -253,12 +77,7 @@ export class HistoryStore {
     await this.change((rows) => {
       const next = [...rows, row];
       while (next.length > HISTORY_LIMIT) {
-        const index = next.findIndex(
-          (entry) =>
-            entry.workflowStatus === "succeeded" ||
-            (entry.workflowStatus !== "running" &&
-              (entry.status === "succeeded" || entry.status === "failed")),
-        );
+        const index = next.findIndex((entry) => isEvictable(entry));
         if (index === -1)
           throw new CliError(
             "conflict",

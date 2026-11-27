@@ -6,25 +6,20 @@ import { link, open, readFile, readdir, stat, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, join } from "node:path";
 import { CliError } from "../errors.js";
+import { CONFIG_LOCK_KEY } from "../storage/lock-keys.js";
+import type { LockManager, LockOptions } from "../storage/ports.js";
 import type { FileSecurity } from "./file-security.js";
 import { secureDirectory } from "./file-security.js";
 
-export interface LockOptions {
-  readonly timeoutMs?: number;
-  readonly staleMs?: number;
-  readonly pollMs?: number;
-}
+// The lock contract and key vocabulary moved to `src/storage/` so the Workspace
+// Durable Object's keyed mutex implements the same port. Re-exported so every
+// existing import path keeps working.
+export { CONFIG_LOCK_KEY };
+export type { LockOptions };
 
 export interface LockManagerHooks {
   readonly beforeRecoveryClaim?: () => Promise<void>;
 }
-
-/**
- * Lock key that serialises whole-config reads and writes (as opposed to the
- * per-hosting-profile keys). `platformPaths().lockFile` resolves to the file
- * this key produces.
- */
-export const CONFIG_LOCK_KEY = "config";
 
 /** Name of the lock directory below a state directory. */
 export const LOCK_DIRECTORY_NAME = "locks";
@@ -68,7 +63,7 @@ function sameIdentity(left: LockIdentity, right: LockIdentity): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-export class ProfileLockManager {
+export class ProfileLockManager implements LockManager {
   private readonly heldKeys = new Set<string>();
 
   constructor(
