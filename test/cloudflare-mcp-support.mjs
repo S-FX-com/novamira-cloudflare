@@ -343,9 +343,18 @@ export async function createHarness(t, options = {}) {
     workspace: () => workspace,
     oauth: oauthHelpers,
     onEvent: (event) => events.push(event),
-    ...(options.rateLimiter === undefined
-      ? {}
-      : { rateLimiter: options.rateLimiter }),
+    // Generous by default so multi-flow tests are not throttled; the limits
+    // themselves are tested in cloudflare-mcp-front.test.mjs.
+    rateLimiter:
+      options.rateLimiter ??
+      mcp.createRateLimiter({
+        rules: Object.fromEntries(
+          ["authorize", "token", "callback"].map((route) => [
+            route,
+            { windowMs: 60_000, perKey: 1_000_000, global: 1_000_000 },
+          ]),
+        ),
+      }),
   });
 
   const pending = [];
