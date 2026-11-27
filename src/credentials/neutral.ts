@@ -119,6 +119,19 @@ interface CredentialRecord {
   readonly secret: string;
 }
 
+/**
+ * The plaintext a backend stores for one secret. Exported so a backend that
+ * writes a secret together with other rows (the hosted configuration
+ * repository) produces the exact payload `BackendCredentialStore` would.
+ */
+export function serializeCredentialRecord(secret: string): string {
+  const record: CredentialRecord = {
+    version: CREDENTIAL_RECORD_VERSION,
+    secret,
+  };
+  return JSON.stringify(record);
+}
+
 function corruptCredential(cause?: unknown): CliError {
   return new CliError(
     "credential_invalid",
@@ -262,7 +275,7 @@ export class BackendCredentialStore implements CredentialStore {
       );
     }
     const snapshot = await this.snapshot(id);
-    await this.backend.replace(id, this.serialize(secret));
+    await this.backend.replace(id, serializeCredentialRecord(secret));
     return snapshot;
   }
 
@@ -324,14 +337,6 @@ export class BackendCredentialStore implements CredentialStore {
     } catch (cause) {
       return { id, previous: { state: "unknown", cause } };
     }
-  }
-
-  private serialize(secret: string): string {
-    const record: CredentialRecord = {
-      version: CREDENTIAL_RECORD_VERSION,
-      secret,
-    };
-    return JSON.stringify(record);
   }
 
   private deserialize(serialized: string): CredentialRecord {

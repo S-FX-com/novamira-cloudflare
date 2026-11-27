@@ -31,6 +31,7 @@ export {
   beginCredentialTransaction,
   credentialId,
   isCredentialId,
+  serializeCredentialRecord,
   withCredentialTransaction,
   withLockedCredentialTransaction,
 } from "./neutral.js";
