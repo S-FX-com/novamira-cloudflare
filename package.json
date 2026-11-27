@@ -47,6 +47,7 @@
     "keychain:build": "node scripts/macos-keychain-build.mjs"
   },
   "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.0",
     "@novamira/cli": "1.4.0",
     "@starfederation/datastar-sdk": "^1.0.0",
     "commander": "^14.0.0"
@@ -57,6 +58,7 @@
     "eslint": "^9.0.0",
     "prettier": "^3.0.0",
     "typescript": "^5.9.0",
-    "typescript-eslint": "^8.0.0"
+    "typescript-eslint": "^8.0.0",
+    "wrangler": "4.168.0"
   }
 }

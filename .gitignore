@@ -6,3 +6,6 @@ dist-desktop/
 .envrc
 .direnv/
 native/macos/Novamira HQ Credentials.app/
+.wrangler/
+.dev.vars
+.dev.vars.*

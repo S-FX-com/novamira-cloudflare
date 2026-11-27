@@ -9,6 +9,8 @@ export default tseslint.config(
     ignores: [
       "dist/**",
       "node_modules/**",
+      "worker-configuration.d.ts",
+      ".wrangler/**",
       ".ralph/**",
       "test/**",
       // The dashboard's browser bundles: a vendored MIT Datastar build and two

@@ -1,0 +1,30 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "novamira-hq",
+  "main": "src/cloudflare/worker.ts",
+  // nodejs_compat is implicit from 2026-08-04, so it is deliberately not listed.
+  "compatibility_date": "2026-11-27",
+  // Keeps vars and secrets OUT of process.env (they stay reachable through the env
+  // binding). Without this flag every secret is readable via process.env, which
+  // hosted credential resolution must never be able to reach.
+  // global_fetch_strictly_public is required for MCP Client ID Metadata Documents.
+  "compatibility_flags": [
+    "nodejs_compat_do_not_populate_process_env",
+    "global_fetch_strictly_public"
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true },
+  "durable_objects": { "bindings": [{ "name": "WORKSPACE", "class_name": "Workspace" }] },
+  "exports": { "Workspace": { "type": "durable-object", "storage": "sqlite" } },
+  "limits": { "cpu_ms": 300000, "subrequests": 10000 },
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  "vars": {
+    "PUBLIC_ORIGIN": "https://hq.example.com",
+    "ENTRA_TENANT_ID": "00000000-0000-0000-0000-000000000000",
+    "ENTRA_CLIENT_ID": "00000000-0000-0000-0000-000000000000",
+    "ALLOWED_UPN_DOMAINS": "s-fx.com",
+    "ENTRA_REQUIRE_ACCT": "true",
+    "SOURCE_URL": "https://github.com/s-fx-com/novamira-cloudflare"
+  }
+}
