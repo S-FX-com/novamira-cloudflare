@@ -20,11 +20,8 @@ import { UnixFileSecurity } from "../dist/config/file-security.js";
 import { ProfileLockManager } from "../dist/config/lock.js";
 import { platformPaths } from "../dist/config/paths.js";
 import { ConfigStore } from "../dist/config/profiles.js";
-import {
-  PROVIDER_KINDS,
-  defaultCredentialEnv,
-  envCredential,
-} from "../dist/config/schema.js";
+import { PROVIDER_KINDS, storedCredential } from "../dist/config/schema.js";
+import { SecretValue } from "../dist/credentials/store.js";
 import {
   createHostingClientFactory,
   registeredProviders,
@@ -46,6 +43,16 @@ const PLACEHOLDER = "registry-fake-credential-not-a-real-secret";
  * one before they will construct at all.
  */
 const IDENTITY = "registry-fake-identity";
+
+const STORED_ID = "b".repeat(64);
+
+/** Resolves stored references only, the way the hosted resolver does. */
+const RESOLVER = {
+  resolve: async (reference) => {
+    assert.equal(reference.type, "stored");
+    return new SecretValue(PLACEHOLDER, "stored", `stored:${reference.id}`);
+  },
+};
 
 /** WHM's identity half is a WHM user name; root is always one. */
 const identityFor = (kind) => (kind === "whm" ? "root" : IDENTITY);
@@ -89,20 +96,17 @@ test("registeredProviders reports every provider in taxonomy order", () => {
 test("every registered factory builds a working client from a profile", async () => {
   const state = await isolatedStore();
   try {
-    const env = Object.fromEntries(
-      PROVIDER_KINDS.map((kind) => [defaultCredentialEnv(kind), PLACEHOLDER]),
-    );
     const factory = createHostingClientFactory({
       store: state.store,
       registry: PROVIDER_REGISTRY,
-      env,
+      resolver: RESOLVER,
       http: { fetch: absentExtensionsFetch },
     });
 
     for (const kind of PROVIDER_KINDS) {
       await state.store.upsertHostingProfile(kind, {
         provider: kind,
-        credential: envCredential(defaultCredentialEnv(kind)),
+        credential: storedCredential(STORED_ID),
         // Doubles as the identity for the providers that need one, and keeps
         // construction from having to read the environment.
         companyId: identityFor(kind),
@@ -161,16 +165,10 @@ const REACHED_NETWORK = Symbol("reached the provider");
 async function actionSupport(kind, request) {
   const state = await isolatedStore();
   try {
-    const env = Object.fromEntries(
-      PROVIDER_KINDS.map((provider) => [
-        defaultCredentialEnv(provider),
-        PLACEHOLDER,
-      ]),
-    );
     const factory = createHostingClientFactory({
       store: state.store,
       registry: PROVIDER_REGISTRY,
-      env,
+      resolver: RESOLVER,
       http: {
         retries: 0,
         fetch: async () => {
@@ -180,7 +178,7 @@ async function actionSupport(kind, request) {
     });
     await state.store.upsertHostingProfile(kind, {
       provider: kind,
-      credential: envCredential(defaultCredentialEnv(kind)),
+      credential: storedCredential(STORED_ID),
       companyId: identityFor(kind),
     });
     const client = await factory.clientFromProfile(kind);
@@ -208,7 +206,7 @@ test("ENVIRONMENT_PUSH_PROVIDERS is exactly the clients advertising safe envs.pu
     try {
       await state.store.upsertHostingProfile(kind, {
         provider: kind,
-        credential: envCredential(defaultCredentialEnv(kind)),
+        credential: storedCredential(STORED_ID),
         companyId: identityFor(kind),
         ...(kind === "plesk"
           ? { apiBaseUrl: "https://plesk.example.invalid:8443" }
@@ -226,12 +224,7 @@ test("ENVIRONMENT_PUSH_PROVIDERS is exactly the clients advertising safe envs.pu
                   })
               : absentExtensionsFetch,
         },
-        env: Object.fromEntries(
-          PROVIDER_KINDS.map((provider) => [
-            defaultCredentialEnv(provider),
-            PLACEHOLDER,
-          ]),
-        ),
+        resolver: RESOLVER,
       });
       const client = await factory.clientFromProfile(kind);
       const capabilities = await client.read({ kind: "capabilities" });

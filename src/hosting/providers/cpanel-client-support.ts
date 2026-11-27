@@ -10,9 +10,8 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ActionRequest } from "../client.js";
-import { unsupportedOperation } from "../client.js";
 import type { ProviderKind } from "../../config/schema.js";
-import type { ActionResult, OperationStatus } from "../types.js";
+import type { ActionResult } from "../types.js";
 import { setupWithInstaller } from "./cpanel-installer-setup.js";
 import type { CpanelWordPress } from "./cpanel-sites.js";
 import { setupWithToolkit } from "./cpanel-toolkit-setup.js";
@@ -38,46 +37,12 @@ export function backupStartedResult(provider: ProviderKind): ActionResult {
   };
 }
 
-/** A finished action keeps its status here so HQ can confirm it once. */
-export class CompletedActions {
-  readonly #provider: ProviderKind;
-  readonly #completed = new Map<string, OperationStatus>();
-
-  constructor(provider: ProviderKind) {
-    this.#provider = provider;
-  }
-
-  record(action: string, raw: unknown): ActionResult {
-    const operationId = randomUUID();
-    const status: OperationStatus = {
-      provider: this.#provider,
-      operationId,
-      status: 200,
-      done: true,
-      failed: false,
-      raw: { completed: true },
-    };
-    if (this.#completed.size >= 32)
-      this.#completed.delete(this.#completed.keys().next().value ?? "");
-    this.#completed.set(operationId, status);
-    return {
-      provider: this.#provider,
-      action,
-      status: 200,
-      operationId,
-      raw,
-    };
-  }
-
-  status(operationId: string): Promise<OperationStatus> {
-    const completed = this.#completed.get(operationId);
-    return completed
-      ? Promise.resolve(completed)
-      : Promise.reject(
-          unsupportedOperation(this.#provider, "unknown operation status"),
-        );
-  }
-}
+/**
+ * A finished action keeps its status here so HQ can confirm it. The record
+ * lives in the injected receipt store (see `../operation-receipts.ts`), so it
+ * survives the client being rebuilt.
+ */
+export { CompletedActions } from "../operation-receipts.js";
 
 /**
  * Novamira setup for one site: through its WP Toolkit installation when it has

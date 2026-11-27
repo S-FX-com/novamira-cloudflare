@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CliError } from "../dist/errors.js";
 import { createHttpClient } from "../dist/hosting/http-client.js";
+import { createInMemoryReceiptStore } from "../dist/hosting/operation-receipts.js";
 import { renderHtml } from "../dist/web/html.js";
 import { renderBackupCreate } from "../dist/web/views/backup-create.js";
 import { waitForNewBackup } from "../dist/hosting/providers/cpanel-backups.js";
@@ -1179,5 +1180,41 @@ test("the dashboard backup page names the cPanel account backup and its disk-quo
       }),
     ),
     /Backup label: Novamira HQ/,
+  );
+});
+
+test("a rebuilt cPanel client answers operationStatus from the shared receipt store", async () => {
+  const receipts = createInMemoryReceiptStore();
+  let listing = 0;
+  const routes = {
+    ...NO_TOOLKIT,
+    "GET /execute/DomainInfo/domains_data": () => ok(DOMAINS_DATA),
+    "GET /execute/Fileman/get_file_content": () => ok({ content: VERSION_PHP }),
+    "POST /execute/Backup/fullbackup_to_homedir": () => ok({ pid: "1" }),
+    "GET /execute/Fileman/list_files": (url) => {
+      if (url.searchParams.get("dir") !== "")
+        return ok([{ file: "wp-config.php", type: "file" }]);
+      listing++;
+      const size = listing === 1 ? null : listing === 2 ? "10" : "20";
+      return ok(
+        size === null
+          ? []
+          : [{ file: BACKUP_FILE, type: "file", size, mtime: 1 }],
+      );
+    },
+  };
+  const first = cpanelFixture(routes, { receipts }).client;
+  const created = await first.action({
+    kind: "create-backup",
+    envId: "domain:wp.example.test",
+  });
+  const rebuilt = cpanelFixture(routes, { receipts }).client;
+  const status = await rebuilt.operationStatus(created.operationId);
+  assert.equal(status.done, true);
+  assert.equal(status.operationId, created.operationId);
+  assert.equal(status.provider, "cpanel");
+  await assert.rejects(
+    cpanelFixture(routes).client.operationStatus(created.operationId),
+    { code: "provider_unsupported" },
   );
 });

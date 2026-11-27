@@ -49,6 +49,7 @@ import {
   bearerAuth,
   jsonBody,
 } from "../http-client.js";
+import { type TokenLoad, tokenScopeFor } from "../token-cache.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -182,7 +183,11 @@ export const createXCloudClient: ProviderClientFactory = (
     auth: bearerAuth(context.secret.reveal()),
     defaultHeaders: { accept: "application/json" },
   });
-  let firstTeam: Promise<string> | undefined;
+  // The first-team lookup is shared per isolate when the factory supplied a
+  // scope, keyed by this token, so a rotated token never inherits a team.
+  const tokens = tokenScopeFor(context);
+  /** A granted team changes rarely; renewed this often in a shared scope. */
+  const TEAM_TTL_MS = 10 * 60 * 1000;
 
   /**
    * The team every request acts on: the profile's team, else the first team
@@ -201,24 +206,21 @@ export const createXCloudClient: ProviderClientFactory = (
       }
       return configuredTeam.toLowerCase();
     }
-    if (firstTeam !== undefined) return firstTeam;
-    const lookup = grantedTeams().then((teams) => {
-      const first = teams[0];
-      if (first === undefined) {
-        throw new CliError(
-          "credential_invalid",
-          "This xCloud token is not granted access to any team.",
-          { details: { provider: PROVIDER } },
-        );
-      }
-      return first;
-    });
-    firstTeam = lookup;
     // A failed lookup is retried by the next request, not cached.
-    lookup.catch(() => {
-      if (firstTeam === lookup) firstTeam = undefined;
-    });
-    return lookup;
+    return tokens.getOrLoad(
+      "first-team",
+      async (): Promise<TokenLoad<string>> => {
+        const first = (await grantedTeams())[0];
+        if (first === undefined) {
+          throw new CliError(
+            "credential_invalid",
+            "This xCloud token is not granted access to any team.",
+            { details: { provider: PROVIDER } },
+          );
+        }
+        return { value: first, expiresAt: Date.now() + TEAM_TTL_MS };
+      },
+    );
   }
 
   /** The team UUIDs the token may act on, in xCloud's order. */

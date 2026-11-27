@@ -61,6 +61,7 @@ import {
   dynamicAuth,
   jsonBody,
 } from "../http-client.js";
+import { type TokenLoad, tokenScopeFor } from "../token-cache.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -76,6 +77,9 @@ const PROVIDER: ProviderKind = "pantheon";
 
 /** The `client` field Go sends with the machine-token exchange. */
 const PANTHEON_CLIENT = "novamira";
+
+/** Pantheon reports no session lifetime; a shared session is renewed this often. */
+const SESSION_TTL_MS = 10 * 60 * 1000;
 
 /** Go's `fmt.Sprint(nil)`, which several payload helpers compare against. */
 const NIL = "<nil>";
@@ -191,7 +195,9 @@ export const createPantheonClient: ProviderClientFactory = (
   // so `companyId` and `identity` are the same value here.
   const configuredUserId = nonEmpty(context.companyId ?? context.identity);
 
-  let sessionPromise: Promise<PantheonSession> | undefined;
+  // Shared per isolate when the factory supplied a scope, keyed by this machine
+  // token, so a rotated token can never reuse another credential's session.
+  const tokens = tokenScopeFor(context);
 
   const http: HttpClient = context.createHttpClient({
     auth: dynamicAuth(async () => {
@@ -204,21 +210,15 @@ export const createPantheonClient: ProviderClientFactory = (
   });
 
   /**
-   * Go's `ensureSession`, with a cached promise instead of a mutex: concurrent
-   * callers share one exchange, and a failure clears the cache so the next call
-   * retries rather than replaying a stale rejection.
+   * Go's `ensureSession`, through the token scope instead of a mutex:
+   * concurrent callers share one exchange, and a failure is not cached so the
+   * next call retries rather than replaying a stale rejection.
    */
-  async function ensureSession(): Promise<PantheonSession> {
-    sessionPromise ??= authorizeMachineToken();
-    try {
-      return await sessionPromise;
-    } catch (error) {
-      sessionPromise = undefined;
-      throw error;
-    }
+  function ensureSession(): Promise<PantheonSession> {
+    return tokens.getOrLoad("session", authorizeMachineToken);
   }
 
-  async function authorizeMachineToken(): Promise<PantheonSession> {
+  async function authorizeMachineToken(): Promise<TokenLoad<PantheonSession>> {
     // The only place the credential is revealed: Pantheon's token exchange
     // carries it in the request body rather than in a header.
     const machineToken = context.secret.reveal();
@@ -238,7 +238,13 @@ export const createPantheonClient: ProviderClientFactory = (
         { details: { provider: PROVIDER } },
       );
     }
-    return { session, userId: stringField(payload, "user_id") ?? "" };
+    // Pantheon does not report a lifetime. The old per-client cache never
+    // expired a session, which is wrong for one shared between requests, so
+    // it is exchanged again after a bounded time.
+    return {
+      value: { session, userId: stringField(payload, "user_id") ?? "" },
+      expiresAt: Date.now() + SESSION_TTL_MS,
+    };
   }
 
   async function resolveUserId(requested?: string): Promise<string> {

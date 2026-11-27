@@ -29,7 +29,6 @@ import {
   registerSensitiveValues,
   registeredSensitiveValues,
 } from "../../output/redact.js";
-import { DEFAULT_ROCKETNET_USERNAME_ENV } from "../../config/schema.js";
 import {
   type ActionBody,
   type ActionRequest,
@@ -49,6 +48,7 @@ import {
   dynamicAuth,
   jsonBody,
 } from "../http-client.js";
+import { type TokenLoad, tokenScopeFor } from "../token-cache.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -175,7 +175,7 @@ export const createRocketNetClient: ProviderClientFactory = (context) => {
   if (username === "") {
     throw new CliError(
       "credential_missing",
-      `The ${LABEL} username is required; set ${DEFAULT_ROCKETNET_USERNAME_ENV} or the profile's company id.`,
+      `The ${LABEL} username is required; enter it as the account's username.`,
       { details: { provider: PROVIDER, credential: context.credentialSource } },
     );
   }
@@ -203,9 +203,10 @@ export const createRocketNetClient: ProviderClientFactory = (context) => {
    */
   const endpoint = (path: string): string => `${context.baseUrl}${path}`;
 
-  let token: string | undefined;
-  let tokenExpiresAt = 0;
-  let pendingLogin: Promise<string> | undefined;
+  // Shared per isolate when the factory supplied a scope, keyed by this
+  // credential (username and password), so a rotated password can never reuse
+  // another credential's token.
+  const tokens = tokenScopeFor(context);
 
   const http: HttpClient = context.createHttpClient({
     auth: dynamicAuth(async () => {
@@ -218,18 +219,14 @@ export const createRocketNetClient: ProviderClientFactory = (context) => {
   });
 
   /**
-   * Go guards the token with a mutex; the single-threaded runtime needs only a
-   * shared in-flight promise so concurrent requests exchange the credential once.
+   * Go guards the token with a mutex; the scope shares one in-flight login so
+   * concurrent requests exchange the credential once.
    */
-  async function ensureToken(): Promise<string> {
-    if (token !== undefined && Date.now() < tokenExpiresAt) return token;
-    pendingLogin ??= login().finally(() => {
-      pendingLogin = undefined;
-    });
-    return pendingLogin;
+  function ensureToken(): Promise<string> {
+    return tokens.getOrLoad("login-token", login);
   }
 
-  async function login(): Promise<string> {
+  async function login(): Promise<TokenLoad<string>> {
     // The one place the credential is revealed: the token exchange body is this
     // provider's authorization construction.
     const password = context.secret.reveal();
@@ -248,9 +245,7 @@ export const createRocketNetClient: ProviderClientFactory = (context) => {
         { details: { provider: PROVIDER } },
       );
     }
-    token = issued;
-    tokenExpiresAt = Date.now() + TOKEN_LIFETIME_MS;
-    return issued;
+    return { value: issued, expiresAt: Date.now() + TOKEN_LIFETIME_MS };
   }
 
   /** `GET` returning the redacted, parsed body (Go's `readJSON`). */

@@ -33,11 +33,8 @@ import { UnixFileSecurity } from "../dist/config/file-security.js";
 import { ProfileLockManager } from "../dist/config/lock.js";
 import { platformPaths } from "../dist/config/paths.js";
 import { ConfigStore } from "../dist/config/profiles.js";
-import {
-  PROVIDER_KINDS,
-  defaultCredentialEnv,
-  envCredential,
-} from "../dist/config/schema.js";
+import { PROVIDER_KINDS, storedCredential } from "../dist/config/schema.js";
+import { SecretValue } from "../dist/credentials/store.js";
 import { CliError } from "../dist/errors.js";
 import {
   ACTION_REQUEST_KINDS,
@@ -54,6 +51,7 @@ import { PROVIDER_REGISTRY } from "../dist/hosting/providers/index.js";
  */
 const SECRET = "conformance-fake-credential-8f3a1c-not-a-real-secret";
 const IDENTITY = "conformance-fake-identity-4b7e2d";
+const STORED_ID = "e".repeat(64);
 
 /**
  * The identifiers the sweep uses.
@@ -318,7 +316,7 @@ async function withClient(provider, body, seen = []) {
     );
     await store.upsertHostingProfile(provider, {
       provider,
-      credential: envCredential(defaultCredentialEnv(provider)),
+      credential: storedCredential(STORED_ID),
       // Doubles as the identity half for the providers that require one.
       companyId:
         provider === "xcloud"
@@ -340,9 +338,12 @@ async function withClient(provider, body, seen = []) {
     const factory = createHostingClientFactory({
       store,
       registry: PROVIDER_REGISTRY,
-      env: Object.fromEntries(
-        PROVIDER_KINDS.map((kind) => [defaultCredentialEnv(kind), SECRET]),
-      ),
+      resolver: {
+        resolve: async (reference) => {
+          assert.equal(reference.type, "stored");
+          return new SecretValue(SECRET, "stored", `stored:${reference.id}`);
+        },
+      },
       http: {
         fetch: recordingFetch(seen),
         // One attempt: a retry band would multiply the sweep by the backoff

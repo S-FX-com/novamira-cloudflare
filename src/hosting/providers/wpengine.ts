@@ -38,7 +38,6 @@ import {
   unsupportedOperation,
   unsupportedReadRequest,
 } from "../client.js";
-import { DEFAULT_WPENGINE_API_USER_ID_ENV } from "../../config/schema.js";
 import type {
   ProviderClientContext,
   ProviderClientFactory,
@@ -92,7 +91,7 @@ export const createWpEngineClient: ProviderClientFactory = (
   if (apiUserId === undefined || apiUserId === "") {
     throw new CliError(
       "credential_missing",
-      `The WP Engine API user id is required; set ${DEFAULT_WPENGINE_API_USER_ID_ENV} or give the profile a company id.`,
+      "The WP Engine API user id is required; enter it as the account's API user ID.",
       { details: { provider: PROVIDER, profile: context.profileName } },
     );
   }

@@ -14,11 +14,8 @@ import {
   collectSensitiveValues,
   registeredSensitiveValues,
 } from "../output/redact.js";
-import {
-  historyText,
-  type HistoryChannel,
-  type HistoryStore,
-} from "./index.js";
+import type { HistoryJournal } from "../storage/ports.js";
+import { historyText, type HistoryChannel } from "./entry.js";
 
 /** Records provider requests and workflow correlation, never human approval. */
 /**
@@ -45,7 +42,7 @@ function pushScope(body: Readonly<Record<string, unknown>>): string {
 export function historyClient(
   client: ProviderClient,
   profile: string,
-  history: HistoryStore,
+  history: HistoryJournal,
   channel: () => HistoryChannel,
 ): ProviderClient {
   const listPushTargets = client.listPushTargets?.bind(client);

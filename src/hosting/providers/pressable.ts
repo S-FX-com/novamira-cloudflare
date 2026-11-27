@@ -24,7 +24,6 @@ import {
   registerSensitiveValues,
   registeredSensitiveValues,
 } from "../../output/redact.js";
-import { DEFAULT_PRESSABLE_CLIENT_ID_ENV } from "../../config/schema.js";
 import {
   type ActionRequest,
   type ListSitesOptions,
@@ -47,6 +46,7 @@ import {
   formBody,
   jsonBody,
 } from "../http-client.js";
+import { type TokenLoad, tokenScopeFor } from "../token-cache.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -116,12 +116,6 @@ const PRESSABLE_CAPABILITIES: readonly ProviderCapabilityInput[] = [
   ["analytics.env", false, NOTE_NOT_MAPPED],
 ];
 
-interface CachedToken {
-  readonly value: string;
-  /** Epoch milliseconds after which the token must be exchanged again. */
-  readonly expiresAt: number;
-}
-
 interface ActivityRequest {
   readonly path: string;
   readonly body: Readonly<Record<string, unknown>>;
@@ -138,8 +132,8 @@ export const createPressableClient: ProviderClientFactory = (
   if (clientId === "") {
     throw new CliError(
       "credential_missing",
-      `Pressable requires a client id; set the profile's companyId or ${DEFAULT_PRESSABLE_CLIENT_ID_ENV}.`,
-      { details: { provider: PROVIDER, env: DEFAULT_PRESSABLE_CLIENT_ID_ENV } },
+      "Pressable requires a client id; enter it as the account's client ID.",
+      { details: { provider: PROVIDER } },
     );
   }
   if (context.secret.length === 0) {
@@ -151,8 +145,9 @@ export const createPressableClient: ProviderClientFactory = (
   }
 
   const tokenUrl = resolveTokenUrl(context);
-  let cached: CachedToken | undefined;
-  let inFlight: Promise<string> | undefined;
+  // Shared per isolate when the factory supplied a scope, keyed by this
+  // credential so a rotated secret can never reuse another credential's token.
+  const tokens = tokenScopeFor(context);
 
   const http: HttpClient = context.createHttpClient({
     auth: dynamicAuth(async () => {
@@ -164,20 +159,13 @@ export const createPressableClient: ProviderClientFactory = (
     }),
   });
 
-  async function accessToken(): Promise<string> {
-    const current = cached;
-    if (current !== undefined && Date.now() < current.expiresAt) {
-      return current.value;
-    }
-    // Go serializes the exchange behind a mutex; a shared in-flight promise is
-    // the single-threaded equivalent, so concurrent calls exchange once.
-    inFlight ??= exchangeToken().finally(() => {
-      inFlight = undefined;
-    });
-    return inFlight;
+  // Go serializes the exchange behind a mutex; the scope shares one in-flight
+  // exchange between concurrent callers, so they exchange once.
+  function accessToken(): Promise<string> {
+    return tokens.getOrLoad("access-token", exchangeToken);
   }
 
-  async function exchangeToken(): Promise<string> {
+  async function exchangeToken(): Promise<TokenLoad<string>> {
     const secret = context.secret.reveal();
     const response = await http.request({
       path: tokenUrl,
@@ -204,11 +192,10 @@ export const createPressableClient: ProviderClientFactory = (
       reported === undefined || reported <= 0
         ? DEFAULT_TOKEN_LIFETIME_SECONDS
         : reported;
-    cached = {
+    return {
       value: token,
       expiresAt: Date.now() + (lifetime - TOKEN_REFRESH_MARGIN_SECONDS) * 1000,
     };
-    return token;
   }
 
   /* ---------------------------------------------------------------------- */

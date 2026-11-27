@@ -983,7 +983,8 @@ test("a missing client id fails before any network call", async () => {
         () => createPressableClient(pressableContext(server, { identity })),
         (error) => {
           assert.equal(error.code, "credential_missing");
-          assert.match(error.message, /PRESSABLE_CLIENT_ID/);
+          assert.match(error.message, /requires a client id/);
+          assert.doesNotMatch(error.message, /PRESSABLE_CLIENT_ID/);
           return true;
         },
       );

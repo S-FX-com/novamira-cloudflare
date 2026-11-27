@@ -23,6 +23,7 @@ import { ProfileLockManager } from "../dist/config/lock.js";
 import { platformPaths } from "../dist/config/paths.js";
 import { ConfigStore } from "../dist/config/profiles.js";
 import { envCredential } from "../dist/config/schema.js";
+import { createCredentialResolver } from "../dist/credentials/resolve.js";
 import { SecretValue } from "../dist/credentials/store.js";
 import { CliError } from "../dist/errors.js";
 import { createHostingClientFactory } from "../dist/hosting/factory.js";
@@ -167,47 +168,59 @@ test("wpengine validates credentials against /accounts", async () => {
 // Was TestWPEngineUsesFallbackEnvCredentialNames.
 //
 // Go's `NewWPEngineClient` read WPE_API_USER_ID / WPE_API_PASSWORD with a
-// WPENGINE_USERNAME / WPENGINE_PASSWORD fallback. HQ does not port it: those
-// are not WP Engine's documented variable names — WP Engine documents the
-// `WPE_API_*` pair HQ already uses — and the Go program was never published, so
-// the aliases were compatibility with software nobody ran. This case pins the
-// removal: the profile's credential reference is the only name read, and the
-// failure names it rather than quietly authenticating with something else.
-test("wpengine reads only the credential the profile names", async () => {
+// WPENGINE_USERNAME / WPENGINE_PASSWORD fallback. Hosted HQ reads nothing from
+// the environment at all (DESIGN section 5): a credential is a `stored`
+// reference and nothing else, so neither the documented `WPE_API_*` names nor
+// the old aliases can ever supply a secret. This case pins that: an `env`
+// reference cannot be saved, one that reached the factory anyway is refused
+// without echoing the variable name, and nothing is requested.
+test("wpengine reads no credential from the environment", async () => {
   await withServer([{ body: '{"count":0,"results":[]}' }], async (server) => {
     const root = await mkdtemp(join(tmpdir(), "novamira-hq-wpengine-"));
+    process.env.WPE_API_PASSWORD = API_PASSWORD;
+    process.env.WPENGINE_PASSWORD = API_PASSWORD;
     try {
       const paths = platformPaths({ NOVAMIRA_HQ_HOME: root }, "linux", root);
       const security = new UnixFileSecurity();
       const locks = new ProfileLockManager(paths.stateDir, security);
       const store = new ConfigStore(paths.configFile, locks, security);
-      await store.upsertHostingProfile("production", {
-        provider: "wpengine",
-        credential: envCredential("WPE_API_PASSWORD"),
-        apiBaseUrl: server.baseUrl,
-      });
+      await assert.rejects(
+        store.upsertHostingProfile("production", {
+          provider: "wpengine",
+          credential: envCredential("WPE_API_PASSWORD"),
+        }),
+        { code: "schema_validation_failed" },
+      );
 
       const factory = createHostingClientFactory({
-        store,
-        registry: { wpengine: createWpEngineClient },
-        env: {
-          WPENGINE_USERNAME: API_USER,
-          WPENGINE_PASSWORD: API_PASSWORD,
+        store: {
+          requireHostingProfile: async () => ({
+            name: "production",
+            profile: {
+              provider: "wpengine",
+              credential: envCredential("WPE_API_PASSWORD"),
+              companyId: API_USER,
+            },
+          }),
         },
+        registry: { wpengine: createWpEngineClient },
+        resolver: createCredentialResolver(),
       });
 
       const error = await factory.clientFromProfile("production").then(
         () => undefined,
         (reason) => reason,
       );
-      assert.ok(error instanceof CliError, "the legacy names must not resolve");
-      assert.match(error.message, /WPE_API_PASSWORD/);
       assert.ok(
-        !error.message.includes("WPENGINE_PASSWORD"),
-        "the error must name the credential the profile points at",
+        error instanceof CliError,
+        "the env reference must not resolve",
       );
+      assert.equal(error.code, "config_error");
+      assert.ok(!/WPE_API_PASSWORD|WPENGINE_PASSWORD/.test(error.message));
       assert.equal(server.requests.length, 0, "nothing may be requested");
     } finally {
+      delete process.env.WPE_API_PASSWORD;
+      delete process.env.WPENGINE_PASSWORD;
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -809,7 +822,7 @@ test("wpengine requires an API user id", async () => {
         ),
       (error) => {
         assert.equal(error.code, "credential_missing");
-        assert.match(error.message, /WPE_API_USER_ID/);
+        assert.match(error.message, /API user id is required/);
         return true;
       },
     );

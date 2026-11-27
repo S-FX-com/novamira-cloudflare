@@ -3,7 +3,6 @@
 
 /** Conservative Plesk REST adapter with an optional WP Toolkit backup surface. */
 
-import { randomUUID } from "node:crypto";
 import { CliError } from "../../errors.js";
 import { asRecord } from "../../json.js";
 import { compareSemverStrings, isSemver } from "../../semver.js";
@@ -14,7 +13,6 @@ import {
   type ProviderClient,
   type ReadRequest,
   unsupportedActionRequest,
-  unsupportedOperation,
   unsupportedReadRequest,
 } from "../client.js";
 import type {
@@ -22,6 +20,7 @@ import type {
   ProviderClientFactory,
 } from "../factory.js";
 import type { HttpClient } from "../http-client.js";
+import { CompletedActions } from "../operation-receipts.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -276,7 +275,7 @@ class PleskClient implements ProviderClient {
   readonly #apiRoot: string;
   readonly #credentialSource: string;
   readonly #configured: boolean;
-  readonly #completed = new Map<string, OperationStatus>();
+  readonly #completed: CompletedActions;
 
   constructor(context: ProviderClientContext) {
     if (context.secret.length === 0)
@@ -297,6 +296,10 @@ class PleskClient implements ProviderClient {
       );
     this.#apiRoot = `${url.origin}/api/v2`;
     this.#credentialSource = context.credentialSource;
+    this.#completed = new CompletedActions(PROVIDER, {
+      profile: context.profileName,
+      receipts: context.receipts,
+    });
     const key = context.secret.reveal();
     this.#http = context.createHttpClient({
       auth: {
@@ -622,22 +625,6 @@ class PleskClient implements ProviderClient {
     });
   }
 
-  #completedAction(action: string, raw: unknown): ActionResult {
-    const operationId = randomUUID();
-    const status: OperationStatus = {
-      provider: PROVIDER,
-      operationId,
-      status: 200,
-      done: true,
-      failed: false,
-      raw: { completed: true },
-    };
-    if (this.#completed.size >= 32)
-      this.#completed.delete(this.#completed.keys().next().value ?? "");
-    this.#completed.set(operationId, status);
-    return { provider: PROVIDER, action, status: 200, operationId, raw };
-  }
-
   async validate(): Promise<ProviderValidation> {
     await this.#http.json({ path: this.#url("/domains") });
     return {
@@ -786,7 +773,7 @@ class PleskClient implements ProviderClient {
         ],
         300_000,
       );
-      return this.#completedAction("envs.push", {
+      return await this.#completed.record("envs.push", {
         source_env_id: sourceId,
         target_env_id: targetId,
         copied: scope,
@@ -824,7 +811,9 @@ class PleskClient implements ProviderClient {
           "provider_error",
           "The new backup was not found in the target catalog.",
         );
-      return this.#completedAction("backups.create", { backup_id: filename });
+      return await this.#completed.record("backups.create", {
+        backup_id: filename,
+      });
     }
     if (request.kind === "restore-backup") {
       await this.#requireToolkit();
@@ -856,18 +845,15 @@ class PleskClient implements ProviderClient {
         ],
         300_000,
       );
-      return this.#completedAction("backups.restore", { backup_id: filename });
+      return await this.#completed.record("backups.restore", {
+        backup_id: filename,
+      });
     }
     throw unsupportedActionRequest(PROVIDER, request);
   }
 
   operationStatus(operationId: string): Promise<OperationStatus> {
-    const completed = this.#completed.get(operationId);
-    return completed
-      ? Promise.resolve(completed)
-      : Promise.reject(
-          unsupportedOperation(PROVIDER, "unknown operation status"),
-        );
+    return this.#completed.status(operationId);
   }
 
   wpCliResultsObservable(): boolean {

@@ -10,6 +10,7 @@ import {
   executeBackupRestore,
   prepareBackupRestore,
 } from "../dist/hosting/backup-restore.js";
+import { createInMemoryReceiptStore } from "../dist/hosting/operation-receipts.js";
 import { createPleskClient } from "../dist/hosting/providers/plesk.js";
 import { secretSafeProviderClient } from "../dist/hosting/redaction.js";
 import { historyClient } from "../dist/history/client.js";
@@ -146,6 +147,7 @@ function fixture(options = {}) {
     identity: undefined,
     tokenUrl: undefined,
     env: {},
+    ...(options.receipts === undefined ? {} : { receipts: options.receipts }),
     createHttpClient(overrides = {}) {
       return createHttpClient({
         baseUrl,
@@ -464,5 +466,32 @@ test("Plesk requires an explicit HTTPS panel URL and numeric domain IDs", async 
     {
       code: "config_error",
     },
+  );
+});
+
+test("a rebuilt Plesk client answers operationStatus from the shared receipt store", async () => {
+  const receipts = createInMemoryReceiptStore();
+  const first = fixture({ toolkit: true, receipts }).client;
+  const created = await first.action({ kind: "create-backup", envId: "wp:7" });
+  assert.match(created.operationId, /^[0-9a-f-]{36}$/);
+
+  // A new client (the next request, an alarm tick) shares nothing but the store.
+  const rebuilt = fixture({ toolkit: true, receipts }).client;
+  assert.deepEqual(await rebuilt.operationStatus(created.operationId), {
+    provider: "plesk",
+    operationId: created.operationId,
+    status: 200,
+    done: true,
+    failed: false,
+    raw: { completed: true },
+  });
+  // An id nobody recorded is still unknown, and so is one from a client
+  // that does not share the store.
+  await assert.rejects(rebuilt.operationStatus("not-recorded"), {
+    code: "provider_unsupported",
+  });
+  await assert.rejects(
+    fixture({ toolkit: true }).client.operationStatus(created.operationId),
+    { code: "provider_unsupported" },
   );
 });

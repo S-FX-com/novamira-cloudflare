@@ -50,6 +50,7 @@ import {
   type HttpClient,
   type HttpMethod,
   bearerAuth,
+  freeFunctionFetch,
   jsonBody,
 } from "../http-client.js";
 import {
@@ -270,7 +271,7 @@ class HostingerClient implements ProviderClient {
   readonly #username: string | undefined;
 
   constructor(context: ProviderClientContext) {
-    this.#transferFetch = context.transferFetch ?? globalThis.fetch;
+    this.#transferFetch = freeFunctionFetch(context.transferFetch);
     if (context.secret.length === 0) {
       throw new CliError(
         "credential_missing",
