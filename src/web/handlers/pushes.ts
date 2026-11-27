@@ -48,6 +48,16 @@ import type { SseStream } from "../sse.js";
 import { PROVIDER_KINDS } from "../../config/schema.js";
 import type { DashboardNotice } from "../views/types.js";
 import { displayLabel } from "../services/sites.js";
+import { wantsStream } from "../views/job-progress.js";
+import {
+  actorOf,
+  JOB_STREAM_MAX_MS,
+  runJobStream,
+  streamRev,
+} from "./job-stream.js";
+
+/** How often an open progress stream re-reads the job. */
+export const PUSH_POLL_MS = 1_000;
 
 /** The reset both mutations send before the new markup, as Go's `patch` did. */
 function resetFormSignals(): Readonly<Record<string, JsonValue>> {
@@ -58,10 +68,11 @@ function resetFormSignals(): Readonly<Record<string, JsonValue>> {
  * Repaint `/push`.
  *
  * `loadConfigView` is re-read rather than mutated in place, so the table shows
- * what is actually on disk — including the environment names resolved from the
- * warm inventory, which the posted form did not carry.
+ * what is actually stored, including the environment names resolved from the
+ * warm inventory, which the posted form did not carry. The job list comes from
+ * the durable job rows: no provider is contacted.
  */
-async function patchPushesPage(
+export async function patchPushesPage(
   context: RouteContext,
   stream: SseStream,
   notice: DashboardNotice,
@@ -71,13 +82,20 @@ async function patchPushesPage(
 ): Promise<void> {
   const view = await context.loadConfigView();
   const warm = context.sites.warm(ALL_PROFILES_SENTINEL, true);
+  let pushJobs: readonly PushJob[] = [];
+  try {
+    if (context.pushExecution !== undefined)
+      pushJobs = await context.pushExecution.listJobs(actorOf(context));
+  } catch {
+    // The list is display only; a failure to read it must not hide the page.
+  }
   patchPage(stream, {
     page: "pushes",
     notice,
     model: {
       ...(confirmation ? { pushConfirmation: confirmation } : {}),
       ...(job ? { pushJob: job } : {}),
-      pushJobs: context.pushExecution?.list() ?? [],
+      pushJobs,
       view,
       notice,
       signals: defaultDashboardSignals(context.token, {
@@ -110,8 +128,10 @@ export function createPushExecutionHandler(
             "provider_unsupported",
             "Push execution is unavailable.",
           );
+        const actor = actorOf(context);
         if (action === "plan") {
           const previous = await context.pushExecution.previousUnresolved(
+            actor,
             pushParameter(request),
           );
           if (previous) {
@@ -121,7 +141,7 @@ export function createPushExecutionHandler(
               {
                 level: "neutral",
                 message:
-                  "Previous push checked. Review its outcome before starting another.",
+                  "A previous push to this destination is still unresolved. Review its outcome before starting another.",
               },
               { pushForm: { submitting: false } },
               undefined,
@@ -131,6 +151,7 @@ export function createPushExecutionHandler(
             return;
           }
           const confirmation = await context.pushExecution.plan(
+            actor,
             pushParameter(request),
           );
           await patchPushesPage(
@@ -144,7 +165,9 @@ export function createPushExecutionHandler(
             confirmation,
           );
         } else {
-          const job = context.pushExecution.start(
+          // Returns at once: the job is queued and the alarm sends the push.
+          const job = await context.pushExecution.apply(
+            actor,
             request.query.get("confirmation") ?? "",
           );
           await patchPushesPage(
@@ -161,6 +184,7 @@ export function createPushExecutionHandler(
           context,
           stream,
           danger(asCliError(error).message),
+          { pushForm: { submitting: false } },
         );
       }
       stream.close();
@@ -168,39 +192,74 @@ export function createPushExecutionHandler(
   });
 }
 
-/** Observes the accepted job only. Never starts or repeats a provider operation. */
+/** What changes what the push job page shows. */
+function pushSignature(job: PushJob): string {
+  return JSON.stringify([
+    job.status,
+    job.message,
+    job.finishedAt,
+    job.operationId ?? null,
+    job.events?.length ?? 0,
+  ]);
+}
+
+/**
+ * Observes the accepted job only. Never starts or repeats a provider operation,
+ * and never calls a provider: it reads the durable job row, which the alarm
+ * keeps current. `?refresh=1` ("Check result") is one immediate re-read.
+ * Without it the response is a finite stream that re-arms itself (see
+ * `job-stream.ts`).
+ */
 export function createPushStatusHandler(context: RouteContext): RouteHandler {
+  const pollMs = context.setupPollMs ?? PUSH_POLL_MS;
   return (request) => ({
     kind: "sse",
     run: async (stream) => {
       try {
+        const actor = actorOf(context);
+        const service = context.pushExecution;
         const id = request.query.get("job") ?? "";
-        if (!context.pushExecution?.snapshot(id))
+        const first = await service?.getJob(actor, id);
+        if (service === undefined || first === undefined)
           throw new CliError(
             "not_found",
             "Push job not found. Check History and the provider before retrying.",
           );
-        if (request.query.get("refresh") === "1")
-          await context.pushExecution.refresh();
-        else await context.pushExecution.wait(id, request.signal);
-        if (!request.signal.aborted) {
-          const job = context.pushExecution.snapshot(id);
-          if (!job)
-            throw new CliError(
-              "not_found",
-              "Push job no longer available. Check History.",
-            );
+        const notice = (job: PushJob): DashboardNotice => ({
+          level: job.status === "needs_verification" ? "warn" : "ok",
+          message: request.query.get("refresh") === "1" ? job.message : "",
+        });
+        if (request.query.get("refresh") === "1") {
           await patchPushesPage(
             context,
             stream,
-            {
-              level: job.status === "needs_verification" ? "warn" : "ok",
-              message: request.query.get("refresh") === "1" ? job.message : "",
-            },
+            notice(first),
             { pushForm: { submitting: false } },
             undefined,
-            job,
+            first,
           );
+        } else {
+          const rev = streamRev(request);
+          await runJobStream<PushJob>({
+            signal: request.signal,
+            rev,
+            now: context.now,
+            pollMs,
+            maxMs: JOB_STREAM_MAX_MS,
+            read: () => service.getJob(actor, id),
+            signature: pushSignature,
+            wantsStream: (job) =>
+              wantsStream(job.status, job.operationId !== undefined),
+            paint: (job, nextRev) =>
+              patchPushesPage(
+                context,
+                stream,
+                notice(job),
+                { pushForm: { submitting: false } },
+                undefined,
+                { ...job, streamRev: nextRev },
+              ),
+          });
         }
       } catch (error) {
         if (!request.signal.aborted)

@@ -1346,7 +1346,6 @@ function provisioning(client, extra = {}) {
     dependencies: {
       client,
       hostingProfile: "server",
-      environment: {},
       fetch: async () => {
         throw new Error("offline");
       },
@@ -1378,10 +1377,10 @@ test("provisioning treats WHM as a provider-API setup and names it", async () =>
     ),
   );
   await assert.rejects(
-    provisionNovamira(dependencies, { envId: ENV, force: true }),
+    provisionNovamira(dependencies, { envId: ENV, activate: false }),
     (error) => {
       assert.equal(error.code, "usage_error");
-      assert.match(error.message, /^WHM setup supports/);
+      assert.match(error.message, /^WHM setup installs/);
       return true;
     },
   );

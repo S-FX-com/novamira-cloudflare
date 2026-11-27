@@ -14,7 +14,11 @@ import { CliError } from "../errors.js";
 import { runHostingWorkflow } from "../operation-context.js";
 import { applyHqCapabilityPolicy } from "./capabilities.js";
 import type { ProviderClient } from "./client.js";
-import type { WaitForOperationOptions } from "./operations.js";
+import {
+  observeOperation,
+  type OperationObservation,
+  type WaitForOperationOptions,
+} from "./operations.js";
 import { sendGuardedAction, waitForVerifiedAction } from "./verified-action.js";
 import type {
   ActionResult,
@@ -37,6 +41,12 @@ export interface BackupRestorePlan {
   readonly backupId: string;
   readonly scope: "all-content";
   readonly notifiedUserId?: string;
+}
+
+/** What the single mutating provider call of a restore returned. */
+export interface BackupRestoreDispatch {
+  readonly plan: BackupRestorePlan;
+  readonly restore: ActionResult;
 }
 
 export interface BackupRestoreExecution {
@@ -234,30 +244,22 @@ function restoreBody(
   };
 }
 
-export async function executeBackupRestore(
+/**
+ * The mutating half of a restore: re-verify the backup in the target's own
+ * catalog (the whole `prepare` runs again), then send the one restore request.
+ * It returns as soon as the provider has answered; it never waits and never
+ * creates a backup. The caller owns the at-most-once protocol around it.
+ */
+export async function dispatchBackupRestore(
   client: ProviderClient,
   plan: BackupRestorePlan,
-  wait: WaitForOperationOptions = {
-    intervalSeconds: 5,
-    timeoutSeconds: 300,
-  },
-): Promise<BackupRestoreExecution> {
-  return runHostingWorkflow("backup-restore", () =>
-    executeRestoreSteps(client, plan, wait),
-  );
-}
-
-async function executeRestoreSteps(
-  client: ProviderClient,
-  plan: BackupRestorePlan,
-  wait: WaitForOperationOptions,
-): Promise<BackupRestoreExecution> {
+  options: { readonly signal?: AbortSignal } = {},
+): Promise<BackupRestoreDispatch> {
   if (client.provider !== plan.provider)
     throw new CliError(
       "conflict",
       "The backup restore plan belongs to a different provider.",
     );
-
   await prepareBackupRestore(client, {
     targetEnvironmentId: plan.targetEnvironmentId,
     backupId: plan.backupId,
@@ -273,12 +275,43 @@ async function executeRestoreSteps(
       targetEnvId: plan.targetEnvironmentId,
       body: restoreBody(plan),
     },
-    wait.signal,
+    options.signal,
   );
-  const restoreStatus = await waitForAction(client, restore, wait);
-  return {
-    plan,
-    restore,
-    ...(restoreStatus === undefined ? {} : { restoreStatus }),
-  };
+  return { plan, restore };
+}
+
+/** The read-only half: one look at the accepted restore's operation. Sends nothing. */
+export async function pollBackupRestore(
+  client: ProviderClient,
+  plan: BackupRestorePlan,
+  operationId: string,
+): Promise<OperationObservation> {
+  if (client.provider !== plan.provider)
+    throw new CliError(
+      "conflict",
+      "The backup restore plan belongs to a different provider.",
+    );
+  return observeOperation(client, operationId);
+}
+
+/** Dispatch and wait in one workflow: the composition the CLI used and tests still exercise. */
+export async function executeBackupRestore(
+  client: ProviderClient,
+  plan: BackupRestorePlan,
+  wait: WaitForOperationOptions = {
+    intervalSeconds: 5,
+    timeoutSeconds: 300,
+  },
+): Promise<BackupRestoreExecution> {
+  return runHostingWorkflow("backup-restore", async () => {
+    const { restore } = await dispatchBackupRestore(client, plan, {
+      ...(wait.signal === undefined ? {} : { signal: wait.signal }),
+    });
+    const restoreStatus = await waitForAction(client, restore, wait);
+    return {
+      plan,
+      restore,
+      ...(restoreStatus === undefined ? {} : { restoreStatus }),
+    };
+  });
 }

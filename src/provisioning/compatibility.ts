@@ -63,11 +63,7 @@ import {
   type HttpFetch,
   type HttpResponse,
 } from "./http.js";
-import {
-  normalizeSiteUrl,
-  type InsecureHttpEnvironment,
-  type NormalizedSite,
-} from "./site-url.js";
+import { normalizeSiteUrl, type NormalizedSite } from "./site-url.js";
 
 /* -------------------------------------------------------------------------- */
 /* The matrix                                                                 */
@@ -218,7 +214,7 @@ export function readCompatibilityBlock(
   if (block === undefined) {
     throw unsupported(
       "compat.block",
-      `The document at ${context.metadataUrl} has no "novamira" compatibility block. That block has shipped since Novamira ${MINIMUM_NOVAMIRA_VERSION}, so this site is running an older build, or another plugin is serving that URL. Reinstall with --source novamira-latest --force.`,
+      `The document at ${context.metadataUrl} has no "novamira" compatibility block. That block has shipped since Novamira ${MINIMUM_NOVAMIRA_VERSION}, so this site is running an older build, or another plugin is serving that URL. Update Novamira in WordPress → Plugins, then run setup again.`,
       context,
     );
   }
@@ -300,7 +296,7 @@ function assertWordPress(
   if (declared === undefined || compareDotted(declared, wordpress) > 0) {
     throw unsupported(
       "compat.wordpress_consistency",
-      `This site reports WordPress ${compatibility.wordpress_version} but says Novamira needs at least WordPress ${compatibility.minimum_wordpress_version}. The compatibility metadata contradicts itself; the plugin files are probably a partial or interrupted install. Reinstall with --source novamira-latest --force.`,
+      `This site reports WordPress ${compatibility.wordpress_version} but says Novamira needs at least WordPress ${compatibility.minimum_wordpress_version}. The compatibility metadata contradicts itself; the plugin files are probably a partial or interrupted install. Remove the Novamira plugin in WordPress → Plugins and install it again.`,
       context,
       observed,
     );
@@ -331,8 +327,8 @@ function assertPlugin(
   throw unsupported(
     "compat.plugin",
     prereleaseOfMinimum
-      ? `The Novamira plugin on this site reports version ${compatibility.plugin_version}, a prerelease of ${MINIMUM_NOVAMIRA_VERSION}. The site CLI treats a prerelease as older than the matching final release, so novamira auth login will refuse it. Install the released ${MINIMUM_NOVAMIRA_VERSION} or newer with --source novamira-latest --force.`
-      : `The Novamira plugin on this site reports version ${compatibility.plugin_version}, but novamira auth login requires ${MINIMUM_NOVAMIRA_VERSION} or newer. Reinstall with --source novamira-latest --force, then rerun this command.`,
+      ? `The Novamira plugin on this site reports version ${compatibility.plugin_version}, a prerelease of ${MINIMUM_NOVAMIRA_VERSION}. The site CLI treats a prerelease as older than the matching final release, so novamira auth login will refuse it. Update to the released ${MINIMUM_NOVAMIRA_VERSION} or newer in WordPress → Plugins.`
+      : `The Novamira plugin on this site reports version ${compatibility.plugin_version}, but novamira auth login requires ${MINIMUM_NOVAMIRA_VERSION} or newer. Update Novamira in WordPress → Plugins, then run setup again.`,
     context,
     observed,
   );
@@ -361,7 +357,7 @@ function assertFeatures(
     if (compatibility.features[feature] === true) continue;
     throw unsupported(
       "compat.features",
-      `The Novamira plugin on this site does not enable the required server feature "${feature}". Novamira turns a feature on only once its implementation ships, so this is an in-progress or partial build. Reinstall with --source novamira-latest --force.`,
+      `The Novamira plugin on this site does not enable the required server feature "${feature}". Novamira turns a feature on only once its implementation ships, so this is an in-progress or partial build. Update Novamira in WordPress → Plugins.`,
       context,
       { feature },
     );
@@ -406,7 +402,7 @@ function assertResource(
   const reject = (): never => {
     throw unsupported(
       "metadata.resource",
-      `The site advertises the OAuth resource ${safeValue ?? "(not a string)"}, which does not belong to ${site.siteUrl}. Novamira HQ used the WordPress "home" URL; if that is not the address visitors use, rerun with --url <the correct URL>.`,
+      `The site advertises the OAuth resource ${safeValue ?? "(not a string)"}, which does not belong to ${site.siteUrl}. Novamira HQ used the WordPress "home" URL; if that is not the address visitors use, correct the "home" address in WordPress → Settings → General, then run setup again.`,
       context,
       safeValue === undefined ? {} : { resource: safeValue },
     );
@@ -440,14 +436,10 @@ function assertAuthorizationServer(
   if (servers?.length !== 1) return reject();
   const issuer = servers[0];
   if (issuer === undefined) return reject();
-  // The issuer is normalized under the same rules as the site itself, so a
-  // loopback or opted-in plain-HTTP site can still advertise its own origin.
-  const environment: InsecureHttpEnvironment = site.insecure
-    ? { NOVAMIRA_HQ_ALLOW_INSECURE_HTTP: "1" }
-    : {};
+  // The issuer is normalized under the same rules as the site itself.
   let normalized: string;
   try {
-    normalized = normalizeSiteUrl(issuer, environment, "--url").siteUrl;
+    normalized = normalizeSiteUrl(issuer, {}, "--url").siteUrl;
   } catch {
     return reject();
   }
@@ -462,7 +454,7 @@ function assertBearerMethods(
   if (methods?.includes("header") === true) return;
   throw unsupported(
     "metadata.bearer_methods",
-    "This Novamira build does not advertise bearer-header authentication, which novamira auth login requires. Reinstall with --source novamira-latest --force.",
+    "This Novamira build does not advertise bearer-header authentication, which novamira auth login requires. Update Novamira in WordPress → Plugins.",
     context,
   );
 }
@@ -478,7 +470,7 @@ function assertScopes(value: unknown, context: CompatibilityContext): void {
     return;
   throw unsupported(
     "metadata.scopes",
-    'This Novamira build does not advertise the full-access OAuth scope ("full_access" or "mcp"), which novamira auth login always requests. Reinstall with --source novamira-latest --force.',
+    'This Novamira build does not advertise the full-access OAuth scope ("full_access" or "mcp"), which novamira auth login always requests. Update Novamira in WordPress → Plugins.',
     context,
   );
 }
@@ -577,7 +569,7 @@ async function fetchMetadata(
   if (response.status >= 300 && response.status < 400) {
     await discardBody(response);
     throw reachability(
-      `Novamira is installed and activated, but ${context.metadataUrl} redirected instead of serving the compatibility metadata. Novamira HQ cannot follow site redirects because setup permits exactly one request to the well-known URL. Rerun with --url <the URL WordPress actually serves>.`,
+      `Novamira is installed and activated, but ${context.metadataUrl} redirected instead of serving the compatibility metadata. Novamira HQ cannot follow site redirects because setup permits exactly one request to the well-known URL. Check that the "home" address in WordPress → Settings → General is the URL WordPress actually serves, then run setup again.`,
       context,
       { status: response.status, reason: "redirect" },
     );
@@ -623,7 +615,7 @@ function statusFailure(
 ): CliError {
   if (status === 404) {
     return reachability(
-      `Novamira is installed and activated, but ${context.metadataUrl} returned HTTP 404. The plugin serves that URL from the "init" hook, so a 404 usually means the plugin is not active, a cache or CDN is still serving a pre-install response, or ${context.siteUrl} is not the URL WordPress serves. Rerun with --url <the site's real URL>, or check the plugin with hosting wp-cli run --env <env> --command "wp plugin status novamira".`,
+      `Novamira is installed and activated, but ${context.metadataUrl} returned HTTP 404. The plugin serves that URL from the "init" hook, so a 404 usually means the plugin is not active, a cache or CDN is still serving a pre-install response, or ${context.siteUrl} is not the URL WordPress serves. Check that the plugin is active and that the "home" address in WordPress → Settings → General is the site's real URL, then run setup again.`,
       context,
       { status },
     );

@@ -11,7 +11,11 @@
 import { CliError } from "../errors.js";
 import { applyHqCapabilityPolicy } from "./capabilities.js";
 import type { ProviderClient } from "./client.js";
-import type { WaitForOperationOptions } from "./operations.js";
+import {
+  observeOperation,
+  type OperationObservation,
+  type WaitForOperationOptions,
+} from "./operations.js";
 import { sendGuardedAction, waitForVerifiedAction } from "./verified-action.js";
 import type {
   ActionResult,
@@ -39,6 +43,12 @@ export interface EnvironmentPushPlan {
   readonly allFiles: boolean;
   readonly files: readonly string[];
   readonly searchReplace: boolean;
+}
+
+/** What the single mutating provider call of a push returned. */
+export interface EnvironmentPushDispatch {
+  readonly plan: EnvironmentPushPlan;
+  readonly push: ActionResult;
 }
 
 export interface EnvironmentPushExecution {
@@ -233,14 +243,18 @@ async function waitForAction(
   return waitForVerifiedAction(client, action, options);
 }
 
-export async function executeEnvironmentPush(
+/**
+ * The mutating half of a push: re-run the whole `prepare` against the provider,
+ * then send the one provider-native push request. It returns as soon as the
+ * provider has answered; it never waits. The caller is responsible for the
+ * at-most-once protocol around it (history intent, job intent, recording the
+ * operation id) and must never call it twice for one confirmation.
+ */
+export async function dispatchEnvironmentPush(
   client: ProviderClient,
   plan: EnvironmentPushPlan,
-  wait: WaitForOperationOptions = {
-    intervalSeconds: 5,
-    timeoutSeconds: 300,
-  },
-): Promise<EnvironmentPushExecution> {
+  options: { readonly signal?: AbortSignal } = {},
+): Promise<EnvironmentPushDispatch> {
   if (client.provider !== plan.provider)
     throw new CliError(
       "conflict",
@@ -262,8 +276,45 @@ export async function executeEnvironmentPush(
       siteId: plan.siteId,
       body: pushBody(plan),
     },
-    wait.signal,
+    options.signal,
   );
+  return { plan, push };
+}
+
+/**
+ * The read-only half: one look at the accepted push's operation. Safe to resume
+ * from any process, any number of times; it sends nothing.
+ */
+export async function pollEnvironmentPush(
+  client: ProviderClient,
+  plan: EnvironmentPushPlan,
+  operationId: string,
+): Promise<OperationObservation> {
+  if (client.provider !== plan.provider)
+    throw new CliError(
+      "conflict",
+      "The environment push plan belongs to a different provider.",
+    );
+  return observeOperation(client, operationId);
+}
+
+/**
+ * Dispatch and wait in one call: the composition the CLI used and tests still
+ * exercise. History intent is recorded (awaited) by the client decorator before
+ * the provider is contacted; a failure after dispatch is reported as "may
+ * already have taken effect", never as a safe retry.
+ */
+export async function executeEnvironmentPush(
+  client: ProviderClient,
+  plan: EnvironmentPushPlan,
+  wait: WaitForOperationOptions = {
+    intervalSeconds: 5,
+    timeoutSeconds: 300,
+  },
+): Promise<EnvironmentPushExecution> {
+  const { push } = await dispatchEnvironmentPush(client, plan, {
+    ...(wait.signal === undefined ? {} : { signal: wait.signal }),
+  });
   const pushStatus = await waitForAction(client, push, wait);
   return {
     plan,

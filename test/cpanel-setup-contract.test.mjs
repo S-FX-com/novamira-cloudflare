@@ -933,7 +933,6 @@ test("provisioning treats cPanel as a provider-API setup and names it", async ()
   const dependencies = {
     client,
     hostingProfile: "account",
-    environment: {},
     fetch: async () => {
       throw new Error("offline");
     },
@@ -957,10 +956,10 @@ test("provisioning treats cPanel as a provider-API setup and names it", async ()
     ),
   );
   await assert.rejects(
-    provisionNovamira(dependencies, { envId: ENV, force: true }),
+    provisionNovamira(dependencies, { envId: ENV, activate: false }),
     (error) => {
       assert.equal(error.code, "usage_error");
-      assert.match(error.message, /^cPanel setup supports/);
+      assert.match(error.message, /^cPanel setup installs/);
       return true;
     },
   );
@@ -1345,7 +1344,6 @@ test("provisioning passes the temporary installer approval through and checks re
   const dependencies = {
     client,
     hostingProfile: "account",
-    environment: {},
     fetch: async () => {
       throw new Error("offline");
     },
@@ -1373,7 +1371,6 @@ test("the temporary installer approval is refused for other providers", async ()
       {
         client: other,
         hostingProfile: "account",
-        environment: {},
         fetch: async () => {
           throw new Error("offline");
         },
