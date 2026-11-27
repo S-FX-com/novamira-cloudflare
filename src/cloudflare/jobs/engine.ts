@@ -80,6 +80,7 @@ export interface JobEngineDependencies extends Omit<
   readonly pollConcurrency?: number;
   readonly cleanupConcurrency?: number;
   readonly graceMs?: number;
+  readonly claimMarginMs?: number;
   readonly observeWindowMs?: Partial<JobWorld["observeWindowMs"]>;
   /** Diagnostics only (never decides anything). */
   readonly onError?: (where: string, error: unknown) => void;
@@ -219,6 +220,9 @@ export function createJobEngine(
     ...(dependencies.graceMs === undefined
       ? {}
       : { graceMs: dependencies.graceMs }),
+    ...(dependencies.claimMarginMs === undefined
+      ? {}
+      : { claimMarginMs: dependencies.claimMarginMs }),
     ...(dependencies.onError === undefined
       ? {}
       : { onError: dependencies.onError }),

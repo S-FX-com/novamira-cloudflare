@@ -546,13 +546,111 @@ test("without an adapter hook the cleanup fails loudly and keeps the obligation"
     kept.lastError,
     /cannot remove the temporary setup files from hostinger automatically/,
   );
-  // Backoff caps at 15 minutes; it is never swept.
+  // Nothing can fix this by retrying, so it is looked at once a day, not every
+  // few minutes: no alarm spam, and it is never swept.
+  assert.ok(
+    instance.engine.nextWakeAt() - world.now() >= 23 * 60 * 60_000,
+    "deferred a day",
+  );
   for (let index = 0; index < 8; index += 1) {
     world.now.advance(16 * 60_000);
     await instance.engine.runAlarm();
   }
-  assert.equal(world.runtime.ledger.count(), 1);
-  assert.ok(world.runtime.ledger.listForJob(jobId)[0].attempts >= 8);
+  assert.equal(world.runtime.ledger.listForJob(jobId)[0].attempts, 1);
+  world.now.advance(24 * 60 * 60_000);
+  await instance.engine.runAlarm();
+  assert.equal(world.runtime.ledger.listForJob(jobId)[0].attempts, 2);
+  assert.equal(world.runtime.ledger.count(), 1, "never dropped");
+  // The operator is told once, on the job and in the audit trail.
+  const manual = world.runtime.jobs
+    .events(jobId)
+    .filter((event) =>
+      /cannot remove them for this provider/.test(event.message),
+    );
+  assert.equal(manual.length, 1);
+  assert.equal(
+    world.audit().filter((row) => row.kind === "cleanup.manual_required")
+      .length,
+    1,
+  );
+});
+
+test("a refusal before anything was sent is a plain failure and leaves no obligation", async () => {
+  const world = await jobsWorld({ fetch: siteFetch() });
+  const refused = placementProvider({
+    provider: "whm",
+    onAction: (request) => {
+      if (request.kind === "setup-novamira")
+        throw new CliError(
+          "confirmation_required",
+          "This cPanel account has no WP Toolkit. Approve the temporary installer to continue.",
+        );
+    },
+  });
+  const instance = world.instance("instance-A", { provider: refused });
+  const jobId = (await instance.engine.operations.startSetup(ALICE, INPUT))
+    .jobId;
+  await instance.engine.runAlarm();
+  const job = world.runtime.jobs.get(jobId);
+  assert.equal(job.status, "failed", "nothing was applied");
+  assert.equal(job.result.code, "confirmation_required");
+  assert.match(job.message, /Approve the temporary installer/);
+  assert.equal(
+    world.runtime.ledger.count(),
+    0,
+    "the obligation recorded before the attempt is cleared: nothing was placed",
+  );
+  assert.equal(
+    (await world.ops.getJob(ALICE, jobId)).error.code,
+    "confirmation_required",
+  );
+  // Every definite pre-send refusal is a failure, not an unknown outcome.
+  for (const code of [
+    "usage_error",
+    "provider_unsupported",
+    "credential_missing",
+    "server_unsupported",
+  ]) {
+    const other = await jobsWorld({ fetch: siteFetch() });
+    const provider = placementProvider({
+      onAction: (request) => {
+        if (request.kind === "setup-novamira")
+          throw new CliError(code, `refused: ${code}`);
+      },
+    });
+    const run = other.instance("instance-A", { provider });
+    const id = (await run.engine.operations.startSetup(ALICE, INPUT)).jobId;
+    await run.engine.runAlarm();
+    assert.equal(other.runtime.jobs.get(id).status, "failed", code);
+    assert.equal(other.runtime.ledger.count(), 0, code);
+  }
+});
+
+test("an error that may have come after something was placed stays unconfirmed and keeps the obligation", async () => {
+  for (const code of [
+    "credential_invalid",
+    "timeout",
+    "network_error",
+    "provider_error",
+  ]) {
+    const world = await jobsWorld({ fetch: siteFetch() });
+    const provider = placementProvider({
+      onAction: (request) => {
+        if (request.kind === "setup-novamira")
+          throw new CliError(code, `stopped: ${code}`);
+      },
+    });
+    const instance = world.instance("instance-A", { provider });
+    const jobId = (await instance.engine.operations.startSetup(ALICE, INPUT))
+      .jobId;
+    await instance.engine.runAlarm();
+    assert.equal(
+      world.runtime.jobs.get(jobId).status,
+      "needs_verification",
+      code,
+    );
+    assert.equal(world.runtime.ledger.listForJob(jobId).length, 1, code);
+  }
 });
 
 test("a provider client that offers cleanupSetupLeftovers is cleaned through it", async () => {

@@ -64,7 +64,7 @@ export interface SchedulerDependencies {
     | "appendEvent"
     | "get"
   >;
-  readonly ledger: Pick<CleanupLedger, "leaseDue" | "recordAttempt">;
+  readonly ledger: Pick<CleanupLedger, "leaseDue" | "recordAttempt" | "defer">;
   readonly maintenance: Pick<RuntimeMaintenance, "sweep" | "nextWakeAt">;
   readonly handlers: JobHandlers;
   readonly now: Clock;
@@ -82,6 +82,13 @@ export interface SchedulerDependencies {
   readonly claimBatch?: number;
   /** How long aborted runners may take to settle. Default 15 s. */
   readonly graceMs?: number;
+  /**
+   * Stop claiming queued jobs when less than this is left before the deadline.
+   * A job claimed in the last minutes would be aborted mid-flight; left queued,
+   * the next alarm (armed at once, because a claimable job is due now) starts
+   * it with a whole budget. Default 3 minutes.
+   */
+  readonly claimMarginMs?: number;
   /** When idle, stay if the next thing is due within this long. Default 0. */
   readonly lingerMs?: number;
   /** Diagnostics only; never used to decide anything. */
@@ -130,6 +137,7 @@ export function createJobScheduler(
     cleanupConcurrency = 2,
     claimBatch = 4,
     graceMs = 15_000,
+    claimMarginMs = 3 * 60_000,
     lingerMs = 0,
   } = dependencies;
   const report = (where: string, error: unknown): void => {
@@ -248,10 +256,18 @@ export function createJobScheduler(
             cleaned += 1;
           } catch (error) {
             report("cleanup", error);
+            // An error that says "no retry will fix this soon" (it carries
+            // `retryAfterMs`) defers the obligation; every other failure backs
+            // off the usual way. Either way it is kept, never dropped.
+            const retryAfterMs = (error as { retryAfterMs?: unknown })
+              .retryAfterMs;
+            const reason = asCliError(error).message;
             guarded(
               "cleanup.attempt",
               () =>
-                ledger.recordAttempt(obligation.id, asCliError(error).message),
+                typeof retryAfterMs === "number"
+                  ? ledger.defer(obligation.id, retryAfterMs, reason)
+                  : ledger.recordAttempt(obligation.id, reason),
               undefined,
             );
           } finally {
@@ -278,12 +294,15 @@ export function createJobScheduler(
           }
           guarded("sweep", () => maintenance.sweep(), undefined);
 
-          // 3. queued jobs
-          const claimed = guarded(
-            "claim",
-            () => jobs.claimNextBatch(claimBatch, caps),
-            [] as Job[],
-          );
+          // 3. queued jobs (never in the last minutes: see `claimMarginMs`)
+          const claimed =
+            deadlineAt - t < claimMarginMs
+              ? []
+              : guarded(
+                  "claim",
+                  () => jobs.claimNextBatch(claimBatch, caps),
+                  [] as Job[],
+                );
           for (const job of claimed) launchJob(job);
 
           // 4. observer polls

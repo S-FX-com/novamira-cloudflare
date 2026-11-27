@@ -20,9 +20,23 @@
  * mutation observer re-applies (the vendored `src/web/static/datastar.js`
  * calls the plugin again for a changed `data-*` attribute); an identical value
  * would not restart anything. The next stream starts from there. A settled job
- * paints without any stream attribute and nothing is re-armed. This is read
- * from the vendored source and exercised in the node tests up to "stream one
- * ends with an element pointing at stream two"; the browser side was not run.
+ * paints without any stream attribute and nothing is re-armed.
+ *
+ * **Why repainting the host mid-stream is safe.** The push and restore pages
+ * repaint `#main` (outer) on every change, with the `data-init` host inside it.
+ * In the vendored morph (`dt` in `datastar.js`) an element that already exists
+ * is updated in place: it calls `setAttribute` only for attributes whose value
+ * differs, and it matches an id-less host (`<section>` / `<div>`) with its
+ * counterpart by tag and position among siblings. An unchanged `data-init` is
+ * therefore never touched and its mutation observer never fires; only the
+ * re-arm, whose URL differs, does. (A host that could not be matched would be
+ * inserted as a new element and would start a stream of its own; the page
+ * layouts keep the host in a fixed position, and the tests pin that the URL
+ * is identical on every mid-stream paint.)
+ *
+ * All of this was **read** from the vendored source and exercised in the node
+ * tests up to "stream one ends with an element pointing at stream two"; no
+ * browser was run.
  */
 
 import { CliError } from "../../errors.js";

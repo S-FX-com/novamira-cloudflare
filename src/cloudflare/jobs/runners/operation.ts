@@ -46,6 +46,7 @@ import {
   refusedBySettledStore,
 } from "./common.js";
 import type { JobClients } from "./common.js";
+import type { GuardedClient } from "../guarded-client.js";
 import { actorOfJob, type JobWorld } from "../world.js";
 
 export interface OperationMessages {
@@ -110,12 +111,17 @@ async function closeWorkflow(
   }
 }
 
-/** Settle a job after an error: dispatched -> `needs_verification`, else `failed`. */
+/**
+ * Settle a job after an error: `needs_verification` when a request was sent and
+ * its outcome is not known, `failed` otherwise (nothing was sent, or the one
+ * request that was attempted was refused before anything was applied).
+ */
 async function settleError(
   world: JobWorld,
   spec: OperationSpec<unknown>,
   job: Job,
   error: unknown,
+  guarded: GuardedClient | null,
 ): Promise<void> {
   if (refusedBySettledStore(error)) {
     // `recordIntent` already moved the job to needs_verification (or the job is
@@ -125,10 +131,17 @@ async function settleError(
     return;
   }
   const failure = failureOf(error);
-  const transition = world.jobs.settleFailure(job.id, {
-    message: failure.message,
-    result: failure,
-  });
+  const transition =
+    guarded !== null && guarded.unresolvedSteps().length === 0
+      ? world.jobs.finish(job.id, {
+          status: "failed",
+          message: failure.message,
+          result: failure,
+        })
+      : world.jobs.settleFailure(job.id, {
+          message: failure.message,
+          result: failure,
+        });
   const unverified = transition.applied
     ? transition.job.status === "needs_verification"
     : false;
@@ -184,6 +197,7 @@ export async function runOperationJob<Input>(
     }
     jobs.setMessage(job.id, spec.messages.starting);
     jobs.appendEvent(job.id, "info", spec.messages.starting);
+    let guarded: GuardedClient | null = null;
     try {
       const stale = await spec.verifyUnchanged(world, input);
       if (stale !== undefined) {
@@ -198,6 +212,7 @@ export async function runOperationJob<Input>(
       }
       signal.throwIfAborted();
       const clients = await buildJobClients(world, job, spec.profileOf(input));
+      guarded = clients.guarded;
       signal.throwIfAborted();
       const action = await spec.dispatch({
         world,
@@ -239,6 +254,7 @@ export async function runOperationJob<Input>(
         spec as OperationSpec<unknown>,
         job,
         abortError(signal, error),
+        guarded,
       );
     }
   });

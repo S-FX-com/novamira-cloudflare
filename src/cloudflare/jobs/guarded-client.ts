@@ -29,7 +29,7 @@
 
 import { createHash } from "node:crypto";
 
-import { CliError } from "../../errors.js";
+import { CliError, type ErrorCode } from "../../errors.js";
 import type { ActionRequest, ProviderClient } from "../../hosting/client.js";
 import type { ActionResult, OperationStatus } from "../../hosting/types.js";
 import { asRecord } from "../../json.js";
@@ -144,6 +144,26 @@ export class DispatchRefusedError extends CliError {
   }
 }
 
+/**
+ * Error codes a provider adapter throws only BEFORE it has sent anything that
+ * could change the site (each was checked against the adapters' preflights:
+ * the temporary-installer approval, a non-root or unsupported installation, a
+ * missing credential, an unsupported WordPress). A step that ends with one of
+ * these is *resolved*: nothing was applied, so the job is plainly `failed`.
+ *
+ * `credential_invalid` is deliberately absent. An HTTP 401 can arrive on any
+ * request of a multi-request setup, including after a helper was placed, so it
+ * stays an unknown outcome. `timeout`, `network_error` and `provider_error`
+ * are absent for the same reason.
+ */
+export const REFUSED_BEFORE_SEND: ReadonlySet<ErrorCode> = new Set([
+  "confirmation_required",
+  "usage_error",
+  "provider_unsupported",
+  "credential_missing",
+  "server_unsupported",
+]);
+
 export interface DispatchedStep {
   readonly step: string;
   readonly operationId: string | null;
@@ -175,6 +195,16 @@ export interface GuardHooks {
     step: string,
     request: ActionRequest,
     result: ActionResult,
+  ) => Promise<void> | void;
+  /**
+   * The provider refused the request before sending anything (see
+   * {@link REFUSED_BEFORE_SEND}); nothing was placed. Runs before the error
+   * propagates.
+   */
+  readonly onRefused?: (
+    step: string,
+    request: ActionRequest,
+    error: CliError,
   ) => Promise<void> | void;
 }
 
@@ -234,8 +264,18 @@ export function guardProviderClient(
       };
       dispatched.push(record);
 
-      // A rejection leaves the step unresolved: the provider may have applied it.
-      const result = await client.action(request);
+      // A rejection leaves the step unresolved (the provider may have applied
+      // it), except a refusal known to precede anything being sent.
+      let result: ActionResult;
+      try {
+        result = await client.action(request);
+      } catch (error) {
+        if (error instanceof CliError && REFUSED_BEFORE_SEND.has(error.code)) {
+          unresolved.delete(step);
+          await hooks.onRefused?.(step, request, error);
+        }
+        throw error;
+      }
 
       const operationId = result.operationId;
       if (operationId !== undefined && operationId !== "") {

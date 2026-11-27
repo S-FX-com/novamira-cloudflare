@@ -113,6 +113,12 @@ export async function runSetupJob(
           );
         }
       },
+      onRefused(_step, request) {
+        // Refused before anything was sent: there is nothing to clean up.
+        if (request.kind !== "setup-novamira") return;
+        for (const id of placed) ledger.clear(id);
+        placed = [];
+      },
       afterMutation(_step, request, result) {
         if (request.kind !== "setup-novamira" || placed.length === 0) return;
         const warnings = asRecord(result.raw)?.warnings;

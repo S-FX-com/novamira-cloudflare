@@ -43,6 +43,24 @@ export interface SetupCleanupClient {
   }): Promise<void>;
 }
 
+/** How long to leave an obligation alone when nothing can remove it automatically. */
+export const MANUAL_CLEANUP_RETRY_MS = 24 * 60 * 60_000;
+
+/**
+ * Thrown when a leftover cannot be removed by HQ at all (the provider adapter has
+ * no cleanup hook). The obligation is kept, the operator is told once, and the
+ * scheduler looks again only after {@link MANUAL_CLEANUP_RETRY_MS} rather than
+ * waking the alarm every few minutes for something no retry can fix.
+ */
+export class ManualCleanupError extends CliError {
+  readonly retryAfterMs = MANUAL_CLEANUP_RETRY_MS;
+
+  constructor(message: string) {
+    super("provider_unsupported", message);
+    this.name = "ManualCleanupError";
+  }
+}
+
 export function isSetupCleanupClient(
   client: ProviderClient,
 ): client is ProviderClient & SetupCleanupClient {
@@ -58,8 +76,7 @@ const viaProviderClient: CleanupExecutor = async ({
   signal,
 }) => {
   if (!isSetupCleanupClient(client))
-    throw new CliError(
-      "provider_unsupported",
+    throw new ManualCleanupError(
       `Novamira HQ cannot remove the temporary setup files from ${client.provider} automatically. Check the site's wp-content (mu-plugins and plugins) for files named novamira-hq-setup-* and remove them.`,
     );
   await client.cleanupSetupLeftovers({
@@ -126,12 +143,26 @@ export async function runCleanup(
     signal.throwIfAborted();
     await executor({ obligation, payload, client, signal });
   } catch (error) {
-    if (obligation.attempts === 0 && obligation.jobId !== null)
+    if (obligation.attempts === 0 && obligation.jobId !== null) {
       world.jobs.appendEvent(
         obligation.jobId,
         "warn",
-        "Temporary setup files may still be on the site. Novamira HQ will keep retrying their removal and shows any failure here.",
+        error instanceof ManualCleanupError
+          ? "Temporary setup files may still be on the site, and Novamira HQ cannot remove them for this provider. Remove them by hand (see the technical details)."
+          : "Temporary setup files may still be on the site. Novamira HQ will keep retrying their removal and shows any failure here.",
       );
+      if (error instanceof ManualCleanupError)
+        try {
+          world.audit.append({
+            actor: "system",
+            kind: "cleanup.manual_required",
+            subject: obligation.profile,
+            detail: { kind: obligation.kind, provider: obligation.provider },
+          });
+        } catch {
+          // Diagnostics only.
+        }
+    }
     throw error;
   }
   // Verified removal: only now does the obligation go away.

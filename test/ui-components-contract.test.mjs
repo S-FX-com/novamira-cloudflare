@@ -114,16 +114,7 @@ test("backup and restore outcomes use shared panels without misleading refresh a
     };
     for (const status of ["running", "succeeded", "needs_verification"]) {
       const markup = renderHtml(
-        renderRestore({
-          target,
-          job: {
-            review,
-            status,
-            message: "The outcome was not confirmed.",
-            startedAt: Date.now(),
-            finishedAt: null,
-          },
-        }),
+        renderRestore({ target, job: { review, status } }),
       );
       assert.match(markup, /ui-panel-body/);
       assert.match(markup, /<strong>example.com<\/strong>/);

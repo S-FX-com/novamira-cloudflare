@@ -350,6 +350,8 @@ export async function jobsWorld(options = {}) {
       random: (length) => randomBytes(length),
       sleep,
       onError: (where, error) => errors.push({ where, error }),
+      // Tests run short alarms; the production margin has its own test.
+      claimMarginMs: 0,
       ...(options.engine ?? {}),
       ...extra.engine,
     });

@@ -258,6 +258,26 @@ export class CleanupLedger {
     });
   }
 
+  /**
+   * Automatic removal is not possible right now (no provider hook): keep the
+   * obligation, record why (redacted), count it as an attempt and look again
+   * after `delayMs`. Never deletes anything.
+   */
+  defer(id: string, delayMs: number, reason: string): Obligation | undefined {
+    const now = this.#now();
+    const [row] = this.#sql
+      .exec<ObligationRow>(
+        `UPDATE cleanup_ledger SET attempts = attempts + 1, last_attempt_at = ?, last_error = ?, due_at = ?
+         WHERE id = ? RETURNING *`,
+        now,
+        safeMessage(reason, 500),
+        now + Math.max(0, delayMs),
+        id,
+      )
+      .toArray();
+    return row === undefined ? undefined : rowToObligation(row);
+  }
+
   /** When the alarm next needs to work an obligation, or `null`. */
   nextDueAt(now: number = this.#now()): number | null {
     const [row] = this.#sql

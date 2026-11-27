@@ -15,6 +15,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { CliError } from "../dist/errors.js";
+
 import {
   deferred,
   failedStatus,
@@ -230,6 +232,38 @@ test("a prepare that no longer holds fails the job and sends nothing", async () 
   assert.equal(job.status, "failed");
   assert.equal(pushes(provider).length, 0);
   assert.equal(world.runtime.jobs.hasDispatched(jobId), false);
+});
+
+test("a provider that refuses the push before sending anything is a failure, not an unknown outcome", async () => {
+  const provider = makeProvider({
+    onAction: (request) => {
+      if (request.kind === "push-environment")
+        throw new CliError(
+          "provider_unsupported",
+          "This plan does not include pushes.",
+        );
+    },
+  });
+  const world = await jobsWorld({ provider });
+  const { jobId } = await queuePush(world);
+  await world.engine.runAlarm();
+  const job = world.runtime.jobs.get(jobId);
+  assert.equal(job.status, "failed");
+  assert.equal(job.result.code, "provider_unsupported");
+  assert.match(job.message, /does not include pushes/);
+  // The destination is free: nothing was applied, so nothing needs verifying.
+  assert.ok((await world.ops.planPush(ALICE, { route: ROUTE.name })).plan);
+  // An error that may have come after the request went out is the other kind.
+  const unsure = makeProvider({
+    onAction: (request) => {
+      if (request.kind === "push-environment")
+        throw new CliError("network_error", "The connection was reset.");
+    },
+  });
+  const second = await jobsWorld({ provider: unsure });
+  const { jobId: id } = await queuePush(second);
+  await second.engine.runAlarm();
+  assert.equal(second.runtime.jobs.get(id).status, "needs_verification");
 });
 
 test("a full journal ends the job failed, not holding the target", async () => {

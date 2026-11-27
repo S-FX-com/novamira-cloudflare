@@ -48,6 +48,7 @@ function scheduler(world, handlers, options = {}) {
     },
     now: world.now,
     sleep: world.sleep,
+    claimMarginMs: 0,
     ...options,
   });
 }
@@ -459,6 +460,7 @@ test("a store failure inside a pass is diagnostics, not an alarm failure", async
     },
     now: world.now,
     sleep: fakeSleep(world.now),
+    claimMarginMs: 0,
     onError: (where) => errors.push(where),
   }).runUntil(world.now() + 60_000);
   assert.ok(report.passes >= 1);
@@ -501,4 +503,35 @@ test("each pass refreshes heartbeats before the sweeper can judge them", async (
     sleep: world.sleep,
   }).runUntil(world.now() + 60_000);
   assert.deepEqual(calls.slice(0, 2), ["heartbeat", "sweep"]);
+});
+
+test("nothing is claimed in the last minutes of the alarm: the job stays queued for the next one", async () => {
+  const world = await world0();
+  const job = enqueue(world, "setup", 1);
+  const started = [];
+  const report = await scheduler(
+    world,
+    { run: async (claimed) => started.push(claimed.id) },
+    { claimMarginMs: 180_000 },
+  ).runUntil(world.now() + 120_000);
+  assert.deepEqual(started, []);
+  assert.equal(report.started, 0);
+  assert.equal(world.runtime.jobs.get(job.id).status, "queued");
+  // Due now: the next alarm is armed at once, and it has the whole budget.
+  assert.ok(world.runtime.maintenance.nextWakeAt() <= world.now());
+  const fresh = await scheduler(
+    world,
+    {
+      run: async (claimed) => {
+        started.push(claimed.id);
+        world.runtime.jobs.finish(claimed.id, {
+          status: "succeeded",
+          message: "ok",
+        });
+      },
+    },
+    { claimMarginMs: 180_000 },
+  ).runUntil(world.now() + 14 * 60_000);
+  assert.deepEqual(started, [job.id]);
+  assert.equal(fresh.started, 1);
 });
