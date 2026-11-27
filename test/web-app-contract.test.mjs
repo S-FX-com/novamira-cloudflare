@@ -709,6 +709,30 @@ test("an event stream ends when the context signal aborts, and a patch after tha
   }
 });
 
+test("the app hands every event-stream handler to waitUntil, and only those", async () => {
+  const held = [];
+  const f = await fixture({
+    extraRoutes: TEST_ROUTES,
+    waitUntil: (work) => held.push(work),
+  });
+  try {
+    f.runtime.acknowledgements.record(actorKey(actor()));
+    await (await f.app.handle(webRequest("/about"))).text();
+    await (await f.app.handle(webRequest("/test/text"))).text();
+    assert.equal(held.length, 0, "pages and JSON do not run in a stream");
+    const response = await f.app.handle(
+      webRequest("/_dashboard/sites?include_envs=1", {
+        headers: { [TOKEN_HEADER]: TOKEN },
+      }),
+    );
+    await response.text();
+    assert.equal(held.length, 1);
+    await held[0];
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("a route's maxDurationMs and the app's sseMaxDurationMs close a stream cleanly", async () => {
   const f = await fixture({ extraRoutes: TEST_ROUTES });
   try {

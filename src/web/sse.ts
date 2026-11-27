@@ -104,6 +104,15 @@ export interface SseStreamOptions {
    * reaching here is a bug; the stream is closed and this is told, nothing more.
    */
   readonly onError?: (error: unknown) => void;
+  /**
+   * Hand the running handler to the platform so it is not cut short when the
+   * response ends. The handler of a mutation route does its work *inside* the
+   * stream (a save, a validation, a repaint); a client that closes its tab
+   * mid-way must not abandon that work half done. The promise settles when the
+   * handler has finished and never rejects. In a Durable Object this is
+   * `(work) => ctx.waitUntil(work)`.
+   */
+  readonly waitUntil?: (work: Promise<void>) => void;
 }
 
 /**
@@ -209,10 +218,14 @@ export function streamSse(
       // An async wrapper, so a handler that throws before its first `await`
       // is a rejection here rather than an exception in the SDK's `start`.
       const running = (async () => handler(stream))();
-      running.then(finish, (error: unknown) => {
-        if (!closed) options.onError?.(error);
-        finish();
+      const settled = running.then(finish, (error: unknown) => {
+        try {
+          if (!closed) options.onError?.(error);
+        } finally {
+          finish();
+        }
       });
+      options.waitUntil?.(settled);
       await ended;
     },
     {

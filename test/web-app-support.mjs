@@ -202,6 +202,9 @@ export async function fixture(options = {}) {
     ...(options.sseMaxDurationMs === undefined
       ? {}
       : { sseMaxDurationMs: options.sseMaxDurationMs }),
+    ...(options.waitUntil === undefined
+      ? {}
+      : { waitUntil: options.waitUntil }),
     onDiagnostic:
       options.onDiagnostic ??
       ((label, payload) => {

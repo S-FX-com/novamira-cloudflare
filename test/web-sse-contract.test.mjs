@@ -469,6 +469,54 @@ test("maxDurationMs closes the stream cleanly and fires onAbort", async () => {
   assert.equal(aborts, 1);
 });
 
+test("waitUntil receives the running handler, which finishes its work after the client is gone", async () => {
+  const held = [];
+  const events = [];
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const response = streamSse(
+    async (stream) => {
+      stream.patchSignals({ one: 1 });
+      await gate;
+      // The tab was closed by now, but the work still completes.
+      events.push("work finished");
+    },
+    { waitUntil: (work) => held.push(work) },
+  );
+  assert.equal(held.length, 1, "handed over once, as soon as it started");
+  const reader = response.body.getReader();
+  await reader.read();
+  await reader.cancel("tab closed");
+  assert.deepEqual(events, []);
+  let settled = false;
+  void held[0].then(() => {
+    settled = true;
+  });
+  await tick();
+  assert.equal(settled, false, "the held work is still pending");
+  release();
+  await held[0];
+  assert.deepEqual(events, ["work finished"]);
+});
+
+test("the held work never rejects, even when the handler throws", async () => {
+  const held = [];
+  const errors = [];
+  await run(
+    () => {
+      throw new Error("handler exploded");
+    },
+    {
+      waitUntil: (work) => held.push(work),
+      onError: (error) => errors.push(error),
+    },
+  );
+  await held[0];
+  assert.equal(errors.length, 1);
+});
+
 test("SseStream exposes exactly three methods", async () => {
   let seen;
   await run((stream) => {

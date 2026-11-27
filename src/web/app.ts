@@ -33,10 +33,21 @@
  *
  * **What the app does not build.** The providers service, the setup-job service,
  * the push-execution service and the restore service belong to other parts of
- * the system and are injected. In particular the provider service must be
- * composed with `onMutated: () => inventory.invalidate()` (or the app's own
- * `sites.invalidate`): the inventory is the shared cache, and a provider edit
- * must bump its epoch.
+ * the system and are injected.
+ *
+ * **Composition contract for the provider hook.** The inventory is a shared,
+ * durable cache, and a provider edit must empty it *through the sites service*:
+ * `sites.invalidate(change?)` bumps the epoch, drops the cached listings AND
+ * drops the stored snapshots (`__all__`, and the named profile's own when
+ * `change.profile` is given). Calling `inventory.invalidate()` directly is not
+ * enough: it keeps every snapshot (they are the stale fallback), so after a
+ * credential change `/sites` would paint the previous account's sites, and they
+ * would come back as the "stale" listing whenever the new one failed. So the
+ * order is: build `sites` with `createSitesService({store, hosting, inventory,
+ * now})`; build the providers service with `onMutated: (change) =>
+ * sites.invalidate(change)` (the current hook takes no argument: pass
+ * `() => sites.invalidate()`); give the same `sites` to the push-execution
+ * service's environment resolver; and pass it to this app as `sites`.
  *
  * **Guards that stay.** Every `/_dashboard/*` row requires the CSRF token, GET
  * included, in the `X-Novamira-Dashboard-Token` header (never the body, never a
@@ -152,6 +163,13 @@ export interface DashboardAppDependencies {
   readonly setupPollMs?: number;
   /** Close any event stream that runs this long (a route may ask for less). Default: no limit. */
   readonly sseMaxDurationMs?: number;
+  /**
+   * Keep an event-stream handler alive after its response ends, so a client that
+   * disconnects mid-save does not cut the work short. The Durable Object passes
+   * `(work) => this.ctx.waitUntil(work)`. Optional; without it the platform may
+   * cancel the handler's remaining work when the stream is dropped.
+   */
+  readonly waitUntil?: (work: Promise<void>) => void;
   /** Diagnostics sink: a code and a path, never a message body. */
   readonly onDiagnostic?: (label: string, payload: unknown) => void;
   /** Extra routes, for a contract test's guard cases. Production passes none. */
@@ -401,6 +419,7 @@ export function createDashboardApp(
         ...(app.sseMaxDurationMs === undefined
           ? {}
           : { sseMaxDurationMs: app.sseMaxDurationMs }),
+        ...(app.waitUntil === undefined ? {} : { waitUntil: app.waitUntil }),
         ...(app.onDiagnostic === undefined
           ? {}
           : { onDiagnostic: app.onDiagnostic }),

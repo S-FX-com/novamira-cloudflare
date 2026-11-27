@@ -41,6 +41,8 @@ export interface ResponseAdapterOptions {
   readonly abort: () => void;
   /** Default time budget for an event stream that does not state its own. */
   readonly sseMaxDurationMs?: number;
+  /** Keeps an event stream's handler alive past the end of the response; see `SseStreamOptions`. */
+  readonly waitUntil?: (work: Promise<void>) => void;
   readonly onDiagnostic?: (label: string, payload: unknown) => void;
 }
 
@@ -114,6 +116,9 @@ export function toWebResponse(
       return streamSse((stream) => result.run(stream), {
         signal: options.signal,
         onAbort: options.abort,
+        ...(options.waitUntil === undefined
+          ? {}
+          : { waitUntil: options.waitUntil }),
         onError: (error) => {
           options.onDiagnostic?.("dashboard", {
             stream: "sse",
