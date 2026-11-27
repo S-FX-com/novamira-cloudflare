@@ -16,11 +16,10 @@
  * a whole multi-step setup without ordering guesswork, and the two outbound
  * non-provider requests (the canonical source HEAD and the one unauthenticated
  * compatibility read) go either to a literal `fetch` double or to a loopback
- * `node:http` server. No socket ever leaves 127.0.0.1.
+ * scripted fetch. No socket is opened.
  */
 
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
 import test from "node:test";
 
 import { handoffData } from "../dist/provisioning/handoff.js";
@@ -312,22 +311,6 @@ function forbiddenFetch() {
   return impl;
 }
 
-/** Serve loopback responses, recording what was asked for. */
-async function withServer(handler, body) {
-  const requests = [];
-  const server = createServer((request, response) => {
-    requests.push({ method: request.method, url: request.url });
-    handler(request, response);
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  try {
-    return await body({ base, requests });
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-  }
-}
-
 /* -------------------------------------------------------------------------- */
 /* Harness                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -367,8 +350,6 @@ async function run(client, request, fetchImpl) {
     return { ok: false, error };
   }
 }
-
-const originHolder = { value: "" };
 
 /* -------------------------------------------------------------------------- */
 /* Existing installations                                                     */
@@ -493,96 +474,114 @@ test("a default run issues exactly the Phase B sequence and hands off", async ()
   // The whole flow with only an environment: the alias resolves to the
   // canonical download endpoint, that endpoint is HEAD-checked, the site URL is
   // discovered from `wp option get home`, and the compatibility document is
-  // read from the discovered URL.
-  await withServer(
-    (request, response) => {
-      if (request.url === PROTECTED_RESOURCE_PATH) {
-        response.writeHead(200, { "content-type": "application/json" });
-        response.end(JSON.stringify(metadataDocument(originHolder.value)));
-        return;
+  // read from the discovered URL. The site is a public https host reached
+  // through a scripted fetch: no socket is opened, and a loopback or http site
+  // is refused before any of this (see the refusal cases below).
+  const base = "https://site.example.test";
+  const sourceChecks = [];
+  const siteRequests = [];
+  const client = fakeClient({
+    wpCli: happyScript({
+      siteUrl: base,
+      host: "site.example.test",
+      source: NOVAMIRA_DOWNLOAD_URL,
+    }),
+  });
+  const outcome = await run(
+    client,
+    { envId: "env-abc123", validateSource: true },
+    async (target, init = {}) => {
+      const method = init.method ?? "GET";
+      if (target === NOVAMIRA_DOWNLOAD_URL) {
+        sourceChecks.push({ method, url: target });
+        return httpResponse({ status: 405 });
       }
-      response.writeHead(200).end();
-    },
-    async ({ base, requests }) => {
-      originHolder.value = base;
-      const sourceChecks = [];
-      const client = fakeClient({
-        wpCli: happyScript({
-          siteUrl: base,
-          host: "127.0.0.1",
-          source: NOVAMIRA_DOWNLOAD_URL,
-        }),
-      });
-      const outcome = await run(
-        client,
-        { envId: "env-abc123", validateSource: true },
-        async (target, init = {}) => {
-          if (target === NOVAMIRA_DOWNLOAD_URL) {
-            sourceChecks.push({ method: init.method ?? "GET", url: target });
-            return httpResponse({ status: 405 });
-          }
-          return fetch(target, init);
-        },
-      );
-      assert.equal(outcome.ok, true, String(outcome.error));
-
-      // The provider sequence, exactly, in order. The install line carries no
-      // `--activate`: activation is deferred to an observable call of its own.
-      assert.deepEqual(client.commands(), [
-        PHP_VERSION_COMMAND,
-        EXISTING_NOVAMIRA_COMMAND,
-        "wp option get siteurl",
-        `wp plugin install ${NOVAMIRA_DOWNLOAD_URL}`,
-        "wp plugin status novamira",
-        "wp plugin activate novamira",
-        "wp option get home",
-        "wp option update novamira_ai_abilities_enabled 1",
-        "wp option update novamira_ai_abilities_domain 127.0.0.1",
-      ]);
-      for (const command of client.commands())
-        assert.doesNotMatch(command, /--activate(-network)?\b/);
-      assert.deepEqual(sourceChecks, [
-        { method: "HEAD", url: NOVAMIRA_DOWNLOAD_URL },
-      ]);
-      assert.deepEqual(requests, [
-        { method: "GET", url: PROTECTED_RESOURCE_PATH },
-      ]);
-
-      assert.deepEqual(outcome.data, {
-        hosting_profile: "prod",
-        env: "env-abc123",
-        url: base,
-        plugin: {
-          slug: "novamira",
-          source: NOVAMIRA_DOWNLOAD_URL,
-          version: "1.11.1",
-          activated: true,
-          network_activated: false,
-        },
-        ai_abilities: { enabled: true, domain: "127.0.0.1" },
-        compatibility: {
-          status: "supported",
-          metadata_url: `${base}${PROTECTED_RESOURCE_PATH}`,
-          plugin_version: "1.11.1",
-          rest_api_version: 1,
-          wordpress_version: "6.9",
-          minimum_wordpress_version: "6.9",
-          features: {
-            abilities_bearer_auth: true,
-            agent_context: true,
-            rest_skills: true,
-            generalized_execution_shim: true,
-          },
-        },
-        ready: true,
-        next_step: {
-          tool: "novamira",
-          command: ["novamira", "auth", "login", base],
-          command_line: `novamira auth login ${base}`,
-        },
-      });
+      siteRequests.push({ method, url: target });
+      if (target === `${base}${PROTECTED_RESOURCE_PATH}`)
+        return httpResponse({ body: metadataDocument(base) });
+      return httpResponse({ status: 404 });
     },
   );
+  assert.equal(outcome.ok, true, String(outcome.error));
+
+  // The provider sequence, exactly, in order. The install line carries no
+  // `--activate`: activation is deferred to an observable call of its own.
+  assert.deepEqual(client.commands(), [
+    PHP_VERSION_COMMAND,
+    EXISTING_NOVAMIRA_COMMAND,
+    "wp option get siteurl",
+    `wp plugin install ${NOVAMIRA_DOWNLOAD_URL}`,
+    "wp plugin status novamira",
+    "wp plugin activate novamira",
+    "wp option get home",
+    "wp option update novamira_ai_abilities_enabled 1",
+    "wp option update novamira_ai_abilities_domain site.example.test",
+  ]);
+  for (const command of client.commands())
+    assert.doesNotMatch(command, /--activate(-network)?\b/);
+  assert.deepEqual(sourceChecks, [
+    { method: "HEAD", url: NOVAMIRA_DOWNLOAD_URL },
+  ]);
+  assert.deepEqual(siteRequests, [
+    { method: "GET", url: `${base}${PROTECTED_RESOURCE_PATH}` },
+  ]);
+
+  assert.deepEqual(outcome.data, {
+    hosting_profile: "prod",
+    env: "env-abc123",
+    url: base,
+    plugin: {
+      slug: "novamira",
+      source: NOVAMIRA_DOWNLOAD_URL,
+      version: "1.11.1",
+      activated: true,
+      network_activated: false,
+    },
+    ai_abilities: { enabled: true, domain: "site.example.test" },
+    compatibility: {
+      status: "supported",
+      metadata_url: `${base}${PROTECTED_RESOURCE_PATH}`,
+      plugin_version: "1.11.1",
+      rest_api_version: 1,
+      wordpress_version: "6.9",
+      minimum_wordpress_version: "6.9",
+      features: {
+        abilities_bearer_auth: true,
+        agent_context: true,
+        rest_skills: true,
+        generalized_execution_shim: true,
+      },
+    },
+    ready: true,
+    next_step: {
+      tool: "novamira",
+      command: ["novamira", "auth", "login", base],
+      command_line: `novamira auth login ${base}`,
+    },
+  });
+});
+
+test("a site WordPress reports on loopback, plain http or a non-443 port stops setup before any site request", async () => {
+  // The provider says the site's home URL is something this service cannot or
+  // must not reach. The run fails at the site-URL step with usage_error, and
+  // the site is never contacted: the compatibility read is not attempted.
+  for (const home of [
+    "http://127.0.0.1:8080",
+    "http://localhost",
+    "https://localhost",
+    "http://staging.example.com",
+    "https://site.example.test:8443",
+    "https://10.0.0.5",
+  ]) {
+    const client = fakeClient({
+      wpCli: happyScript({ siteUrl: home, host: "x" }),
+    });
+    const fetchImpl = forbiddenFetch();
+    const outcome = await run(client, { envId: "env-1" }, fetchImpl);
+    assert.equal(outcome.ok, false, home);
+    assert.equal(outcome.error.code, "usage_error", home);
+    assert.deepEqual(fetchImpl.calls, [], `${home}: no request was made`);
+  }
 });
 
 test("the site URL comes from WordPress; a url smuggled into the request is ignored", async () => {
