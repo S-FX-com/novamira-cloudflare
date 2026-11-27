@@ -177,7 +177,16 @@ export interface HttpClient {
   ): Promise<HttpResponse<T>>;
 }
 
+/** The most a caller may configure. */
 export const HTTP_RESPONSE_CEILING_BYTES = 25 * 1024 * 1024;
+
+/**
+ * What a response may carry unless a caller says otherwise. A body is read whole
+ * (and redacted, and parsed) inside a 128 MB isolate that also serves the
+ * dashboard, so the default is well under the maximum: provider payloads are
+ * paginated and logs are line-limited.
+ */
+export const DEFAULT_RESPONSE_CEILING_BYTES = 8 * 1024 * 1024;
 
 export const DEFAULT_RETRY_POLICY: RetryPolicy = {
   maxAttempts: 3,
@@ -364,7 +373,7 @@ class ProviderHttpClient implements HttpClient {
     );
     this.retry = mergeRetryPolicy(DEFAULT_RETRY_POLICY, options.retry);
     this.responseCeilingBytes =
-      options.responseCeilingBytes ?? HTTP_RESPONSE_CEILING_BYTES;
+      options.responseCeilingBytes ?? DEFAULT_RESPONSE_CEILING_BYTES;
     if (
       !Number.isSafeInteger(this.responseCeilingBytes) ||
       this.responseCeilingBytes < 1 ||

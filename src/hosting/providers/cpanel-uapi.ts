@@ -183,6 +183,45 @@ export function parseToolkitInstallations(
 const CERTIFICATE_CODES =
   /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS|UNABLE_TO_GET_ISSUER/;
 
+/**
+ * What a hosted deployment can honestly say when a panel does not answer.
+ *
+ * A Worker's `fetch` reports a failed handshake as a bare network error with no
+ * Node-style TLS code, so "the certificate is bad" can never be told apart from
+ * "the server is down" or "the port is closed". What is knowable is what this
+ * deployment supports at all: a public host name (never an IP address) with a
+ * certificate from a trusted authority (there is no way to trust a self-signed
+ * one), on a panel port, from a server that accepts connections from the
+ * internet.
+ */
+export const PANEL_REACHABILITY =
+  "This deployment reaches a panel only by its public host name (not an IP address), with a certificate from a trusted authority (self-signed certificates are not supported), on port 443, 2083, 2087 or 8443, and only if the server accepts connections from the internet.";
+
+/** The error for a panel that did not answer. The real cause stays attached. */
+export function panelUnreachable(
+  label: "cPanel" | "WHM",
+  cause: unknown,
+): CliError {
+  return new CliError(
+    "network_error",
+    `The ${label} address could not be reached. ${PANEL_REACHABILITY}`,
+    { cause },
+  );
+}
+
+/**
+ * A transport failure of the shared HTTP client: no HTTP status was ever
+ * received. Timeouts and cancellations are other failures and are not matched.
+ */
+export function transportUnreachable(error: unknown): boolean {
+  return (
+    error instanceof CliError &&
+    error.code === "network_error" &&
+    error.retryable &&
+    error.details?.status === undefined
+  );
+}
+
 export function certificateFailure(error: unknown): boolean {
   for (
     let current: unknown = error, depth = 0;
@@ -221,11 +260,8 @@ async function guarded<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    if (certificateFailure(error))
-      throw new CliError(
-        "network_error",
-        "The cPanel address has no valid certificate for its name. Use the address with a valid certificate, usually https://cpanel.<your domain>, or ask your host which address to use.",
-      );
+    if (certificateFailure(error) || transportUnreachable(error))
+      throw panelUnreachable("cPanel", error);
     if (error instanceof CliError) {
       // The shared HTTP client records the response status in `details.status`.
       const status = error.details?.status;

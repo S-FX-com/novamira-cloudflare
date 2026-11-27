@@ -15,6 +15,7 @@ import {
   PROVIDER_API_HOSTS,
   createEgressFetch,
   createProviderFetch,
+  createSiteFetch,
   createTransferFetch,
 } from "../dist/cloudflare/egress/index.js";
 
@@ -848,4 +849,25 @@ test("each created fetch has its own budget", async () => {
   assert.equal(inFlight, 2);
   gate.resolve();
   await Promise.all(pending);
+});
+
+test("the provisioning seam fetch reaches any public https host on 443 and nothing else", async () => {
+  const requested = [];
+  const fetcher = createSiteFetch(async (url) => {
+    requested.push(url);
+    return new Response("{}");
+  }, SHORT);
+  for (const url of [
+    "https://blog.example.org/.well-known/oauth-protected-resource",
+    "https://license.dynamic.ooo/api/novamira/download",
+  ])
+    await (await fetcher(url, { redirect: "manual" })).text();
+  for (const [url, reason] of [
+    ["http://blog.example.org/", "scheme"],
+    ["https://127.0.0.1/", "ip_literal"],
+    ["https://blog.example.org:8443/", "port"],
+    ["https://blog.local/", "forbidden_host"],
+  ])
+    await assert.rejects(fetcher(url), { reason }, url);
+  assert.equal(requested.length, 2);
 });

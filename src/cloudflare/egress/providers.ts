@@ -105,6 +105,20 @@ export function createProviderFetch<F extends HttpFetch>(
 }
 
 /**
+ * The fetch for the provisioning seam (`HttpFetch` in `provisioning/http.ts`):
+ * the unauthenticated readiness and discovery reads of a member's WordPress
+ * site and the plugin source check. Any public host name on 443, nothing else.
+ * The composition root passes `createSiteFetch(globalHttpFetch)` as the
+ * `fetch` dependency of setup and discovery.
+ */
+export function createSiteFetch<F extends HttpFetch>(
+  base: F,
+  options?: ProviderFetchOptions,
+): F {
+  return createEgressFetch(base, { purpose: "site", ...carry(options) });
+}
+
+/**
  * The official Novamira archive: the publisher endpoint and the object store it
  * redirects to (both pinned again, with their path rules, by
  * `downloadNovamiraArchive`).
