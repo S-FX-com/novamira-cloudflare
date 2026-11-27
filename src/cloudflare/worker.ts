@@ -15,6 +15,7 @@
  * the pipeline's `protocol` option: the one place those are added.
  */
 
+import type { Actor as WireActor } from "./auth/index.js";
 import type { Env } from "./env.js";
 import { logToRuntime } from "./worker/log.js";
 import { createWorkerHandler, type WorkspaceStub } from "./worker/pipeline.js";
@@ -47,6 +48,32 @@ export function handleRequest(
   ctx?: ExecutionContext,
 ): Promise<Response> {
   return handler(request, env, ctx);
+}
+
+/**
+ * For the OAuth provider wrapper: the Host / Origin / Fetch-Site guards as a
+ * ready response (`null` = pass). Run it BEFORE `OAuthProvider.fetch`, because
+ * the library does not check `Host` and answers `/oauth/token`, `/.well-known/*`
+ * and `/mcp` itself.
+ */
+export function guardRequest(request: Request, env: Env): Response | null {
+  return handler.guard(request, env);
+}
+
+/**
+ * For the MCP API handler: forward an authenticated `/mcp` request to the
+ * Workspace with a signed `channel: "mcp"` actor (cookies, credentials and any
+ * inbound `x-hq-*` header are dropped first). The Workspace re-checks the grant
+ * on every request and answers 401 when it is no longer active.
+ */
+export async function forwardToWorkspace(
+  request: Request,
+  env: Env,
+  actor: WireActor,
+): Promise<Response> {
+  return workspaceStub(env).fetch(
+    await handler.workspaceRequest(request, env, actor),
+  );
 }
 
 export default {

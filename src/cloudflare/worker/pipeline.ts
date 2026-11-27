@@ -65,6 +65,7 @@ import {
   type AuthEnv,
   type AuthEvent,
   type AuthRouteDeps,
+  type Actor as WireActor,
   type FetchLike,
   type JwksProvider,
 } from "../auth/index.js";
@@ -74,6 +75,7 @@ import { isLoginHint } from "../auth/entra.js";
 import {
   defaultClock,
   defaultRandomBytes,
+  type Bytes,
   type Clock,
   type RandomBytes,
 } from "../auth/encoding.js";
@@ -224,6 +226,26 @@ function authEventToLog(event: AuthEvent): LogEvent {
   }
 }
 
+/**
+ * The request to hand to the Workspace stub: every inbound `x-hq-*` header
+ * stripped, `Cookie` and `Authorization` never forwarded, the signed actor
+ * headers added. The session path uses it, and so does the MCP composition for
+ * the library-authenticated `/mcp` traffic (actor `channel: "mcp"`).
+ */
+export async function workspaceRequest(
+  request: Request,
+  actor: WireActor,
+  key: Bytes,
+  now: number,
+): Promise<Request> {
+  const inbound = new Headers(request.headers);
+  // `headersForActor` strips x-hq-*; the credentials are ours to drop.
+  inbound.delete("cookie");
+  inbound.delete("authorization");
+  const headers = await headersForActor(inbound, actor, now, key);
+  return new Request(request, { headers });
+}
+
 export function createPipeline(deps: PipelineDeps): Pipeline {
   const { config } = deps;
   const now = deps.now ?? defaultClock;
@@ -356,19 +378,16 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     url: URL,
     sid: string,
   ): Promise<Response> {
-    const inbound = new Headers(request.headers);
-    // `headersForActor` strips x-hq-*; the credentials are ours to drop.
-    inbound.delete("cookie");
-    inbound.delete("authorization");
-    const headers = await headersForActor(
-      inbound,
-      { channel: "session", sid },
-      now(),
-      config.sessionKey,
-    );
     const upstream = await deps
       .workspace()
-      .fetch(new Request(request, { headers }));
+      .fetch(
+        await workspaceRequest(
+          request,
+          { channel: "session", sid },
+          config.sessionKey,
+          now(),
+        ),
+      );
     const refusal = sessionRefusal(request, url, upstream);
     if (refusal !== null) {
       return refusal;
@@ -490,11 +509,31 @@ export interface WorkerHandlerOptions<E extends AuthEnv> {
   readonly log?: LogSink;
 }
 
-export type WorkerHandler<E extends AuthEnv> = (
+export type WorkerHandlerFunction<E extends AuthEnv> = (
   request: Request,
   env: E,
   ctx?: unknown,
 ) => Promise<Response>;
+
+/**
+ * The handler plus the two helpers the OAuth/MCP composition needs around it:
+ *
+ * - `guard(request, env)`: the Host / Origin / Fetch-Site guards as a ready
+ *   response (`null` when the request passes). Call it FIRST, in front of
+ *   `OAuthProvider.fetch`: the library answers `/oauth/token`,
+ *   `/.well-known/*` and `/mcp` itself and does not check `Host`. A broken
+ *   configuration answers the generic 503 here too.
+ * - `workspaceRequest(request, env, actor)`: the signed request to hand to the
+ *   Workspace stub for an authenticated `/mcp` call (actor `channel: "mcp"`).
+ */
+export type WorkerHandler<E extends AuthEnv> = WorkerHandlerFunction<E> & {
+  guard(request: Request, env: E): Response | null;
+  workspaceRequest(
+    request: Request,
+    env: E,
+    actor: WireActor,
+  ): Promise<Request>;
+};
 
 /**
  * The plain `(request, env, ctx)` function the Worker entry exports, and the
@@ -511,12 +550,15 @@ export function createWorkerHandler<E extends AuthEnv>(
   options: WorkerHandlerOptions<E>,
 ): WorkerHandler<E> {
   const sink = options.log ?? noopSink;
-  let state:
-    { readonly pipeline: Pipeline } | { readonly failed: true } | undefined;
+  type Built =
+    | {
+        readonly pipeline: Pipeline;
+        readonly config: AuthConfig;
+      }
+    | { readonly failed: true };
+  let state: Built | undefined;
 
-  function build(
-    env: E,
-  ): { readonly pipeline: Pipeline } | { readonly failed: true } {
+  function build(env: E): Built {
     let config: AuthConfig;
     try {
       config = parseAuthConfig(env);
@@ -536,6 +578,7 @@ export function createWorkerHandler<E extends AuthEnv>(
     });
     const protocol = options.protocol;
     return {
+      config,
       pipeline: createPipeline({
         config,
         jwks,
@@ -555,18 +598,45 @@ export function createWorkerHandler<E extends AuthEnv>(
     };
   }
 
-  return async function handle(
+  const now = options.now ?? defaultClock;
+
+  async function handle(
     request: Request,
     env: E,
     ctx?: unknown,
   ): Promise<Response> {
     state ??= build(env);
     if ("failed" in state) {
-      const wantsHtml = (request.headers.get("accept") ?? "").includes(
-        "text/html",
-      );
-      return finalizeResponse(unavailableResponse(wantsHtml));
+      return finalizeResponse(unavailableResponse(prefersHtml(request)));
     }
     return state.pipeline(request, ctx);
-  };
+  }
+
+  return Object.assign(handle, {
+    guard(request: Request, env: E): Response | null {
+      state ??= build(env);
+      if ("failed" in state) {
+        return finalizeResponse(unavailableResponse(prefersHtml(request)));
+      }
+      const failure = runGuards(request, state.config.origin);
+      return failure === null
+        ? null
+        : finalizeResponse(guardFailureResponse(failure));
+    },
+    workspaceRequest(
+      request: Request,
+      env: E,
+      actor: WireActor,
+    ): Promise<Request> {
+      state ??= build(env);
+      if ("failed" in state) {
+        return Promise.reject(new Error("configuration_invalid"));
+      }
+      return workspaceRequest(request, actor, state.config.sessionKey, now());
+    },
+  });
+}
+
+function prefersHtml(request: Request): boolean {
+  return (request.headers.get("accept") ?? "").includes("text/html");
 }

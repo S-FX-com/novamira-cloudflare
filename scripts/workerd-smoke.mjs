@@ -284,6 +284,11 @@ export class Workspace extends BaseWorkspace {
                 headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
               });
             }
+            case "/_dashboard/echo-text":
+              return new Response(request.body, { headers: { "content-type": "text/plain" } });
+            case "/_probe/stale":
+              deps.sql.exec("UPDATE sessions SET revalidate_at = ?", Date.now() - 1000);
+              return Response.json({ ok: true });
             case "/_probe/sse-state":
               return Response.json(sseState);
             case "/_probe/wake":
@@ -1006,6 +1011,139 @@ async function run() {
       doEnv.keyRing,
     );
     note(`Durable Object env binding names: ${doEnv.envKeys.join(", ")}`);
+
+    /* ---- request bodies through the Worker and the Durable Object ---------- */
+    {
+      const token = createHmac(
+        "sha256",
+        Buffer.from(SESSION_SIGNING_KEY, "base64"),
+      )
+        .update(`csrf:${sid}`)
+        .digest("hex");
+      const big = "0123456789abcdef".repeat(12_800); // 200 KiB
+      const noToken = await b.request("/_dashboard/echo-text", {
+        kind: "xhr",
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "hello",
+      });
+      check(
+        "a mutating /_dashboard request without the CSRF header is refused by the Worker",
+        noToken.status === 403 &&
+          JSON.parse(await noToken.text()).code === "csrf_invalid",
+        noToken.status,
+      );
+      const small = await b.request("/_dashboard/echo-text", {
+        kind: "xhr",
+        method: "POST",
+        headers: {
+          "x-novamira-dashboard-token": token,
+          "content-type": "text/plain",
+        },
+        body: "hello",
+      });
+      check(
+        "a POST body reaches the application intact through the Worker and the Durable Object",
+        small.status === 200 && (await small.text()) === "hello",
+        small.status,
+      );
+      const large = await b.request("/_dashboard/echo-text", {
+        kind: "xhr",
+        method: "POST",
+        headers: {
+          "x-novamira-dashboard-token": token,
+          "content-type": "text/plain",
+          "content-length": String(big.length),
+        },
+        body: big,
+      });
+      const echoed = await large.text();
+      check(
+        "a 200 KiB POST body arrives byte for byte",
+        large.status === 200 && echoed.length === big.length && echoed === big,
+        { status: large.status, length: echoed.length },
+      );
+    }
+
+    /* ---- silent re-validation: no redirect loop ---------------------------- */
+    {
+      const sessionBefore = b.jar.get("__Host-hq_session");
+      await (await b.request("/_probe/stale", { kind: "xhr" })).arrayBuffer();
+      const fetchAnswer = await b.request("/_dashboard/sites", { kind: "xhr" });
+      check(
+        "a stale session: a fetch gets 401 reauthentication_required and keeps its cookie",
+        fetchAnswer.status === 401 &&
+          JSON.parse(await fetchAnswer.text()).code ===
+            "reauthentication_required" &&
+          b.jar.get("__Host-hq_session") === sessionBefore,
+        fetchAnswer.status,
+      );
+      const stale = await b.request("/providers");
+      const staleLocation = new URL(
+        stale.headers.get("location") ?? "https://invalid.example/",
+      );
+      check(
+        "a stale session: a navigation is redirected to the silent re-validation with the stored login hint",
+        stale.status === 302 &&
+          staleLocation.pathname === "/auth/login" &&
+          staleLocation.searchParams.get("silent") === "1" &&
+          staleLocation.searchParams.get("returnTo") === "/providers" &&
+          staleLocation.searchParams.get("login_hint") ===
+            DEFAULT_ACCOUNT.loginHint,
+        staleLocation.search,
+      );
+      check(
+        "the internal verdict headers never reach the browser",
+        stale.headers.get("x-hq-auth-verdict") === null &&
+          stale.headers.get("x-hq-login-hint") === null,
+      );
+      const silentBegin = await b.request(
+        `${staleLocation.pathname}${staleLocation.search}`,
+      );
+      const silentEntra = new URL(
+        silentBegin.headers.get("location") ?? "https://invalid.example/",
+      );
+      check(
+        "the silent begin goes to Entra with prompt=none and the login hint",
+        silentBegin.status === 302 &&
+          silentEntra.searchParams.get("prompt") === "none" &&
+          silentEntra.searchParams.get("login_hint") ===
+            DEFAULT_ACCOUNT.loginHint,
+        silentEntra.search.slice(0, 60),
+      );
+      const silentCallback = new URL(
+        mock.authorize(silentBegin.headers.get("location")),
+      );
+      const renewed = await b.request(
+        `${silentCallback.pathname}${silentCallback.search}`,
+        { headers: { "sec-fetch-site": "cross-site" } },
+      );
+      const sessionAfter = b.jar.get("__Host-hq_session");
+      check(
+        "the silent callback keeps the SAME session (same cookie value) and returns to the page",
+        renewed.status === 303 &&
+          sessionAfter === sessionBefore &&
+          renewed.headers.get("location") === `${PUBLIC_ORIGIN}/providers`,
+        { status: renewed.status, sameCookie: sessionAfter === sessionBefore },
+      );
+      const renewedCookie =
+        renewed.headers
+          .getSetCookie()
+          .find((c) => c.startsWith("__Host-hq_session")) ?? "";
+      const remaining = Number(/Max-Age=(\d+)/.exec(renewedCookie)?.[1] ?? "0");
+      check(
+        "the renewed cookie keeps the ORIGINAL expiry (the 10 h cap did not reset)",
+        remaining > 0 && remaining < 36_000 && remaining > 35_900,
+        { maxAgeSeconds: remaining },
+      );
+      const next = await b.request("/providers");
+      check(
+        "the next navigation is served (no redirect loop)",
+        next.status === 200,
+        next.status,
+      );
+      await next.arrayBuffer();
+    }
 
     /* ---- SSE -------------------------------------------------------------- */
     {
