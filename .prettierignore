@@ -5,8 +5,5 @@ fixtures
 LICENSE
 legal/licenses
 src/web/static
-desktop
-dist-desktop
-native/macos/Novamira HQ Credentials.app
 worker-configuration.d.ts
 .wrangler/

@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Ovation S.r.l. <dev@novamira.ai>
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# HQ has exactly two runtime dependencies and pins every action in the
-# publication workflow to a reviewed commit SHA. Both facts make updates cheap
-# to review and expensive to forget, which is what this file is for.
+# HQ has two runtime dependencies (the Datastar server SDK and the Cloudflare
+# OAuth provider) and pins every workflow action to a reviewed commit SHA. Both
+# facts make updates cheap to review and expensive to forget, which is what this
+# file is for.
 version: 2
 updates:
   # Actions are pinned to SHAs, so without this they never move at all — a

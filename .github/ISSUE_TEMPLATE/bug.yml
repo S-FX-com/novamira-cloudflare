@@ -16,7 +16,7 @@ body:
     id: version
     attributes:
       label: HQ version
-      description: The output of `novamira-hq --version`.
+      description: The version shown on the About page.
     validations:
       required: true
   - type: dropdown
@@ -24,12 +24,10 @@ body:
     attributes:
       label: Surface
       options:
-        - CLI
         - Dashboard
         - MCP
-        - Desktop application
-        - Installer
-        - Self-update
+        - Sign-in
+        - Deployment
     validations:
       required: true
   - type: input

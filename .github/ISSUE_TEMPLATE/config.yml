@@ -8,4 +8,4 @@ contact_links:
     about: Do not open an issue. Mail security@novamira.ai privately.
   - name: WordPress site behaviour
     url: https://github.com/use-novamira/novamira-cli
-    about: HQ never authenticates to a site. Site issues belong to @novamira/cli.
+    about: HQ never authenticates to a site. Site issues belong to the Novamira CLI.

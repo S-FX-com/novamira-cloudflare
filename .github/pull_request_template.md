@@ -9,8 +9,6 @@
 ## Checks run
 
 - [ ] `bun run check`
-- [ ] `bun run pack:inspect` / `bun run package:acceptance` (packaging, installer or release changes)
-- [ ] `bun run desktop:check` (changes under `desktop/`)
 
 ## Boundaries
 
