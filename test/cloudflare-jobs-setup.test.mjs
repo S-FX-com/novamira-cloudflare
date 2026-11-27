@@ -590,9 +590,7 @@ test("without an adapter hook the cleanup fails loudly and keeps the obligation"
   // The operator is told once, on the job and in the audit trail.
   const manual = world.runtime.jobs
     .events(jobId)
-    .filter((event) =>
-      /cannot remove them by itself/.test(event.message),
-    );
+    .filter((event) => /cannot remove them by itself/.test(event.message));
   assert.equal(manual.length, 1);
   assert.equal(
     world.audit().filter((row) => row.kind === "cleanup.manual_required")

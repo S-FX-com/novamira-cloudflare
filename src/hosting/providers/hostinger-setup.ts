@@ -182,6 +182,14 @@ function filesOf(api: Api, at: Located) {
 
 const CLEANUP_POLLS = 10;
 
+/** Waiting between reads; tests replace it so they never really wait. */
+export interface HostingerSetupOptions {
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+const realSleep: NonNullable<HostingerSetupOptions["sleep"]> = (ms, signal) =>
+  delay(ms, undefined, signal === undefined ? undefined : { signal });
+
 type Removal =
   | { readonly absent: true }
   | {
@@ -228,6 +236,7 @@ async function removeHelper(
   signal: AbortSignal | undefined,
   /** The run sent an activation whose answer may have been lost or queued. */
   activationAttempted = false,
+  sleep = realSleep,
 ): Promise<Removal> {
   if (!SETUP_SLUG.test(slug)) fail("The temporary helper name is invalid.");
   const directoryName = `wp-content/plugins/${slug}`;
@@ -269,7 +278,7 @@ async function removeHelper(
   for (let attempt = 0; attempt < CLEANUP_POLLS; attempt++) {
     state = await helperState(api, at, slug, signal);
     if (state.listed === undefined && !state.directory) return { absent: true };
-    await delay(1000, undefined, signal === undefined ? undefined : { signal });
+    await sleep(1000, signal);
   }
   return {
     absent: false,
@@ -286,6 +295,7 @@ async function removeHelper(
 export async function cleanupHostingerSetup(
   http: HttpClient,
   input: SetupCleanupInput,
+  options: HostingerSetupOptions = {},
 ): Promise<void> {
   if (input.kind !== "hostinger-helper")
     throw new CliError(
@@ -299,7 +309,14 @@ export async function cleanupHostingerSetup(
   ]);
   const api = apiOf(http, signal);
   const at = await locate(api, input.envId);
-  const removal = await removeHelper(api, at, slug, signal);
+  const removal = await removeHelper(
+    api,
+    at,
+    slug,
+    signal,
+    false,
+    options.sleep,
+  );
   if (removal.absent) return;
   if (removal.manual) throw new CleanupNotAutomaticError(removal.reason);
   throw new CliError("provider_error", removal.reason);
@@ -363,6 +380,7 @@ export async function setupHostingerNovamira(
   http: HttpClient,
   fetcher: typeof fetch,
   request: SetupRequest,
+  options: HostingerSetupOptions = {},
 ): Promise<ActionResult> {
   const tracker = createPlacementTracker();
   const evidence: Evidence = { helper: "never_placed" };
@@ -373,6 +391,7 @@ export async function setupHostingerNovamira(
       request,
       tracker,
       evidence,
+      options.sleep ?? realSleep,
     );
     return {
       ...done,
@@ -394,6 +413,7 @@ async function runHostingerSetup(
   request: SetupRequest,
   tracker: PlacementTracker,
   evidence: Evidence,
+  sleep: NonNullable<HostingerSetupOptions["sleep"]>,
 ): Promise<ActionResult> {
   const signal = request.signal
     ? AbortSignal.any([request.signal, AbortSignal.timeout(300_000)])
@@ -584,7 +604,7 @@ async function runHostingerSetup(
         completed = true;
         break;
       }
-      await delay(1000, undefined, { signal });
+      await sleep(1000, signal);
     }
     if (!completed)
       fail(
@@ -607,6 +627,7 @@ async function runHostingerSetup(
         slug,
         cleanupSignal,
         activationAttempted,
+        sleep,
       );
       if (removal.absent) evidence.helper = "removed_verified";
       else {

@@ -19,6 +19,7 @@ import type {
   ProviderClientFactory,
 } from "../factory.js";
 import { freeFunctionFetch } from "../http-client.js";
+import { stampSetupError, temporaryOf } from "../setup-run.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -207,15 +208,26 @@ class CpanelClient implements ProviderClient {
       }
       case "setup-novamira": {
         const { signal } = request;
-        signal?.throwIfAborted();
-        const site = await this.#site(domainFromEnvId(request.envId), signal);
-        return dispatchSetup(
-          this.#api,
-          this.#transferFetch,
-          site,
-          request,
-          this.#sleep,
-        );
+        try {
+          signal?.throwIfAborted();
+          const site = await this.#site(domainFromEnvId(request.envId), signal);
+          return await dispatchSetup(
+            this.#api,
+            this.#transferFetch,
+            site,
+            request,
+            this.#sleep,
+          );
+        } catch (error) {
+          // The setup stamps what it placed on its own errors; anything that
+          // fails before it begins (the account lookup, a rejected credential,
+          // an abort) changed nothing, and a stamp is never made more hopeful.
+          throw stampSetupError(
+            error,
+            false,
+            temporaryOf(error) ?? { "cpanel-installer": "never_placed" },
+          );
+        }
       }
       default:
         throw unsupportedActionRequest(PROVIDER, request);
