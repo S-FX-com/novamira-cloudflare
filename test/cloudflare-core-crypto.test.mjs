@@ -67,10 +67,9 @@ test("a key ring is parsed from MASTER_KEY_V<n> secrets; the highest version enc
     JSON.stringify(ring),
     '{"currentVersion":10,"versions":[1,2,10]}',
   );
-  assert.doesNotMatch(
-    inspect(ring, { depth: 5 }),
-    new RegExp(env.MASTER_KEY_V1),
-  );
+  // `includes`, not a RegExp built from the key: a random base64 key that
+  // starts with `+` (or holds `/`) is not a valid pattern.
+  assert.ok(!inspect(ring, { depth: 5 }).includes(env.MASTER_KEY_V1));
 });
 
 test("an undefined optional binding is skipped, not an error", async () => {
