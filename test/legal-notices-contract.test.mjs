@@ -28,8 +28,6 @@ test("bundled notices include license texts, versions, source and honest scope",
     "Montserrat",
     "JetBrains Mono",
     "OFL-1.1",
-    "CC0-1.0",
-    "Microsoft Corporation",
     "Corresponding Source",
     "section 13",
     "Development-only npm tools are not shipped",
@@ -44,8 +42,14 @@ test("bundled notices include license texts, versions, source and honest scope",
     );
     assert.ok(notice.includes(original.trimEnd()), file);
   }
-  // The desktop runtime is gone, and so is every notice that described it.
+  // The desktop runtime is gone, and so is every notice that described it, as
+  // are the AI-client logos (Simple Icons, the VS Code icon) the removed
+  // AI-client pages used: the notices describe only what ships.
   assert.doesNotMatch(notice, /LGPL|WebView2|Deno|V8|glibc|NSIS/);
+  assert.doesNotMatch(
+    notice,
+    /Simple Icons|CC0-1\.0|Visual Studio Code|Microsoft/,
+  );
   const result = spawnSync(
     process.execPath,
     ["scripts/legal-notices.mjs", "--check"],
@@ -74,7 +78,6 @@ test("the inventory is exactly the runtime dependencies and the shipped assets",
     "src/web/static/datastar.js",
     "src/web/static/fonts/jetbrains-mono-var.woff2",
     "src/web/static/fonts/montserrat-var.woff2",
-    "src/web/views/ai-logos.ts",
   ]);
 });
 

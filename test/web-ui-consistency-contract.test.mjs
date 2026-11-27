@@ -9,7 +9,6 @@ import { copyReport, renderExpr } from "../dist/web/expr.js";
 import { fragmentUrl, url, renderUrl, renderHtml } from "../dist/web/html.js";
 import { renderNav, renderSidebar } from "../dist/web/views/layout.js";
 import { renderProviderForm } from "../dist/web/views/providers.js";
-import { renderAiLogo } from "../dist/web/views/ai-logos.js";
 import { renderSitesPage } from "../dist/web/views/sites.js";
 
 test("Sites header and sidebar offer one direct way to add a hosting account", () => {
@@ -31,14 +30,6 @@ test("Sites header and sidebar offer one direct way to add a hosting account", (
   assert.ok(sidebar.includes(">Add hosting account</a>"));
   assert.ok(!sidebar.includes("Manually"));
   assert.ok(!sidebar.includes("new-pop"));
-});
-
-test("all AI client logos inherit the monochrome text color", () => {
-  for (const client of ["vscode", "cursor", "opencode", "openai", "claude"]) {
-    const markup = renderHtml(renderAiLogo(client));
-    assert.match(markup, /fill="currentColor"/);
-    assert.doesNotMatch(markup, /fill="#|linearGradient|<filter|<mask/);
-  }
 });
 
 test("failed dashboard requests produce a dismissible notice without exposing response data", () => {

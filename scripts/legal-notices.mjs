@@ -11,8 +11,8 @@
  * The inventory is `legal/manifest.json`, and it is a tripwire as much as a
  * list: the build fails, with a message naming what to review, when
  *
- * - a vendored asset (Datastar, the two fonts, the AI-client logos) no longer
- *   hashes to the digest the manifest reviewed;
+ * - a vendored asset (Datastar and the two fonts) no longer hashes to the
+ *   digest the manifest reviewed;
  * - a runtime dependency in `package.json`, or a dependency of one, is missing
  *   from `node_modules` or is not inventoried at its installed version; or
  * - a license text the manifest names is missing or implausibly short.
