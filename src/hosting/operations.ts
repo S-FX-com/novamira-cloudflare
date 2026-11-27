@@ -185,7 +185,21 @@ export async function observeOperation(
   client: ProviderClient,
   operationId: string,
 ): Promise<OperationObservation> {
-  const status = await client.operationStatus(operationId);
+  let status: OperationStatus;
+  try {
+    status = await client.operationStatus(operationId);
+  } catch (error) {
+    // A synthetic operation id (Plesk, cPanel, WHM) whose receipt is unknown or
+    // expired: nothing proves the action happened, so it is inconclusive, never
+    // completed and never failed. Every other failure still rejects.
+    if (
+      error instanceof CliError &&
+      error.code === "provider_unsupported" &&
+      error.details?.receipt === "unknown"
+    )
+      return { state: "inconclusive", reason: "unknown_state" };
+    throw error;
+  }
   if (
     status.provider !== client.provider ||
     status.operationId !== operationId ||

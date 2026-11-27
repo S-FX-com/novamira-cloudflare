@@ -29,6 +29,8 @@ export type Sleep = (ms: number, signal?: AbortSignal) => Promise<void>;
 export interface OperationStores {
   readonly confirmations: ConfirmationStore;
   readonly jobs: JobStore;
+  /** The cleanup obligations: read for the job page, ended by the operator. */
+  readonly ledger: CleanupLedger;
   readonly principals: PrincipalStore;
   readonly grants: GrantIndex;
   readonly audit: AuditLog;

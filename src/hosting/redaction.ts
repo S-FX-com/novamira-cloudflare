@@ -22,6 +22,10 @@ export function secretSafeProviderClient(
 ): ProviderClient {
   const operationSecrets = new Map<string, readonly string[]>();
   const listPushTargets = client.listPushTargets?.bind(client);
+  // Setup housekeeping carries no action body, so there is no per-operation
+  // secret to protect; the optional methods are forwarded as they are.
+  const cleanupSetupLeftovers = client.cleanupSetupLeftovers?.bind(client);
+  const inspectNovamira = client.inspectNovamira?.bind(client);
 
   const safeClient: ProviderClient = {
     provider: client.provider,
@@ -30,6 +34,8 @@ export function secretSafeProviderClient(
     getSite: (siteId) => client.getSite(siteId),
     listEnvironments: (siteId) => client.listEnvironments(siteId),
     ...(listPushTargets === undefined ? {} : { listPushTargets }),
+    ...(cleanupSetupLeftovers === undefined ? {} : { cleanupSetupLeftovers }),
+    ...(inspectNovamira === undefined ? {} : { inspectNovamira }),
     read: (request) => client.read(request),
     async action(request) {
       const secrets = collectSensitiveValues(

@@ -11,8 +11,10 @@ import { asRecord } from "../../json.js";
 import {
   type ActionRequest,
   type ListSitesOptions,
+  type NovamiraInspection,
   type ProviderClient,
   type ReadRequest,
+  type SetupCleanupInput,
   unsupportedActionRequest,
   unsupportedReadRequest,
 } from "../client.js";
@@ -21,6 +23,13 @@ import type {
   ProviderClientFactory,
 } from "../factory.js";
 import { freeFunctionFetch } from "../http-client.js";
+import {
+  CleanupNotAutomaticError,
+  placementOf,
+  stampSetupError,
+  temporaryOf,
+  type TemporaryEvidence,
+} from "../setup-run.js";
 import type {
   ActionResult,
   HostingEnvironment,
@@ -30,6 +39,10 @@ import type {
   ProviderValidation,
 } from "../types.js";
 import { CPANEL_CAPABILITIES, type CpanelClientOptions } from "./cpanel.js";
+import {
+  cleanupInstallerSetup,
+  inspectCpanelNovamira,
+} from "./cpanel-installer-setup.js";
 import {
   backupStartedResult,
   CompletedActions,
@@ -354,12 +367,15 @@ class WhmClient implements ProviderClient {
       readonly site: CpanelWordPress;
     }) => Promise<T>,
     options: AccountApiOptions = {},
+    /** What the session's close showed (see `whm-session.ts`); setup only. */
+    onClosed?: (session: TemporaryEvidence) => void,
   ): Promise<T> {
     const { api, site } = await this.#site(id, signal, options);
     try {
       return await run({ api, site });
     } finally {
-      await api.close?.();
+      const session = await api.close?.();
+      if (session !== undefined) onClosed?.(session);
     }
   }
 
@@ -404,23 +420,59 @@ class WhmClient implements ProviderClient {
       case "setup-novamira": {
         const { signal } = request;
         signal?.throwIfAborted();
-        return this.#withSite(
-          request.envId,
-          signal,
-          async ({ api, site }) => {
-            // The cPanel setups answer as "cpanel"; this client's answer is WHM's.
-            const result = await dispatchSetup(
-              api,
-              this.#transferFetch,
-              site,
-              request,
-              this.#sleep,
-            );
-            return { ...result, provider: PROVIDER };
-          },
-          // The installer path uploads through a temporary cPanel session.
-          { uploads: sessionUploads(this.#context, this.#whm) },
-        );
+        // `never_placed` until a session is opened; `close()` reports the rest.
+        const state: { session: TemporaryEvidence } = {
+          session: "never_placed",
+        };
+        try {
+          const done = await this.#withSite(
+            request.envId,
+            signal,
+            async ({ api, site }) => {
+              // The cPanel setups answer as "cpanel"; this client's answer is WHM's.
+              const result = await dispatchSetup(
+                api,
+                this.#transferFetch,
+                site,
+                request,
+                this.#sleep,
+              );
+              return { ...result, provider: PROVIDER };
+            },
+            // The installer path uploads through a temporary cPanel session.
+            { uploads: sessionUploads(this.#context, this.#whm) },
+            (closed) => {
+              state.session = closed;
+            },
+          );
+          const raw = asRecord(done.raw);
+          const warnings: unknown[] = Array.isArray(raw?.warnings)
+            ? [...(raw.warnings as unknown[])]
+            : [];
+          if (state.session === "unverified")
+            warnings.push(SESSION_UNVERIFIED_WARNING);
+          return {
+            ...done,
+            raw: {
+              ...raw,
+              warnings,
+              temporary: {
+                ...asRecord(raw?.temporary),
+                "whm-session": state.session,
+              },
+            },
+          };
+        } catch (error) {
+          // The inner setup already said what it placed; the session closed in
+          // `#withSite`'s finally, before this runs. An error from before the
+          // setup began (the account lookup) changed nothing.
+          throw stampSetupError(
+            error,
+            placementOf(error) ??
+              (state.session === "never_placed" ? false : "unknown"),
+            { ...temporaryOf(error), "whm-session": state.session },
+          );
+        }
       }
       default:
         throw unsupportedActionRequest(PROVIDER, request);
@@ -431,10 +483,40 @@ class WhmClient implements ProviderClient {
     return this.#completed.status(operationId);
   }
 
+  /**
+   * Removes what a setup run left on the account. The installer is found by
+   * its run id and removed (see `cleanupInstallerSetup`). A temporary cPanel
+   * session is not: WHM can neither list nor end one without its own cookie,
+   * which HQ never keeps, so that kind is the operator's to confirm.
+   */
+  async cleanupSetupLeftovers(input: SetupCleanupInput): Promise<void> {
+    if (input.kind === "whm-session")
+      throw new CleanupNotAutomaticError(WHM_SESSION_MANUAL);
+    await this.#withSite(input.envId, input.signal, ({ api, site }) =>
+      cleanupInstallerSetup(api, site, input, { now: Date.now }),
+    );
+  }
+
+  /** Read-only: is Novamira installed on this account's WordPress? */
+  inspectNovamira(input: {
+    readonly envId: string;
+    readonly signal?: AbortSignal;
+  }): Promise<NovamiraInspection> {
+    return this.#withSite(input.envId, input.signal, ({ api, site }) =>
+      inspectCpanelNovamira(api, site, input.signal),
+    );
+  }
+
   wpCliResultsObservable(): boolean {
     return false;
   }
 }
+
+const SESSION_UNVERIFIED_WARNING =
+  "The temporary cPanel session could not be confirmed closed. It ends on its own after 15 minutes of inactivity; confirm it in WHM if you need to be sure.";
+
+const WHM_SESSION_MANUAL =
+  "WHM cannot list or end a temporary cPanel session without its cookie, and Novamira HQ never keeps that cookie, so HQ cannot confirm this session is gone. cPanel ends it by itself after 15 minutes of inactivity. If you have checked in WHM that no temporary session of this setup remains, mark this cleanup resolved.";
 
 /** `options.sleep` paces the backup and WP Toolkit task polling. */
 export function createWhmClientWith(

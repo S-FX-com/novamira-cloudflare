@@ -161,6 +161,7 @@ test("cPanel setup with WP Toolkit uploads the official ZIP, activates and enabl
     version: "1.12.8",
     aiEnabled: true,
     warnings: [],
+    temporary: { "cpanel-installer": "never_placed" },
   });
   assert.equal(state.uploads, 1);
   assert.equal(
@@ -1206,6 +1207,7 @@ test("the temporary installer uploads the ZIP, then the installer atomically, tr
     version: "1.12.8",
     aiEnabled: true,
     warnings: [],
+    temporary: { "cpanel-installer": "removed_verified" },
   });
   const writes = calls.filter((call) => call.method === "POST");
   assert.deepEqual(
@@ -1405,6 +1407,7 @@ test("an existing supported Novamira is only activated: no ZIP, no digest, AI se
     version: "1.12.8",
     aiEnabled: null,
     warnings: [],
+    temporary: { "cpanel-installer": "removed_verified" },
   });
   const uploads = calls
     .filter((call) => call.url.pathname === "/execute/Fileman/upload_files")
@@ -1441,6 +1444,7 @@ test("an existing Novamira the site already serves is left untouched when AI Abi
     version: "1.12.8",
     aiEnabled: null,
     warnings: [],
+    temporary: { "cpanel-installer": "never_placed" },
   });
   assert.ok(calls.every((call) => call.method === "GET"));
   assert.ok(
@@ -1743,11 +1747,15 @@ test("a cleanup cPanel refuses becomes a warning naming the path", async () => {
 });
 
 test("cleanup warnings are kept on the error when an upload or the rename throws", async () => {
+  // What is still on the site after the failure, and so what a warning may name:
+  // a path that was never there is not "left behind".
   const failures = [
     [
       "the ZIP upload",
       { shortUpload: "novamira.zip" },
       "cPanel did not confirm the upload of novamira.zip. Nothing was installed.",
+      undefined,
+      ["directory"],
     ],
     [
       "the rename",
@@ -1759,9 +1767,10 @@ test("cleanup warnings are kept on the error when an upload or the rename throws
           { status: 0, errors: ["already exists"], data: null },
         ];
       },
+      ["part", "directory"],
     ],
   ];
-  for (const [label, options, expected, tweak] of failures) {
+  for (const [label, options, expected, tweak, present] of failures) {
     const account = bareAccount(options);
     tweak?.(account);
     const remove = account.routes["GET /execute/Fileman/delete_file"];
@@ -1781,18 +1790,22 @@ test("cleanup warnings are kept on the error when an upload or the rename throws
     await assert.rejects(installerSetup(client), (error) => {
       assert.equal(error.code, "provider_error", label);
       assert.ok(error.message.startsWith(expected), label);
-      // Every path left behind is named, so the user can remove it by hand.
-      const paths = [
-        /public_html\/wp-content\/mu-plugins\/novamira-hq-setup-[0-9a-f-]{36}\.php\b(?!\.part)/,
-        /public_html\/wp-content\/mu-plugins\/novamira-hq-setup-[0-9a-f-]{36}\.php\.part/,
-        /public_html\/wp-content\/novamira-hq-setup-[0-9a-f-]{36}\b/,
-      ];
-      for (const path of paths) assert.match(error.message, path, label);
+      // Every path really left behind is named, so the user can remove it by
+      // hand; a path that was never on the site is not.
+      const paths = {
+        installer:
+          /public_html\/wp-content\/mu-plugins\/novamira-hq-setup-[0-9a-f-]{36}\.php\b(?!\.part)/,
+        part: /public_html\/wp-content\/mu-plugins\/novamira-hq-setup-[0-9a-f-]{36}\.php\.part/,
+        directory: /public_html\/wp-content\/novamira-hq-setup-[0-9a-f-]{36}\b/,
+      };
+      for (const [name, path] of Object.entries(paths))
+        if (present.includes(name)) assert.match(error.message, path, label);
+        else assert.doesNotMatch(error.message, path, label);
       assert.deepEqual(
         error.details.warnings.map((warning) =>
           warning.startsWith("Novamira HQ could not remove "),
         ),
-        [true, true, true],
+        present.map(() => true),
         label,
       );
       assert.ok(
@@ -1942,7 +1955,8 @@ test("a cancelled or timed-out installer setup names the paths it could not remo
         assert.ok(error instanceof CliError, label);
         assert.equal(error.code, code, label);
         assert.ok(error.message.startsWith(start), label);
-        assert.equal(error.details.warnings.length, 3, label);
+        // The installer (placed by the rename) and the working directory.
+        assert.equal(error.details.warnings.length, 2, label);
         assert.ok(
           error.message.endsWith(error.details.warnings.join(" ")),
           label,

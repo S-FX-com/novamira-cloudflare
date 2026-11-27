@@ -8,6 +8,11 @@ import { asRecord } from "../../json.js";
 import { compareSemverStrings, isSemver } from "../../semver.js";
 import type { ActionRequest } from "../client.js";
 import { downloadNovamiraArchive } from "../novamira-archive.js";
+import {
+  createPlacementTracker,
+  stampSetupError,
+  type PlacementTracker,
+} from "../setup-run.js";
 import type { ActionResult } from "../types.js";
 import type { CpanelWordPress } from "./cpanel-sites.js";
 import type { CpanelApi } from "./cpanel-uapi.js";
@@ -185,12 +190,43 @@ export function wordpressSupported(version: string): boolean {
   return isSemver(wordpress) && compareSemverStrings(wordpress, "6.9.0") >= 0;
 }
 
+/**
+ * Setup through WP Toolkit places no temporary artefact: it uploads the
+ * official plugin and sets two options. Its errors still say whether a request
+ * that changes the site was sent (`details.placed`), and the result says the
+ * installer was never placed.
+ */
 export async function setupWithToolkit(
   api: CpanelApi,
   fetcher: typeof fetch,
   site: CpanelWordPress,
   request: SetupRequest,
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+): Promise<ActionResult> {
+  const tracker = createPlacementTracker();
+  const temporary = { "cpanel-installer": "never_placed" } as const;
+  try {
+    const done = await runToolkitSetup(
+      api,
+      fetcher,
+      site,
+      request,
+      sleep,
+      tracker,
+    );
+    return { ...done, raw: { ...asRecord(done.raw), temporary } };
+  } catch (error) {
+    throw stampSetupError(error, tracker.state, temporary);
+  }
+}
+
+async function runToolkitSetup(
+  api: CpanelApi,
+  fetcher: typeof fetch,
+  site: CpanelWordPress,
+  request: SetupRequest,
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+  tracker: PlacementTracker,
 ): Promise<ActionResult> {
   const id = site.toolkitId;
   if (id === undefined)
@@ -237,6 +273,8 @@ export async function setupWithToolkit(
   if (!existing) {
     const archive = await downloadNovamiraArchive(fetcher, signal, "cPanel");
     signal.throwIfAborted();
+    // The plugin install: from here Novamira may be on the site.
+    tracker.sending();
     const accepted = asRecord(
       await api.wpt(
         `/v1/installations/${String(id)}/features/uploader/plugins`,
@@ -296,6 +334,7 @@ export async function setupWithToolkit(
   }
   if (existing.status !== "active") {
     signal.throwIfAborted();
+    tracker.sending();
     await api.wpt(`/v1/installations/${String(id)}/plugins/novamira/status`, {
       method: "PUT",
       json: { status: true },
@@ -311,6 +350,7 @@ export async function setupWithToolkit(
   const enableAi = request.enableAiAbilities ?? !previouslyInstalled;
   if (enableAi) {
     signal.throwIfAborted();
+    tracker.sending();
     await wp([
       "option",
       "update",

@@ -7,6 +7,7 @@ import { CliError } from "../../errors.js";
 import { asRecord } from "../../json.js";
 import type { ProviderClientContext } from "../factory.js";
 import type { HttpBody, HttpClient } from "../http-client.js";
+import type { TemporaryEvidence } from "../setup-run.js";
 
 export const CPANEL_USERNAME = /^[a-z][a-z0-9_-]{0,31}$/;
 
@@ -119,7 +120,7 @@ export interface CpanelApi {
     signal?: AbortSignal,
   ): Promise<string>;
   /** Releases resources a transport opened for this run (WHM's temporary session). */
-  close?(): Promise<void>;
+  close?(): Promise<TemporaryEvidence>;
 }
 
 /** The installation list: also the path whose 401/403/404 mean "no WP Toolkit". */

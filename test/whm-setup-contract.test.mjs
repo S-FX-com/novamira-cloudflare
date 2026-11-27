@@ -227,6 +227,10 @@ test("WHM setup with WP Toolkit uploads the official ZIP, activates and enables 
     version: "1.12.8",
     aiEnabled: true,
     warnings: [],
+    temporary: {
+      "cpanel-installer": "never_placed",
+      "whm-session": "never_placed",
+    },
   });
   assert.equal(state.uploads, 1);
   assert.equal(
@@ -506,6 +510,8 @@ const SESSION_URL = `https://cpanel.other-host.test:2083/cpsess123/login/?sessio
 const LOGIN = `GET ${CPANEL}/cpsess123/login/`;
 const SESSION_UPLOAD = `POST ${CPANEL}/cpsess123/execute/Fileman/upload_files`;
 const LOGOUT = `GET ${CPANEL}/cpsess123/logout/`;
+/** The read after the logout: does the cookie still open a session? */
+const PROBE = `GET ${CPANEL}/cpsess123/execute/Variables/get_user_information`;
 const SESSION_MESSAGE =
   "WHM returned an unusable cPanel session. Nothing was uploaded.";
 const LOGIN_MESSAGE =
@@ -553,7 +559,7 @@ function bareWhm(options = {}) {
   );
   const deleted = [];
   const triggers = [];
-  const session = { logins: 0, cookie: undefined, logouts: 0 };
+  const session = { logins: 0, cookie: undefined, logouts: 0, probes: 0 };
   const list = (dir, type) =>
     [
       ...new Set(
@@ -731,6 +737,15 @@ function bareWhm(options = {}) {
         },
       ];
     },
+    [PROBE]: (url, init) => {
+      session.probes++;
+      if (
+        session.cookie !== undefined &&
+        init.headers?.cookie === `cpsession=${session.cookie}`
+      )
+        return [200, { status: 1, data: { home: "/home/wptest" } }];
+      return [401, "<html>Access denied</html>", "text/html"];
+    },
     [LOGOUT]: (url, init) => {
       session.logouts++;
       assert.equal(url.searchParams.get("locale"), "en");
@@ -803,6 +818,11 @@ test("the temporary installer on WHM uploads through a short-lived cPanel sessio
     version: "1.12.8",
     aiEnabled: true,
     warnings: [],
+    // Both temporary artefacts were removed and a read afterwards showed them gone.
+    temporary: {
+      "cpanel-installer": "removed_verified",
+      "whm-session": "removed_verified",
+    },
   });
   // HQ never goes to the host in the returned URL.
   assert.ok(calls.every((call) => call.url.hostname === "whm.example.test"));
@@ -816,7 +836,10 @@ test("the temporary installer on WHM uploads through a short-lived cPanel sessio
   assert.ok(lastUpload < logout);
   assert.equal(order.filter((entry) => entry === LOGIN).length, 1);
   assert.equal(order.filter((entry) => entry === LOGOUT).length, 1);
-  assert.equal(order.at(-1), LOGOUT);
+  // The logout is followed by one read that shows the cookie opens nothing.
+  assert.equal(order.at(-2), LOGOUT);
+  assert.equal(order.at(-1), PROBE);
+  assert.equal(account.session.probes, 1);
   // The login: not followed, no WHM token, only the session query.
   const loginCall = calls[login];
   assert.equal(loginCall.redirect, "manual");
@@ -1096,7 +1119,7 @@ test("an upload the session refuses fails setup with the refusal, is never retri
     );
     assert.equal(uploadsOf(calls).length, 1);
     assert.equal(account.session.logouts, 1);
-    assert.equal(calls.map(key).at(-1), LOGOUT);
+    assert.deepEqual(calls.map(key).slice(-2), [LOGOUT, PROBE]);
     assert.deepEqual(generatedFiles(account), []);
     assertNoSessionSecrets(diagnostics, String(status));
   }
@@ -1223,12 +1246,12 @@ test("a logout that meets a closed keep-alive connection is sent once more and e
     assert.equal(call.authorization, null);
   }
   assert.equal(account.session.cookie, undefined);
-  assert.equal(calls.map(key).at(-1), LOGOUT);
+  assert.deepEqual(calls.map(key).slice(-2), [LOGOUT, PROBE]);
   assertNoSessionSecrets(result, "result");
   assertNoSessionSecrets(diagnostics, "diagnostics");
 });
 
-test("a logout that fails twice is given up quietly and the setup result stands", async () => {
+test("a logout that fails twice never changes the setup result, but the session is reported as not confirmed closed", async () => {
   const account = bareWhm({
     logout: () => {
       throw deadSocket();
@@ -1236,11 +1259,19 @@ test("a logout that fails twice is given up quietly and the setup result stands"
   });
   const { client, calls, diagnostics } = bareClient(account);
   const result = await setup(client, { allowTemporaryInstaller: true });
+  // The read after the logout still opens a session: it is NOT called closed.
+  assert.equal(account.session.probes, 1);
   assert.deepEqual(result.raw, {
     siteUrl: "https://wp.example.test/",
     version: "1.12.8",
     aiEnabled: true,
-    warnings: [],
+    warnings: [
+      "The temporary cPanel session could not be confirmed closed. It ends on its own after 15 minutes of inactivity; confirm it in WHM if you need to be sure.",
+    ],
+    temporary: {
+      "cpanel-installer": "removed_verified",
+      "whm-session": "unverified",
+    },
   });
   assert.equal(calls.filter((call) => key(call) === LOGOUT).length, 2);
   assertNoSessionSecrets(result, "result");

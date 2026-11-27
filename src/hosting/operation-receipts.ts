@@ -146,8 +146,18 @@ export class CompletedActions {
       );
     }
     const status = readCompletedStatus(receipt, this.#provider, operationId);
-    if (status === undefined)
-      throw unsupportedOperation(this.#provider, "unknown operation status");
+    if (status === undefined) {
+      // Unknown, expired or not what this module wrote: it says nothing about
+      // whether the action happened. `details.receipt` lets a reader see that
+      // this is a missing receipt and not a provider without an operation API.
+      const unknown = unsupportedOperation(
+        this.#provider,
+        "unknown operation status",
+      );
+      throw new CliError(unknown.code, unknown.message, {
+        details: { ...unknown.details, receipt: "unknown" },
+      });
+    }
     return status;
   }
 }

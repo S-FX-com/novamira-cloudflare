@@ -20,6 +20,7 @@ import {
   defaultCleanupExecutors,
   isSetupCleanupClient,
 } from "../dist/cloudflare/jobs/runners/cleanup.js";
+import { SETTLE_QUIET_MS } from "../dist/cloudflare/jobs/runners/settle.js";
 import { PROTECTED_RESOURCE_PATH } from "../dist/provisioning/compatibility.js";
 import { PHP_VERSION_COMMAND } from "../dist/provisioning/phpcompat.js";
 import { EXISTING_NOVAMIRA_COMMAND } from "../dist/provisioning/existing.js";
@@ -311,12 +312,26 @@ test("a crash in the middle of a setup is never replayed: needs_verification, on
 /* The cleanup ledger                                                          */
 /* -------------------------------------------------------------------------- */
 
-function hostingerResult(warnings = []) {
+/**
+ * What the Hostinger adapter answers: warnings plus its own evidence about the
+ * helper (an obligation is cleared only on `removed_verified` / `never_placed`).
+ */
+function hostingerResult(warnings = [], evidence) {
   return {
     provider: "hostinger",
     action: "setup-novamira",
     status: 200,
-    raw: { siteUrl: SITE_URL, version: "1.11.1", aiEnabled: true, warnings },
+    raw: {
+      siteUrl: SITE_URL,
+      version: "1.11.1",
+      aiEnabled: true,
+      warnings,
+      temporary: {
+        "hostinger-helper":
+          evidence ??
+          (warnings.length === 0 ? "removed_verified" : "unverified"),
+      },
+    },
   };
 }
 
@@ -339,7 +354,8 @@ test("placement kinds by provider", () => {
     placementKinds("cpanel", { ...request, allowTemporaryInstaller: true }),
     ["cpanel-installer"],
   );
-  assert.deepEqual(placementKinds("whm", request), ["whm-session"]);
+  // A WHM session exists only on the installer path.
+  assert.deepEqual(placementKinds("whm", request), []);
   assert.deepEqual(
     placementKinds("whm", { ...request, allowTemporaryInstaller: true }),
     ["whm-session", "cpanel-installer"],
@@ -487,7 +503,14 @@ test("an abandoned setup is cleaned up by the next instance's alarm", async () =
   assert.equal(world.runtime.jobs.get(jobId).status, "needs_verification");
   assert.equal(world.runtime.ledger.listDue(now() + 1000).length, 1);
   await b.engine.runAlarm();
-  assert.deepEqual(cleaned, [jobId]);
+  assert.deepEqual(cleaned, [jobId], "the removal itself is not delayed");
+  assert.equal(
+    world.runtime.ledger.count(),
+    1,
+    "but a setup that just ended is not believed clean until the quiet period is over",
+  );
+  now.advance(SETTLE_QUIET_MS + 1000);
+  await b.engine.runAlarm();
   assert.equal(world.runtime.ledger.count(), 0);
   assert.equal(
     provider.requests.filter((request) => request.kind === "setup-novamira")
@@ -528,6 +551,9 @@ test("the deadline aborts a setup, leaves it unconfirmed and attempts its cleanu
   assert.equal(job.status, "needs_verification");
   assert.match(job.message, /time one alarm may run/);
   assert.deepEqual(cleaned, ["hostinger-helper"]);
+  assert.equal(world.runtime.ledger.count(), 1, "quiet period, then cleared");
+  world.now.advance(SETTLE_QUIET_MS + 1000);
+  await instance.engine.runAlarm();
   assert.equal(world.runtime.ledger.count(), 0);
 });
 
@@ -564,9 +590,7 @@ test("without an adapter hook the cleanup fails loudly and keeps the obligation"
   // The operator is told once, on the job and in the audit trail.
   const manual = world.runtime.jobs
     .events(jobId)
-    .filter((event) =>
-      /cannot remove them for this provider/.test(event.message),
-    );
+    .filter((event) => /cannot remove them by itself/.test(event.message));
   assert.equal(manual.length, 1);
   assert.equal(
     world.audit().filter((row) => row.kind === "cleanup.manual_required")
@@ -798,6 +822,8 @@ test("cancelJobsFor aborts the signal of a principal's running job, and only the
   const job = world.runtime.jobs.get(jobId);
   assert.equal(job.status, "needs_verification", "the request had been sent");
   assert.match(job.message, /cancelled/);
+  world.now.advance(SETTLE_QUIET_MS + 1000);
+  await instance.engine.runAlarm();
   assert.equal(
     world.runtime.ledger.count(),
     0,

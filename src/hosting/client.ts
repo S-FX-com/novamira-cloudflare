@@ -352,6 +352,13 @@ export type ActionRequest =
       readonly enableAiAbilities?: boolean;
       /** cPanel (directly or through WHM) without WP Toolkit: explicit approval for the temporary installer. */
       readonly allowTemporaryInstaller?: boolean;
+      /**
+       * The job's id. Every temporary artefact the adapter places (the
+       * Hostinger helper, the cPanel installer, the WHM session) is named by it
+       * (`setupSlug`), so a later `cleanupSetupLeftovers` finds them by this id
+       * alone. Absent: the adapter generates its own random name.
+       */
+      readonly runId?: string;
       readonly signal?: AbortSignal;
     }
   | ActionCreateSiteRequest
@@ -481,6 +488,53 @@ export interface ProviderClient {
    * {@link wpCliResultsObservable} says results are not.
    */
   wpCliOutputObservable?(): boolean;
+
+  /**
+   * Optional: remove the temporary artefacts one setup run left on a site
+   * (`kind` is `hostinger-helper`, `cpanel-installer` or `whm-session`), found
+   * by `runId` alone. **Idempotent and read-first**: it reads what is there,
+   * removes only this run's own generated artefact with the provider's own
+   * calls, reads again, and RESOLVES ONLY WHEN THE ARTEFACT IS VERIFIED ABSENT
+   * (or was never there). Anything it cannot verify, or cannot remove, REJECTS
+   * so the caller keeps its obligation. Never a request for a site, environment,
+   * backup, domain, DNS record or any customer data.
+   */
+  cleanupSetupLeftovers?(input: SetupCleanupInput): Promise<void>;
+
+  /**
+   * Optional, read-only: what the provider can prove about Novamira on one
+   * environment. Rejects when it cannot tell. Used to settle a setup whose
+   * outcome was unconfirmed; it never changes anything.
+   */
+  inspectNovamira?(input: {
+    readonly envId: string;
+    readonly signal?: AbortSignal;
+  }): Promise<NovamiraInspection>;
+}
+
+export interface SetupCleanupInput {
+  readonly envId: string;
+  readonly runId: string;
+  readonly kind: string;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * `absent`: no Novamira plugin on the site. `inactive` / `active`: installed
+ * and provably so. `installed`: installed, activation not readable here.
+ */
+export type NovamiraPluginState =
+  "absent" | "inactive" | "active" | "installed";
+
+export interface NovamiraInspection {
+  readonly plugin: NovamiraPluginState;
+  readonly version?: string;
+  /**
+   * The environment's public site address as the provider reports it, so the
+   * caller can read the site's public readiness document without a second
+   * provider lookup.
+   */
+  readonly siteUrl?: string;
 }
 
 /**

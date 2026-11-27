@@ -7,8 +7,10 @@ import { CliError } from "../../errors.js";
 import {
   type ActionRequest,
   type ListSitesOptions,
+  type NovamiraInspection,
   type ProviderClient,
   type ReadRequest,
+  type SetupCleanupInput,
   unsupportedActionRequest,
   unsupportedReadRequest,
 } from "../client.js";
@@ -17,6 +19,7 @@ import type {
   ProviderClientFactory,
 } from "../factory.js";
 import { freeFunctionFetch } from "../http-client.js";
+import { stampSetupError, temporaryOf } from "../setup-run.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -45,6 +48,10 @@ import {
   defaultSleep,
   dispatchSetup,
 } from "./cpanel-client-support.js";
+import {
+  cleanupInstallerSetup,
+  inspectCpanelNovamira,
+} from "./cpanel-installer-setup.js";
 import { type CpanelApi, createCpanelApi } from "./cpanel-uapi.js";
 
 const PROVIDER = "cpanel" as const;
@@ -201,15 +208,26 @@ class CpanelClient implements ProviderClient {
       }
       case "setup-novamira": {
         const { signal } = request;
-        signal?.throwIfAborted();
-        const site = await this.#site(domainFromEnvId(request.envId), signal);
-        return dispatchSetup(
-          this.#api,
-          this.#transferFetch,
-          site,
-          request,
-          this.#sleep,
-        );
+        try {
+          signal?.throwIfAborted();
+          const site = await this.#site(domainFromEnvId(request.envId), signal);
+          return await dispatchSetup(
+            this.#api,
+            this.#transferFetch,
+            site,
+            request,
+            this.#sleep,
+          );
+        } catch (error) {
+          // The setup stamps what it placed on its own errors; anything that
+          // fails before it begins (the account lookup, a rejected credential,
+          // an abort) changed nothing, and a stamp is never made more hopeful.
+          throw stampSetupError(
+            error,
+            false,
+            temporaryOf(error) ?? { "cpanel-installer": "never_placed" },
+          );
+        }
       }
       default:
         throw unsupportedActionRequest(PROVIDER, request);
@@ -218,6 +236,25 @@ class CpanelClient implements ProviderClient {
 
   operationStatus(operationId: string): Promise<OperationStatus> {
     return this.#completed.status(operationId);
+  }
+
+  /**
+   * Removes the cPanel installer a setup run left, found by its run id, and
+   * resolves only when a read afterwards shows it gone (see
+   * `cleanupInstallerSetup`).
+   */
+  async cleanupSetupLeftovers(input: SetupCleanupInput): Promise<void> {
+    const site = await this.#site(domainFromEnvId(input.envId), input.signal);
+    await cleanupInstallerSetup(this.#api, site, input, { now: Date.now });
+  }
+
+  /** Read-only: is Novamira installed on this account's WordPress? */
+  async inspectNovamira(input: {
+    readonly envId: string;
+    readonly signal?: AbortSignal;
+  }): Promise<NovamiraInspection> {
+    const site = await this.#site(domainFromEnvId(input.envId), input.signal);
+    return inspectCpanelNovamira(this.#api, site, input.signal);
   }
 
   wpCliResultsObservable(): boolean {

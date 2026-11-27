@@ -7,6 +7,7 @@ import { CliError } from "../../errors.js";
 import { asRecord } from "../../json.js";
 import type { ProviderClientContext } from "../factory.js";
 import type { HttpBody, HttpClient } from "../http-client.js";
+import type { TemporaryEvidence } from "../setup-run.js";
 import {
   type CpanelApi,
   CPANEL_USERNAME,
@@ -341,7 +342,8 @@ export interface AccountApiOptions {
    */
   readonly uploads?: (user: string) => {
     multipart: CpanelApi["uapiMultipart"];
-    close(): Promise<void>;
+    /** Logs the session out and answers what a read afterwards showed of it. */
+    close(): Promise<TemporaryEvidence>;
   };
 }
 
@@ -488,10 +490,13 @@ export function createAccountApi(
       closed = true;
       const open = channel;
       channel = undefined;
+      if (open === undefined) return "never_placed";
       try {
-        await open?.close();
+        return await open.close();
       } catch {
-        // Closing is best effort: the run's own outcome is what matters.
+        // Closing never changes the run's own outcome; but a session that could
+        // not be closed cleanly is not known to be gone.
+        return "unverified";
       }
     },
   };
