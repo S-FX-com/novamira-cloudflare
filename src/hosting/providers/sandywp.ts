@@ -45,7 +45,12 @@ import type {
   ProviderClientContext,
   ProviderClientFactory,
 } from "../factory.js";
-import { type HttpClient, bearerAuth, jsonBody } from "../http-client.js";
+import {
+  type HttpClient,
+  bearerAuth,
+  freeFunctionFetch,
+  jsonBody,
+} from "../http-client.js";
 import { setupSandyWpNovamira } from "./sandywp-setup.js";
 import {
   type ActionResult,
@@ -182,7 +187,7 @@ export const createSandyWpClient: ProviderClientFactory = (
       : { defaultHeaders: { [WORKSPACE_HEADER]: context.companyId } }),
   });
   // The official Novamira archive is downloaded outside the SandyWP API origin.
-  const transferFetch = context.transferFetch ?? globalThis.fetch;
+  const transferFetch = freeFunctionFetch(context.transferFetch);
 
   async function validate(): Promise<ProviderValidation> {
     const account = asRecord(await http.json({ path: ACCOUNT_PATH }));

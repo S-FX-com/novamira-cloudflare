@@ -97,17 +97,10 @@ test("the compiled core stores import no node:fs, child_process, http, readline,
 
 /**
  * Walk the relative-import closure of the owned files and report every chain
- * that reaches a forbidden built-in.
- *
- * `config/schema.js -> credentials/store.js` is cut: schema.ts is owned by
- * another work package and still takes `isCredentialId` from the store shim,
- * which re-exports the file backend. Pointing that one import at
- * `credentials/neutral.js` removes the cut; every other path is checked.
+ * that reaches a forbidden built-in. There are no cut edges: `config/schema.js`
+ * takes `isCredentialId` from `credentials/neutral.js`, so nothing a store
+ * imports reaches `node:fs` or `node:child_process`.
  */
-const CUT_EDGES = new Set([
-  `${join(DIST, "config", "schema.js")} -> ${join(DIST, "credentials", "store.js")}`,
-]);
-
 function violations(entries) {
   const seen = new Set();
   const found = [];
@@ -124,7 +117,6 @@ function violations(entries) {
         continue;
       }
       const target = resolve(dirname(file), specifier);
-      if (CUT_EDGES.has(`${file} -> ${target}`)) continue;
       visit(target, [...chain, file]);
     }
   };
@@ -136,45 +128,6 @@ test("nothing the stores import, transitively, reaches a forbidden built-in", ()
   const { found, files } = violations(OWNED);
   assert.ok(files > OWNED.length, "the walk followed relative imports");
   assert.deepEqual(found, []);
-});
-
-test("the one known leak is exactly the schema -> store import", () => {
-  // If this starts failing, schema.ts stopped importing the store shim: delete
-  // CUT_EDGES and the test.
-  const withoutCut = new Set();
-  const seen = new Set();
-  const visit = (file, chain) => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    for (const specifier of importsOf(file)) {
-      if (isBuiltin(specifier)) {
-        if (FORBIDDEN.has(builtinName(specifier)))
-          withoutCut.add(
-            chain
-              .concat(file)
-              .map((f) => relative(DIST, f))
-              .join(" -> "),
-          );
-        continue;
-      }
-      visit(resolve(dirname(file), specifier), [...chain, file]);
-    }
-  };
-  for (const entry of OWNED) visit(entry, []);
-  const schemaImportsStore = importsOf(
-    join(DIST, "config", "schema.js"),
-  ).includes("../credentials/store.js");
-  if (!schemaImportsStore) {
-    assert.equal(
-      withoutCut.size,
-      0,
-      "schema.ts no longer leaks: remove the cut",
-    );
-    return;
-  }
-  assert.ok(withoutCut.size > 0, "the scan is able to see the leak it cuts");
-  for (const chain of withoutCut)
-    assert.match(chain, /config\/schema\.js -> credentials\/store\.js/, chain);
 });
 
 test("the ports module is type-only: it exports no runtime value", async () => {

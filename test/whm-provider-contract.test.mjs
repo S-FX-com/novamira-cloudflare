@@ -170,15 +170,18 @@ test("WHM says when the address does not answer as WHM", async () => {
     });
 });
 
-test("WHM names the certificate problem", async () => {
-  const error = Object.assign(new TypeError("fetch failed"), {
+test("WHM says honestly that self-signed and IP-addressed panels are unsupported here", async () => {
+  const withCode = Object.assign(new TypeError("fetch failed"), {
     cause: { code: "ERR_TLS_CERT_ALTNAME_INVALID" },
   });
-  const { client } = whmFixture({}, { networkError: error });
-  await assert.rejects(client.validate(), {
-    code: "network_error",
-    message: /no valid certificate/,
-  });
+  for (const failure of [withCode, new TypeError("Network connection lost.")]) {
+    const { client } = whmFixture({}, { networkError: failure });
+    await assert.rejects(client.validate(), {
+      code: "network_error",
+      message:
+        /^The WHM address could not be reached\..*not an IP address.*self-signed certificates are not supported/,
+    });
+  }
 });
 
 test("WHM requires an HTTPS root URL and a user name that fits the header", () => {

@@ -16,6 +16,7 @@ import type {
   ProviderClientContext,
   ProviderClientFactory,
 } from "../factory.js";
+import { freeFunctionFetch } from "../http-client.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -91,7 +92,7 @@ class CpanelClient implements ProviderClient {
   readonly #credentialSource: string;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #transferFetch: typeof fetch;
-  readonly #completed = new CompletedActions(PROVIDER);
+  readonly #completed: CompletedActions;
 
   constructor(
     context: ProviderClientContext,
@@ -99,7 +100,11 @@ class CpanelClient implements ProviderClient {
   ) {
     this.#api = createCpanelApi(context);
     this.#sleep = options.sleep ?? defaultSleep;
-    this.#transferFetch = context.transferFetch ?? globalThis.fetch;
+    this.#transferFetch = freeFunctionFetch(context.transferFetch);
+    this.#completed = new CompletedActions(PROVIDER, {
+      profile: context.profileName,
+      receipts: context.receipts,
+    });
     this.#configured = context.profile.apiBaseUrl !== undefined;
     this.#credentialSource = context.credentialSource;
   }
@@ -188,7 +193,7 @@ class CpanelClient implements ProviderClient {
           await startAccountBackup(this.#api, signal);
           return backupStartedResult(PROVIDER);
         }
-        return this.#completed.record("backups.create", {
+        return await this.#completed.record("backups.create", {
           backup_id: await createAccountBackup(this.#api, this.#sleep, {
             signal,
           }),

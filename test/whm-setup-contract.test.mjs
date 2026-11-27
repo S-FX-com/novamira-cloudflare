@@ -512,7 +512,7 @@ const LOGIN_MESSAGE =
   "cPanel did not open the temporary session. Nothing was uploaded.";
 const REFUSED_MESSAGE =
   "The temporary cPanel session was refused. Nothing was installed.";
-const UNREACHABLE_MESSAGE = `Novamira HQ could not reach cPanel at ${CPANEL} to upload the installer. Port 2083 must be reachable from Novamira HQ with a valid certificate. Nothing was uploaded.`;
+const UNREACHABLE_MESSAGE = `Novamira HQ could not reach cPanel at ${CPANEL} to upload the installer. This deployment reaches a panel only by its public host name (not an IP address), with a certificate from a trusted authority (self-signed certificates are not supported), on port 443, 2083, 2087 or 8443, and only if the server accepts connections from the internet. Nothing was uploaded.`;
 
 /** Nothing HQ hands back may carry the session secret, its path or the cookie. */
 function assertNoSessionSecrets(value, label = "") {

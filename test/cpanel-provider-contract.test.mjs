@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CliError } from "../dist/errors.js";
 import { createHttpClient } from "../dist/hosting/http-client.js";
+import { createInMemoryReceiptStore } from "../dist/hosting/operation-receipts.js";
 import { renderHtml } from "../dist/web/html.js";
 import { renderBackupCreate } from "../dist/web/views/backup-create.js";
 import { waitForNewBackup } from "../dist/hosting/providers/cpanel-backups.js";
@@ -85,20 +86,33 @@ test("cPanel reports a rejected token or username as credential_invalid", async 
   });
 });
 
-test("cPanel explains certificate failures with the cpanel.<domain> alternative", async () => {
-  const cause = Object.assign(new Error("self-signed certificate"), {
+test("cPanel says honestly that self-signed and IP-addressed panels are unsupported here", async () => {
+  // A Node-style certificate code and a Worker's bare transport failure (no
+  // code at all) must give the same answer: in a Worker the reason cannot be
+  // told apart, so the message states what this deployment supports.
+  const selfSigned = Object.assign(new Error("self-signed certificate"), {
     code: "DEPTH_ZERO_SELF_SIGNED_CERT",
   });
-  const { client } = cpanelFixture(
-    {},
-    { networkError: new TypeError("fetch failed", { cause }) },
-  );
-  await assert.rejects(client.validate(), (error) => {
-    assert.equal(error.code, "network_error");
-    assert.match(error.message, /certificate/);
-    assert.match(error.message, /cpanel\.<your domain>/);
-    return true;
-  });
+  for (const failure of [
+    new TypeError("fetch failed", { cause: selfSigned }),
+    new TypeError("Network connection lost."),
+  ]) {
+    const { client } = cpanelFixture({}, { networkError: failure });
+    await assert.rejects(client.validate(), (error) => {
+      assert.equal(error.code, "network_error");
+      assert.match(error.message, /^The cPanel address could not be reached\./);
+      assert.match(error.message, /not an IP address/);
+      assert.match(error.message, /self-signed certificates are not supported/);
+      assert.match(error.message, /443, 2083, 2087 or 8443/);
+      // The real cause is still reachable for diagnosis, never echoed.
+      assert.ok(error.cause);
+      assert.doesNotMatch(
+        error.message,
+        /fetch failed|Network connection lost/,
+      );
+      return true;
+    });
+  }
 });
 
 test("cPanel UAPI status 0 surfaces the first error, bounded", async () => {
@@ -1179,5 +1193,41 @@ test("the dashboard backup page names the cPanel account backup and its disk-quo
       }),
     ),
     /Backup label: Novamira HQ/,
+  );
+});
+
+test("a rebuilt cPanel client answers operationStatus from the shared receipt store", async () => {
+  const receipts = createInMemoryReceiptStore();
+  let listing = 0;
+  const routes = {
+    ...NO_TOOLKIT,
+    "GET /execute/DomainInfo/domains_data": () => ok(DOMAINS_DATA),
+    "GET /execute/Fileman/get_file_content": () => ok({ content: VERSION_PHP }),
+    "POST /execute/Backup/fullbackup_to_homedir": () => ok({ pid: "1" }),
+    "GET /execute/Fileman/list_files": (url) => {
+      if (url.searchParams.get("dir") !== "")
+        return ok([{ file: "wp-config.php", type: "file" }]);
+      listing++;
+      const size = listing === 1 ? null : listing === 2 ? "10" : "20";
+      return ok(
+        size === null
+          ? []
+          : [{ file: BACKUP_FILE, type: "file", size, mtime: 1 }],
+      );
+    },
+  };
+  const first = cpanelFixture(routes, { receipts }).client;
+  const created = await first.action({
+    kind: "create-backup",
+    envId: "domain:wp.example.test",
+  });
+  const rebuilt = cpanelFixture(routes, { receipts }).client;
+  const status = await rebuilt.operationStatus(created.operationId);
+  assert.equal(status.done, true);
+  assert.equal(status.operationId, created.operationId);
+  assert.equal(status.provider, "cpanel");
+  await assert.rejects(
+    cpanelFixture(routes).client.operationStatus(created.operationId),
+    { code: "provider_unsupported" },
   );
 });

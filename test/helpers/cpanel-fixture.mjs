@@ -56,6 +56,7 @@ export function cpanelFixture(routes = {}, options = {}) {
     tokenUrl: undefined,
     env: {},
     transferFetch: options.transferFetch ?? fetch,
+    ...(options.receipts === undefined ? {} : { receipts: options.receipts }),
     createHttpClient(overrides = {}) {
       return createHttpClient({
         baseUrl,

@@ -1175,7 +1175,8 @@ test("rocketnet requires a username and a password", async () => {
       }),
     (error) => {
       assert.equal(error.code, "credential_missing");
-      assert.match(error.message, /ROCKETNET_USERNAME/);
+      assert.match(error.message, /username is required/);
+      assert.doesNotMatch(error.message, /ROCKETNET_USERNAME/);
       return true;
     },
   );

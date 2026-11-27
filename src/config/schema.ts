@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { CliError } from "../errors.js";
-import { isCredentialId } from "../credentials/store.js";
+import { isCredentialId } from "../credentials/neutral.js";
+import {
+  describeEndpointProblem,
+  providerEndpointPolicy,
+  validateProviderApiBaseUrl,
+} from "../hosting/endpoint-policy.js";
 
 /**
  * The one and only on-disk configuration version. HQ's Go predecessor was never
@@ -83,11 +88,16 @@ export const DEFAULT_WHM_USERNAME_ENV = "WHM_USERNAME";
 
 export interface ProviderDefaults {
   readonly apiBaseUrl: string;
-  /** Environment variable a `env` credential reference defaults to. */
+  /**
+   * Legacy: hosted HQ has no `env` credential references and reads no
+   * environment. Kept only because the live-provider workflow scan
+   * (`test/provider-live-contract.test.mjs`) uses these names to prove no CI
+   * workflow carries a provider credential.
+   */
   readonly credentialEnv: string;
   /**
-   * Environment variable holding the non-secret identity half of a two-part
-   * credential (API user id, username, email, OAuth client id). Never a secret.
+   * Legacy: the identity half of a two-part credential now comes from the
+   * profile's `companyId`; nothing reads this variable any more.
    */
   readonly identityEnv?: string;
   /** OAuth token endpoint, for providers that exchange a client secret. */
@@ -172,7 +182,14 @@ export function defaultCredentialEnv(provider: ProviderKind): string {
 /**
  * Where a credential reference points. A plaintext secret is never one of the
  * options: `stored` keeps an opaque id whose secret lives in HQ's credential
- * store (keychain, with an owner-only file fallback) — plan §5.5, decision 9.
+ * store (the Workspace Durable Object's AES-GCM table) — DESIGN section 5.
+ *
+ * **Only `stored` references are accepted** by the parser, the resolver, the
+ * factory and the provider service. The `env` and `file` members stay in this
+ * type for the moment because other modules still switch over them
+ * (`web/views/types.ts`, `cloudflare/do/stores/core-policy.ts`); they can never
+ * be produced by anything that validates, and the integrator narrows the type to
+ * `stored` once those switches are gone.
  */
 export type CredentialRef =
   | { readonly type: "env"; readonly name: string }
@@ -183,10 +200,15 @@ export type CredentialRefType = CredentialRef["type"];
 
 export const CREDENTIAL_REF_TYPES = ["env", "file", "stored"] as const;
 
+/** The reference types that are accepted: `stored` only. */
+export const ACCEPTED_CREDENTIAL_REF_TYPES = ["stored"] as const;
+
+/** @deprecated An `env` reference is refused everywhere; test fixtures only. */
 export function envCredential(name: string): CredentialRef {
   return { type: "env", name };
 }
 
+/** @deprecated A `file` reference is refused everywhere; test fixtures only. */
 export function fileCredential(path: string): CredentialRef {
   return { type: "file", path };
 }
@@ -218,9 +240,15 @@ export interface HostingProfile {
   readonly apiBaseUrl?: string;
 }
 
-/** API base URL a profile talks to, falling back to the provider default. */
+/**
+ * API base URL a profile talks to. A SaaS provider's is always its fixed
+ * default, whatever the profile carries; only a control-panel provider
+ * (cPanel, WHM, Plesk) honours the profile's own `apiBaseUrl`.
+ */
 export function profileApiBaseUrl(profile: HostingProfile): string {
-  return profile.apiBaseUrl ?? defaultApiBaseUrl(profile.provider);
+  return providerEndpointPolicy(profile.provider).userSuppliedOrigin
+    ? (profile.apiBaseUrl ?? defaultApiBaseUrl(profile.provider))
+    : defaultApiBaseUrl(profile.provider);
 }
 
 /** A saved provider-environment to provider-environment push preset. */
@@ -272,7 +300,6 @@ export function emptyConfigDocument(): ConfigDocument {
 
 const HOSTING_NAME_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N}\p{M}._-]*$/u;
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function schemaError(path: string, requirement: string): CliError {
   return new CliError(
@@ -406,22 +433,41 @@ export function parseProviderKind(value: unknown, path: string): ProviderKind {
   return value;
 }
 
-function parseApiBaseUrl(value: string, path: string): string {
-  let parsed: URL;
+/**
+ * A profile's `apiBaseUrl`, checked against the provider's endpoint policy
+ * (`hosting/endpoint-policy.ts`): a SaaS provider has a fixed API origin and
+ * takes none; a control-panel provider takes an https URL naming a public host
+ * on a panel port. The raw value is never echoed.
+ */
+function parseApiBaseUrl(
+  provider: ProviderKind,
+  value: string,
+  path: string,
+): string {
+  if (!providerEndpointPolicy(provider).userSuppliedOrigin)
+    throw schemaError(
+      path,
+      "must not be set: this provider's API address is fixed.",
+    );
   try {
-    parsed = new URL(value);
-  } catch {
-    throw schemaError(path, "must be an absolute http(s) URL.");
+    validateProviderApiBaseUrl(provider, value);
+  } catch (error) {
+    throw schemaError(path, describeEndpointProblem(error));
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
-    throw schemaError(path, "must use the http or https scheme.");
   return value;
 }
 
 /**
- * Parse a credential reference. A `value` field is rejected outright rather
- * than ignored: legacy `config.toml` stored secrets inline, and silently
- * dropping one would leave the operator believing the secret was migrated.
+ * Parse a credential reference. Hosted policy (DESIGN section 5): **only
+ * `stored` references exist.** An `env:` or `file:` reference would let a
+ * signed-in member name any Worker secret (`credentialEnv`) and have HQ send it
+ * to a provider URL they control, so both are refused here, before anything
+ * else looks at them. Only the reference *type* is reported back; an
+ * environment-variable name or a file path is never echoed.
+ *
+ * A `value` field is rejected outright rather than ignored: legacy
+ * `config.toml` stored secrets inline, and silently dropping one would leave
+ * the operator believing the secret was migrated.
  */
 export function parseCredentialRef(
   value: unknown,
@@ -431,41 +477,27 @@ export function parseCredentialRef(
   if (record.value !== undefined) {
     throw schemaError(
       path,
-      "must not carry an inline secret; use a stored credential id, an environment variable name, or a file path.",
+      "must not carry an inline secret; use a stored credential id.",
     );
   }
   const type = requireString(record, "type", path);
-  switch (type) {
-    case "env": {
-      const name = requireNonEmptyString(record, "name", path);
-      if (!ENV_NAME_PATTERN.test(name))
-        throw schemaError(
-          `${path}.name`,
-          "must be an environment variable name.",
-        );
-      return { type: "env", name };
-    }
-    case "file": {
-      return {
-        type: "file",
-        path: requireNonEmptyString(record, "path", path),
-      };
-    }
-    case "stored": {
-      const id = requireNonEmptyString(record, "id", path);
-      if (!isCredentialId(id))
-        throw schemaError(
-          `${path}.id`,
-          "must be a 64-character lowercase hexadecimal credential id.",
-        );
-      return { type: "stored", id };
-    }
-    default:
-      throw schemaError(
-        `${path}.type`,
-        `must be one of ${CREDENTIAL_REF_TYPES.map((kind) => `"${kind}"`).join(", ")}.`,
-      );
+  if (type !== "stored") {
+    const known = (CREDENTIAL_REF_TYPES as readonly string[]).includes(type);
+    throw new CliError(
+      "schema_validation_failed",
+      known
+        ? `Configuration value ${path}.type must be "stored"; "${type}" credential references are not supported in this deployment.`
+        : `Configuration value ${path}.type must be "stored".`,
+      { details: { path: `${path}.type`, referenceType: type.slice(0, 32) } },
+    );
   }
+  const id = requireNonEmptyString(record, "id", path);
+  if (!isCredentialId(id))
+    throw schemaError(
+      `${path}.id`,
+      "must be a 64-character lowercase hexadecimal credential id.",
+    );
+  return { type: "stored", id };
 }
 
 export function isCredentialRef(value: unknown): value is CredentialRef {
@@ -495,7 +527,13 @@ export function parseHostingProfile(
     ...(companyId === undefined ? {} : { companyId }),
     ...(apiBaseUrl === undefined
       ? {}
-      : { apiBaseUrl: parseApiBaseUrl(apiBaseUrl, `${path}.apiBaseUrl`) }),
+      : {
+          apiBaseUrl: parseApiBaseUrl(
+            provider,
+            apiBaseUrl,
+            `${path}.apiBaseUrl`,
+          ),
+        }),
   };
 }
 

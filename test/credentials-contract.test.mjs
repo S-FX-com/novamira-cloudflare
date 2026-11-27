@@ -36,6 +36,7 @@ import {
 import {
   MAX_SECRET_BYTES,
   SECRET_PLACEHOLDER,
+  SecretValue,
   readSecretFromStdin,
   resolveCredential,
 } from "../dist/credentials/resolve.js";
@@ -85,79 +86,30 @@ test("credential ids are deterministic, opaque, and keyed by provider, profile a
   assert.equal(CREDENTIAL_SERVICE, "ai.novamira.hq");
 });
 
-test("env references resolve and fail with credential_missing when unset", async () => {
-  const secret = await resolveCredential(envCredential("HQ_TEST_API_KEY"), {
-    env: { HQ_TEST_API_KEY: PLACEHOLDER },
-  });
-  assert.equal(secret.reveal(), PLACEHOLDER);
-  assert.equal(secret.source, "env");
-  assert.equal(secret.description, "env:HQ_TEST_API_KEY");
-
-  await assert.rejects(
-    resolveCredential(envCredential("HQ_TEST_API_KEY"), { env: {} }),
-    (error) => {
-      assert.equal(error.code, "credential_missing");
-      assert.match(error.message, /HQ_TEST_API_KEY/);
-      return true;
-    },
-  );
-  await assert.rejects(
-    resolveCredential(envCredential("HQ_TEST_API_KEY"), {
-      env: { HQ_TEST_API_KEY: "   " },
-    }),
-    { code: "credential_missing" },
-  );
-});
-
-test("file references must be owner-only and fail closed otherwise", async (t) => {
-  if (process.platform === "win32") {
-    t.skip("POSIX modes are asserted on Unix only");
-    return;
-  }
-  const state = await isolatedCredentials();
+test("env and file references are refused by the resolver, never read", async () => {
+  // Hosted policy: only stored references resolve. The resolver reads no
+  // environment and no file, whatever the reference or the options say.
+  process.env.HQ_TEST_API_KEY = PLACEHOLDER;
   try {
-    const path = join(state.root, "provider.key");
-    await writeFile(path, `${PLACEHOLDER}\n`, { mode: 0o600 });
-    const secret = await resolveCredential(fileCredential(path), {});
-    // A trailing newline from `echo` is not part of the secret.
-    assert.equal(secret.reveal(), PLACEHOLDER);
-    assert.equal(secret.description, `file:${path}`);
-
-    await chmod(path, 0o400);
-    assert.equal(
-      (await resolveCredential(fileCredential(path), {})).reveal(),
-      PLACEHOLDER,
-    );
-
-    for (const mode of [0o640, 0o604, 0o644, 0o666]) {
-      await chmod(path, mode);
+    for (const reference of [
+      envCredential("HQ_TEST_API_KEY"),
+      envCredential("MASTER_KEY_V1"),
+      fileCredential("/etc/passwd"),
+    ]) {
       await assert.rejects(
-        resolveCredential(fileCredential(path), {}),
+        resolveCredential(reference, { env: { HQ_TEST_API_KEY: PLACEHOLDER } }),
         (error) => {
-          assert.equal(error.code, "credential_invalid");
-          assert.match(error.message, /not owner-only/);
-          assert.doesNotMatch(JSON.stringify(error.message), /placeholder/);
+          assert.equal(error.code, "config_error");
+          assert.match(error.message, /not supported/);
+          // The type is named; the variable name or the path is not echoed.
+          assert.doesNotMatch(error.message, /HQ_TEST|MASTER_KEY|passwd/);
+          assert.doesNotMatch(error.message, new RegExp(PLACEHOLDER));
           return true;
         },
-        `mode 0${mode.toString(8)} must be refused`,
       );
     }
-
-    await chmod(path, 0o600);
-    await writeFile(path, "", { mode: 0o600 });
-    await assert.rejects(resolveCredential(fileCredential(path), {}), {
-      code: "credential_missing",
-    });
-
-    await assert.rejects(
-      resolveCredential(fileCredential(join(state.root, "absent.key")), {}),
-      { code: "credential_missing" },
-    );
-    await assert.rejects(resolveCredential(fileCredential(state.root), {}), {
-      code: "credential_invalid",
-    });
   } finally {
-    await rm(state.root, { recursive: true, force: true });
+    delete process.env.HQ_TEST_API_KEY;
   }
 });
 
@@ -573,9 +525,7 @@ test("a locked credential transaction takes the very lock ConfigStore takes", as
 });
 
 test("a secret never escapes its wrapper through interpolation, JSON, or inspection", async () => {
-  const secret = await resolveCredential(envCredential("HQ_TEST_API_KEY"), {
-    env: { HQ_TEST_API_KEY: PLACEHOLDER },
-  });
+  const secret = new SecretValue(PLACEHOLDER, "stored", "stored:test");
 
   assert.equal(`${secret}`, SECRET_PLACEHOLDER);
   assert.equal(String(secret), SECRET_PLACEHOLDER);

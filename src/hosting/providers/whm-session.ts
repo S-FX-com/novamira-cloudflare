@@ -19,6 +19,7 @@ import type { ProviderClientContext } from "../factory.js";
 import type { HttpClient } from "../http-client.js";
 import {
   type CpanelApi,
+  PANEL_REACHABILITY,
   certificateFailure,
   uapiEnvelopeData,
 } from "./cpanel-uapi.js";
@@ -134,7 +135,7 @@ function unreachable(error: unknown): boolean {
 function unreachableError(cpanelOrigin: string): CliError {
   return new CliError(
     "network_error",
-    `Novamira HQ could not reach cPanel at ${cpanelOrigin} to upload the installer. Port 2083 must be reachable from Novamira HQ with a valid certificate. Nothing was uploaded.`,
+    `Novamira HQ could not reach cPanel at ${cpanelOrigin} to upload the installer. ${PANEL_REACHABILITY} Nothing was uploaded.`,
   );
 }
 

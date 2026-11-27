@@ -43,10 +43,11 @@ const DOCUMENT = {
   version: CONFIG_FORMAT_VERSION,
   hostingProfiles: {
     production: {
-      provider: "kinsta",
+      // A control panel is the only kind that carries an apiBaseUrl.
+      provider: "plesk",
       credential: storedCredential("d".repeat(64)),
       companyId: "company-1234",
-      apiBaseUrl: "https://api.kinsta.com/v2",
+      apiBaseUrl: "https://panel.example.com:8443",
     },
     staging: {
       provider: "wpengine",

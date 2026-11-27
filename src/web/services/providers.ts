@@ -46,10 +46,7 @@
  * can be constructed in a test with no sites service in the graph.
  */
 
-import type { ConfigStore } from "../../config/profiles.js";
 import {
-  defaultCredentialEnv,
-  envCredential,
   isProviderKind,
   storedCredential,
   validateProfileName,
@@ -62,10 +59,16 @@ import {
   credentialId,
   withCredentialTransaction,
   type CredentialStore,
-} from "../../credentials/store.js";
+} from "../../credentials/neutral.js";
 import { CliError } from "../../errors.js";
 import { applyHqCapabilityPolicy } from "../../hosting/capabilities.js";
+import {
+  describeEndpointProblem,
+  providerEndpointPolicy,
+  validateProviderApiBaseUrl,
+} from "../../hosting/endpoint-policy.js";
 import type { HostingClientFactory } from "../../hosting/factory.js";
+import type { ConfigRepository } from "../../storage/ports.js";
 import type { ProviderValidation } from "../../hosting/types.js";
 import type { ProviderFormInput } from "../signals-input.js";
 
@@ -108,7 +111,7 @@ export interface ProviderService {
 }
 
 export interface ProviderServiceOptions {
-  readonly store: ConfigStore;
+  readonly store: ConfigRepository;
   readonly hosting: HostingClientFactory;
   /** Lazy: building the credential store probes the OS keychain. */
   readonly credentials: () => Promise<CredentialStore>;
@@ -128,6 +131,22 @@ function requireProviderKind(value: string): ProviderKind {
     );
   }
   return value;
+}
+
+/**
+ * Whether `stored` (an address already in the configuration) and `next` (a
+ * validated one) are the same panel: same origin and same path, ignoring a
+ * trailing slash. An address that does not parse counts as different.
+ */
+function samePanelAddress(stored: string, next: URL): boolean {
+  let current: URL;
+  try {
+    current = new URL(stored);
+  } catch {
+    return false;
+  }
+  const path = (url: URL): string => url.pathname.replace(/\/+$/, "");
+  return current.origin === next.origin && path(current) === path(next);
 }
 
 /** The `stored` id a credential reference points at, or `undefined`. */
@@ -178,11 +197,18 @@ export function createProviderService(
           );
         }
 
-        // Go's credential precedence (`server.go:1355-1362`), unchanged: a typed
-        // secret wins, then a named environment variable, then — only for a new
-        // profile — the provider's default variable, and otherwise whatever the
-        // profile already had. A submission that leaves the credential field
-        // empty must not clear an existing credential.
+        // Hosted credential policy (DESIGN section 5): a credential is a typed
+        // secret held in the credential store, and nothing else. A named
+        // environment variable (the retired `credentialEnv` field) is refused,
+        // never honoured: it would let a member send any Worker secret to a
+        // provider address of their choosing. A submission that leaves the
+        // credential field empty keeps an existing profile's credential and is
+        // an error for a new one.
+        if (input.credentialEnv !== "")
+          throw new CliError(
+            "usage_error",
+            "Environment-variable credentials are not supported. Enter the provider credential so Novamira HQ can store it.",
+          );
         let credential: CredentialRef;
         let secret: string | undefined;
         if (input.credentialValue !== "") {
@@ -190,23 +216,82 @@ export function createProviderService(
             credentialId({ provider, profile: name }),
           );
           secret = input.credentialValue;
-        } else if (input.credentialEnv !== "") {
-          credential = envCredential(input.credentialEnv);
         } else if (existing === undefined) {
-          credential = envCredential(defaultCredentialEnv(provider));
+          throw new CliError(
+            "usage_error",
+            "Enter the provider credential before connecting.",
+          );
+        } else if (existing.credential.type !== "stored") {
+          throw new CliError(
+            "usage_error",
+            "This account has no stored credential. Enter the provider credential to replace it.",
+          );
+        } else if (
+          existing.provider !== provider ||
+          existing.credential.id !== credentialId({ provider, profile: name })
+        ) {
+          // A stored secret belongs to one provider's account. Keeping it
+          // while the provider changes would send one provider's key to
+          // another's API (or to a panel address the member typed), so a
+          // different provider always needs its own credential, typed now.
+          throw new CliError(
+            "usage_error",
+            "Changing the provider requires entering the credential again.",
+          );
         } else {
           credential = existing.credential;
         }
 
-        // A departure from Go, which persisted `kind.DefaultAPIBaseURL()`
-        // whenever the form omitted one (`server.go:1369-1371`). HQ's
-        // `profileApiBaseUrl` already falls back at *read* time, so writing the
-        // default only freezes today's endpoint into an operator's config file
-        // and turns a future provider migration into a manual edit. Go's real
-        // requirement — that omitting the field does not erase a custom base URL
-        // — is preserved by the `existing.apiBaseUrl` fallback.
-        const apiBaseUrl =
-          input.apiBaseUrl !== "" ? input.apiBaseUrl : existing?.apiBaseUrl;
+        // The API address (`apiBaseUrl`). A SaaS provider's is fixed: a
+        // submission carrying one is refused and an old one is not carried
+        // forward, so the stored token can only ever go to the provider's own
+        // host. A control panel (cPanel, WHM, Plesk) takes the member's own
+        // https URL, checked against the endpoint policy before anything is
+        // contacted; leaving the field empty keeps the existing one (Go's real
+        // requirement — omitting the field does not erase a custom base URL).
+        // Unlike Go, the provider default is not written out: `profileApiBaseUrl`
+        // falls back at read time.
+        const policy = providerEndpointPolicy(provider);
+        let apiBaseUrl: string | undefined;
+        if (!policy.userSuppliedOrigin) {
+          if (input.apiBaseUrl !== "")
+            throw new CliError(
+              "usage_error",
+              "This provider's API address is fixed and cannot be changed.",
+            );
+          apiBaseUrl = undefined;
+        } else if (input.apiBaseUrl !== "") {
+          let validated: URL;
+          try {
+            validated = validateProviderApiBaseUrl(provider, input.apiBaseUrl);
+          } catch (error) {
+            throw new CliError(
+              "usage_error",
+              `The panel address ${describeEndpointProblem(error)}`,
+              { cause: error },
+            );
+          }
+          // A new address receives the stored credential, so pointing an
+          // existing account somewhere else requires typing the secret again
+          // in the same request: the previous secret never follows a changed
+          // address.
+          if (
+            existing !== undefined &&
+            secret === undefined &&
+            (existing.apiBaseUrl === undefined ||
+              !samePanelAddress(existing.apiBaseUrl, validated))
+          )
+            throw new CliError(
+              "usage_error",
+              "Changing the panel address requires entering the credential again.",
+            );
+          // Stored in its canonical spelling (lower-case host, no trailing
+          // slash), the form every later comparison and request uses.
+          apiBaseUrl =
+            validated.origin + validated.pathname.replace(/\/+$/, "");
+        } else {
+          apiBaseUrl = existing?.apiBaseUrl;
+        }
         // An empty WHM user means root; a reseller enters its own user name.
         const companyId =
           input.companyId !== ""

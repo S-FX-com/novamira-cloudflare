@@ -155,7 +155,7 @@ function rootPaths(
  * that no HQ path collides with the site CLI's.
  */
 export function platformPaths(
-  environment: PathEnvironment = process.env,
+  environment: PathEnvironment,
   platform: NodeJS.Platform = process.platform,
   home: string = homedir(),
 ): PlatformPaths {

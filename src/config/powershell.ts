@@ -20,8 +20,12 @@ export const POWERSHELL_PREFIX = [
 // `Start-Process` all fail with "the module could not be loaded". Dropping the
 // variable makes Windows PowerShell rebuild its own default path. This matters
 // whenever the CLI is launched from a PowerShell 7 session, not only in CI.
+//
+// `base` is the environment to inherit. Nothing under `src/` reads
+// `process.env` (it is empty by design in the hosted Worker), so the default is
+// an empty record; a desktop embedder passes its own.
 export function powerShellEnvironment(
-  base: NodeJS.ProcessEnv = process.env,
+  base: NodeJS.ProcessEnv = {},
 ): NodeJS.ProcessEnv {
   const environment = { ...base };
   delete environment.PSModulePath;

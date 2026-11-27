@@ -9,13 +9,27 @@ export const NOVAMIRA_SOURCE =
   "https://license.dynamic.ooo/api/novamira/download";
 export const NOVAMIRA_ARCHIVE_MAX_BYTES = 20 * 1024 * 1024;
 
-function fail(message: string): never {
-  throw new CliError("provider_error", message);
+function fail(message: string, cause?: unknown): never {
+  throw new CliError("provider_error", message, {
+    ...(cause === undefined ? {} : { cause }),
+  });
 }
 
+const REDIRECT_STATUSES: readonly number[] = [301, 302, 303, 307, 308];
+
 /**
- * One bounded provider transfer: no automatic redirects (except the download
- * allowlist's first hop) and no retry. Failures never echo fetch internals.
+ * One bounded provider transfer: no automatic redirects and no retry.
+ *
+ * `redirect` is always `"manual"`: workerd rejects `"error"` with a `TypeError`
+ * before any request is sent. A 3xx is returned only to the one caller that
+ * walks the download allowlist's first hop itself
+ * (`allowDownloadRedirect`); anywhere else it is a failure, and its `Location`
+ * is never fetched.
+ *
+ * The user-facing message never echoes fetch internals (they may embed opaque
+ * upload URLs or header values), but the real error stays reachable as
+ * `error.cause`, so a platform fault such as a `TypeError` is not mistaken for
+ * a network problem.
  */
 export async function providerTransfer(
   fetcher: typeof fetch,
@@ -25,15 +39,14 @@ export async function providerTransfer(
   allowDownloadRedirect = false,
 ): Promise<Response> {
   try {
-    const response = await fetcher(url, {
-      ...init,
-      redirect: allowDownloadRedirect ? "manual" : "error",
-    });
-    if (
-      allowDownloadRedirect &&
-      [301, 302, 303, 307, 308].includes(response.status)
-    )
-      return response;
+    const response = await fetcher(url, { ...init, redirect: "manual" });
+    if (REDIRECT_STATUSES.includes(response.status)) {
+      if (allowDownloadRedirect) return response;
+      await response.body?.cancel();
+      fail(
+        `${label} setup transfer was answered with a redirect, which is never followed (HTTP ${String(response.status)}). No automatic retry was made.`,
+      );
+    }
     if (!response.ok) {
       await response.body?.cancel();
       fail(
@@ -46,6 +59,7 @@ export async function providerTransfer(
     // Fetch errors may embed opaque upload URLs or header values.
     fail(
       `${label} setup transfer failed or timed out. Verify the site before retrying.`,
+      error,
     );
   }
 }

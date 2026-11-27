@@ -56,6 +56,16 @@ export class SecretValue {
     return this.#value;
   }
 
+  /**
+   * A one-way digest of the secret, for keying in-memory caches by credential
+   * (a rotated secret has a different fingerprint, so nothing cached for the
+   * old one is ever reused). It is not a secret and not an authenticator, but
+   * it is still never logged, stored or put in a message.
+   */
+  fingerprint(): string {
+    return createHash("sha256").update(this.#value, "utf8").digest("hex");
+  }
+
   toString(): string {
     return SECRET_PLACEHOLDER;
   }

@@ -9,9 +9,9 @@
  * because the provider modules land one at a time in Phase 3 and because the
  * composition root must stay testable without live provider calls. Instead the
  * factory owns everything that is provider-neutral — loading the profile,
- * resolving its credential,
- * normalizing the API base URL, and building a configured `HttpClient` — and
- * hands the result to an injected registry of per-provider constructors.
+ * resolving its credential, fixing the API origin, and building a configured
+ * `HttpClient` — and hands the result to an injected registry of per-provider
+ * constructors.
  *
  * Each provider module therefore exports a `ProviderClientFactory` and never
  * reads configuration, environment variables, or credentials itself; it decides
@@ -19,17 +19,24 @@
  * `HttpClient` builder rather than a finished authenticated client (Pressable,
  * Rocket.net exchanges its credential for a short-lived token and
  * must supply `dynamicAuth`).
+ *
+ * **Hosted policy (DESIGN sections 5 and 8).** The factory reads no environment
+ * (the context's `env` is always empty), resolves `stored` credentials only,
+ * pins every SaaS provider to its hard-coded API host, validates a control
+ * panel's member-supplied origin, and installs the egress policy on every
+ * client's fetch. The fetch is installed *after* a provider's own overrides, so
+ * an adapter cannot replace it.
  */
 
 import { CliError } from "../errors.js";
-import type { ConfigStore, HostingProfileEntry } from "../config/profiles.js";
+import type { ConfigReader, HostingProfileEntry } from "../storage/ports.js";
 import {
   type HostingProfile,
   type ProviderKind,
   PROVIDER_KINDS,
   credentialSource,
+  defaultApiBaseUrl,
   isProviderKind,
-  profileApiBaseUrl,
   providerDefaults,
 } from "../config/schema.js";
 import {
@@ -38,19 +45,36 @@ import {
   createCredentialResolver,
 } from "../credentials/resolve.js";
 import {
+  type EgressEvent,
+  createProviderFetch,
+  createTransferFetch,
+} from "../cloudflare/egress/index.js";
+import {
+  describeEndpointProblem,
+  providerEndpointPolicy,
+  validateProviderApiBaseUrl,
+} from "./endpoint-policy.js";
+import {
   type HttpClient,
   type HttpClientOptions,
   createHttpClient as createProviderHttpClient,
+  freeFunctionFetch,
 } from "./http-client.js";
 import type { ProviderClient } from "./client.js";
+import {
+  type OperationReceiptStore,
+  createInMemoryReceiptStore,
+} from "./operation-receipts.js";
 import { secretSafeProviderClient } from "./redaction.js";
+import { ProviderTokenCache, type TokenScope } from "./token-cache.js";
 import { providerLabel } from "./types.js";
 
 /**
  * Overrides for the per-provider `HttpClient`. `baseUrl` and `providerLabel`
  * are supplied by the factory; a provider overrides them only for a secondary
  * origin (none does today — Pressable's token endpoint shares its API origin and
- * is reached with an absolute path on the same client).
+ * is reached with an absolute path on the same client). `fetch` is always the
+ * factory's policy-wrapped one, whatever an override says.
  */
 export type ProviderHttpOptions = Partial<HttpClientOptions>;
 
@@ -66,32 +90,45 @@ export interface HostingHttpLimits {
  * building an authorization header.
  */
 export interface ProviderClientContext {
-  /** Secondary-origin transfers; injected alongside the provider HTTP seam. */
+  /**
+   * Secondary-origin transfers (the plugin archive, Hostinger's upload host, a
+   * site's readiness document), under the factory's transfer policy.
+   */
   readonly transferFetch?: typeof fetch;
   readonly provider: ProviderKind;
   /** Human-readable provider name for error messages, e.g. `WP Engine`. */
   readonly providerLabel: string;
-  /** The hosting profile's name in `config.json`. */
+  /** The hosting profile's name in the configuration. */
   readonly profileName: string;
   readonly profile: HostingProfile;
-  /** Profile `apiBaseUrl` or the provider default, without trailing slashes. */
+  /**
+   * The API origin without trailing slashes: the provider's fixed default for a
+   * SaaS provider, or the validated panel URL for cPanel, WHM and Plesk.
+   */
   readonly baseUrl: string;
   readonly secret: SecretValue;
-  /** Non-secret rendering of where the secret came from, e.g. `env:WPE_API_PASSWORD`. */
+  /** Non-secret rendering of where the secret came from, e.g. `stored:<id>`. */
   readonly credentialSource: string;
   /** The profile's configured `companyId`, verbatim, when non-empty. */
   readonly companyId: string | undefined;
   /**
    * The non-secret identity half of a two-part credential: the profile's
-   * `companyId`, else the provider's `identityEnv` (WP Engine API user id,
-   * Rocket.net username, Pressable client id). A provider that
-   * requires one raises `credential_missing` when this is `undefined`.
+   * `companyId` (WP Engine API user id, Rocket.net username, Pressable client
+   * id, cPanel or WHM user). A provider that requires one raises
+   * `credential_missing` when this is `undefined`.
    */
   readonly identity: string | undefined;
   /** OAuth token endpoint from `PROVIDER_DEFAULTS`, when the provider has one. */
   readonly tokenUrl: string | undefined;
-  /** The environment the factory read; providers must not read `process.env`. */
+  /** Always empty. Providers must not read configuration from the environment. */
   readonly env: NodeJS.ProcessEnv;
+  /** Where synthetic operation receipts (Plesk, cPanel, WHM) are written. */
+  readonly receipts?: OperationReceiptStore;
+  /**
+   * This credential's slice of the shared token cache. Absent in a context
+   * built by hand, where a provider keeps a private one.
+   */
+  readonly tokens?: TokenScope;
   /** Build the provider's HTTP client, already bound to `baseUrl`. */
   createHttpClient(overrides?: ProviderHttpOptions): HttpClient;
 }
@@ -115,18 +152,39 @@ export interface HostingClientFactoryOptions {
     client: ProviderClient,
     profile: string,
   ) => ProviderClient;
-  readonly store: ConfigStore;
+  /** Only `requireHostingProfile` is used, so any reader will do. */
+  readonly store: Pick<ConfigReader, "requireHostingProfile">;
   readonly registry: ProviderRegistry;
-  /** Defaults to a resolver over `env` with no credential store attached. */
+  /**
+   * Resolves a profile's `stored` credential. Defaults to a resolver with no
+   * store, which refuses every reference: the composition root supplies the
+   * workspace's credential store.
+   */
   readonly resolver?: CredentialResolver;
-  /** Defaults to `process.env`. */
-  readonly env?: NodeJS.ProcessEnv;
   /**
    * Shared `HttpClient` defaults (timeouts, retry policy, `onDiagnostic`, and
    * the `fetch`/`sleep`/`random` injection points used by tests). `baseUrl` and
-   * `providerLabel` are always taken from the profile.
+   * `providerLabel` are always taken from the profile, and `fetch` — however it
+   * is supplied — is wrapped in the egress policy before a provider sees it.
    */
   readonly http?: ProviderHttpOptions;
+  /**
+   * The fetch under the policy for secondary transfers. Defaults to
+   * `http.fetch`, then the global `fetch`.
+   */
+  readonly transferFetch?: typeof fetch;
+  /**
+   * Accepted and ignored: hosted HQ reads no environment, and every context's
+   * `env` is empty. Kept so a caller written against the old option still
+   * compiles.
+   */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Where synthetic operation receipts go. Defaults to in-memory. */
+  readonly receipts?: OperationReceiptStore;
+  /** In-memory provider token cache. Defaults to one per factory. */
+  readonly tokenCache?: ProviderTokenCache;
+  /** Receives one event per outbound request: host, port and outcome only. */
+  readonly audit?: (event: EgressEvent) => void;
 }
 
 export interface HostingClientFactory {
@@ -147,12 +205,48 @@ export interface HostingClientFactory {
   ): Promise<ProviderClientContext>;
 }
 
+/** What `context.env` is, always. A frozen empty record. */
+const EMPTY_ENV: NodeJS.ProcessEnv = Object.freeze({});
+
 export function createHostingClientFactory(
   options: HostingClientFactoryOptions,
 ): HostingClientFactory {
-  const env = options.env ?? process.env;
-  const resolver = options.resolver ?? createCredentialResolver({ env });
+  const resolver = options.resolver ?? createCredentialResolver();
   const shared = options.http;
+  const receipts = options.receipts ?? createInMemoryReceiptStore();
+  const tokenCache = options.tokenCache ?? new ProviderTokenCache();
+  const audit = options.audit;
+  const policyOptions = audit === undefined ? {} : { audit };
+
+  // One wrapped fetch per provider kind and destination class, so the
+  // concurrency budget is shared by every client of that kind. The base fetch is
+  // reached only as a plain function (workerd rejects a method call on `fetch`).
+  const apiFetches = new Map<ProviderKind, typeof fetch>();
+  const transferFetches = new Map<ProviderKind, typeof fetch>();
+  const apiFetchFor = (kind: ProviderKind): typeof fetch => {
+    let wrapped = apiFetches.get(kind);
+    if (wrapped === undefined) {
+      wrapped = createProviderFetch(
+        freeFunctionFetch(shared?.fetch),
+        kind,
+        policyOptions,
+      );
+      apiFetches.set(kind, wrapped);
+    }
+    return wrapped;
+  };
+  const transferFetchFor = (kind: ProviderKind): typeof fetch => {
+    let wrapped = transferFetches.get(kind);
+    if (wrapped === undefined) {
+      wrapped = createTransferFetch(
+        freeFunctionFetch(options.transferFetch ?? shared?.fetch),
+        kind,
+        policyOptions,
+      );
+      transferFetches.set(kind, wrapped);
+    }
+    return wrapped;
+  };
 
   async function contextFromEntry(
     entry: HostingProfileEntry,
@@ -164,9 +258,27 @@ export function createHostingClientFactory(
     const defaults = providerDefaults(provider);
     const baseUrl = normalizeBaseUrl(profile, label);
     const resolved = await resolveProviderSecret(profile, resolver);
+    const identity = nonEmpty(profile.companyId);
+    const tokens = tokenCache.scope({
+      provider,
+      profile: entry.name,
+      baseUrl,
+      identity,
+      fingerprint: resolved.secret.fingerprint(),
+    });
+    // A provider that answers 401 or 403 has rejected whatever token we hold
+    // (expired, revoked early): forget this credential's cached tokens so the
+    // next request exchanges again instead of repeating the rejected one.
+    const policyFetch = apiFetchFor(provider);
+    const apiFetch: typeof fetch = async (input, init) => {
+      const response = await policyFetch(input, init);
+      if (response.status === 401 || response.status === 403)
+        tokens.invalidate();
+      return response;
+    };
 
     return {
-      transferFetch: shared?.fetch ?? globalThis.fetch,
+      transferFetch: transferFetchFor(provider),
       provider,
       providerLabel: label,
       profileName: entry.name,
@@ -175,10 +287,11 @@ export function createHostingClientFactory(
       secret: resolved.secret,
       credentialSource: resolved.source,
       companyId: nonEmpty(profile.companyId),
-      identity:
-        nonEmpty(profile.companyId) ?? lookupEnv(env, defaults.identityEnv),
+      identity,
       tokenUrl: defaults.tokenUrl,
-      env,
+      env: EMPTY_ENV,
+      receipts,
+      tokens,
       createHttpClient(overrides?: ProviderHttpOptions): HttpClient {
         return createProviderHttpClient({
           ...shared,
@@ -186,6 +299,8 @@ export function createHostingClientFactory(
           providerLabel: label,
           ...overrides,
           ...limits,
+          // Last, so neither an override nor a limit can swap in a raw fetch.
+          fetch: apiFetch,
         });
       },
     };
@@ -264,7 +379,7 @@ function requireProviderFactory(
 /**
  * Resolve the profile's credential. The reference in the profile is the only
  * place looked at: a failure names the credential the profile actually points
- * at, and there is no second name to try.
+ * at, and there is no second name to try. Only a `stored` reference resolves.
  */
 async function resolveProviderSecret(
   profile: HostingProfile,
@@ -277,27 +392,35 @@ async function resolveProviderSecret(
   };
 }
 
+/**
+ * The API origin a client talks to. A SaaS provider's is fixed (a profile's
+ * `apiBaseUrl` is ignored, never honoured); a control panel's must pass the
+ * endpoint policy when the profile supplies one. A panel profile with none
+ * keeps the provider's placeholder, which its adapter refuses before any
+ * request, exactly as before.
+ */
 function normalizeBaseUrl(profile: HostingProfile, label: string): string {
-  const trimmed = profileApiBaseUrl(profile).replace(/\/+$/, "");
-  if (trimmed === "" || !URL.canParse(trimmed)) {
+  const policy = providerEndpointPolicy(profile.provider);
+  if (!policy.userSuppliedOrigin)
+    return defaultApiBaseUrl(profile.provider).replace(/\/+$/, "");
+
+  const supplied = profile.apiBaseUrl?.trim();
+  if (supplied === undefined || supplied === "")
+    return defaultApiBaseUrl(profile.provider).replace(/\/+$/, "");
+  try {
+    validateProviderApiBaseUrl(profile.provider, supplied);
+  } catch (error) {
     throw new CliError(
       "config_error",
-      `The ${label} API base URL is not a valid absolute URL.`,
-      { details: { apiBaseUrl: trimmed } },
+      `The ${label} API base URL ${describeEndpointProblem(error)}`,
+      { cause: error },
     );
   }
-  return trimmed;
+  return supplied.replace(/\/+$/, "");
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
-}
-
-function lookupEnv(
-  env: NodeJS.ProcessEnv,
-  name: string | undefined,
-): string | undefined {
-  return name === undefined ? undefined : nonEmpty(env[name]);
 }

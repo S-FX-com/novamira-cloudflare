@@ -14,8 +14,9 @@ import { ConfigStore } from "../dist/config/profiles.js";
 import {
   PROVIDER_KINDS,
   defaultApiBaseUrl,
-  envCredential,
+  storedCredential,
 } from "../dist/config/schema.js";
+import { SecretValue } from "../dist/credentials/store.js";
 import {
   ACTION_REQUEST_KINDS,
   ACTION_REQUEST_KINDS_ARE_EXHAUSTIVE,
@@ -93,10 +94,23 @@ const EXPECTED_ACTION_KINDS = [
   "apply-redirects",
 ];
 
+const STORED_ID = "c".repeat(64);
 const PROFILE = {
   provider: "kinsta",
-  credential: envCredential("KINSTA_API_KEY"),
+  credential: storedCredential(STORED_ID),
   companyId: "company-1234",
+};
+
+/** Resolves stored references only, the way the hosted resolver does. */
+const RESOLVER = {
+  resolve: async (reference) => {
+    assert.equal(reference.type, "stored");
+    return new SecretValue(
+      "placeholder-not-a-secret",
+      "stored",
+      `stored:${reference.id}`,
+    );
+  },
 };
 
 async function isolatedStore() {
@@ -225,7 +239,7 @@ test("ClientFromProfile refuses a provider with no registered client", async () 
     const factory = createHostingClientFactory({
       store: state.store,
       registry: {},
-      env: { KINSTA_API_KEY: "placeholder-not-a-secret" },
+      resolver: RESOLVER,
     });
     assert.deepEqual(registeredProviders(factory.registry), []);
     await assert.rejects(factory.clientFromProfile("production"), (error) => {
@@ -289,7 +303,7 @@ test("a registered provider receives a provider-neutral, secret-safe context", a
           };
         },
       },
-      env: { KINSTA_API_KEY: "placeholder-not-a-secret" },
+      resolver: RESOLVER,
     });
     assert.deepEqual(registeredProviders(factory.registry), ["kinsta"]);
 
@@ -298,7 +312,10 @@ test("a registered provider receives a provider-neutral, secret-safe context", a
     assert.equal(seen.profileName, "production");
     assert.equal(seen.providerLabel, "Kinsta");
     assert.equal(seen.baseUrl, defaultApiBaseUrl("kinsta"));
-    assert.equal(seen.credentialSource, "env:KINSTA_API_KEY");
+    assert.equal(seen.credentialSource, `stored:${STORED_ID}`);
+    // The context carries an empty environment, whatever the process holds.
+    assert.deepEqual({ ...seen.env }, {});
+    assert.equal(Object.isFrozen(seen.env), true);
     assert.equal(seen.companyId, "company-1234");
     assert.equal(seen.identity, "company-1234");
     assert.equal(seen.secret.reveal(), "placeholder-not-a-secret");
@@ -319,17 +336,16 @@ test("a registered provider receives a provider-neutral, secret-safe context", a
       provider: "kinsta",
       status: "ok",
       company_id: "company-1234",
-      credential: "env:KINSTA_API_KEY",
+      credential: `stored:${STORED_ID}`,
     });
 
-    // A profile whose credential env var is unset fails before any network use.
+    // A factory with no credential store resolves nothing, before any network use.
     const unset = createHostingClientFactory({
       store: state.store,
       registry: factory.registry,
-      env: {},
     });
     await assert.rejects(unset.clientFromProfile("production"), {
-      code: "credential_missing",
+      code: "internal_error",
     });
   } finally {
     await rm(state.root, { recursive: true, force: true });
@@ -381,7 +397,7 @@ test("provider action inputs remain available internally but are redacted from o
           }),
         }),
       },
-      env: { KINSTA_API_KEY: "placeholder-not-a-secret" },
+      resolver: RESOLVER,
     });
     const client = await factory.clientFromProfile("production");
     const body = {
@@ -465,7 +481,7 @@ test("provider semantic errors redact action input secrets", async () => {
           },
         }),
       },
-      env: { KINSTA_API_KEY: "placeholder-not-a-secret" },
+      resolver: RESOLVER,
     });
     const client = await factory.clientFromProfile("production");
     await assert.rejects(

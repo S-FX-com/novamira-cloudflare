@@ -109,10 +109,8 @@ function fixture(options = {}) {
   };
   const fetcher = async (url, init) => {
     transfers.push({ url, init });
-    assert.equal(
-      init.redirect,
-      url === HOSTINGER_NOVAMIRA_SOURCE ? "manual" : "error",
-    );
+    // workerd rejects redirect: "error"; every transfer is "manual".
+    assert.equal(init.redirect, "manual");
     assert.equal(init.headers.Authorization, undefined);
     if (url === HOSTINGER_NOVAMIRA_SOURCE && options.redirect)
       return new Response(null, {

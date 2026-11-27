@@ -85,6 +85,12 @@ export interface HttpDiagnostic {
   readonly durationMs?: number;
   readonly retryInMs?: number;
   readonly code?: ErrorCode;
+  /**
+   * `Name: message` of the deepest error behind a failure, with query strings
+   * scrubbed and the text capped. Without it a platform fault (a `TypeError`
+   * from `fetch` itself, say) is indistinguishable from "could not be reached".
+   */
+  readonly cause?: string;
 }
 
 export interface HttpClientOptions {
@@ -171,7 +177,16 @@ export interface HttpClient {
   ): Promise<HttpResponse<T>>;
 }
 
+/** The most a caller may configure. */
 export const HTTP_RESPONSE_CEILING_BYTES = 25 * 1024 * 1024;
+
+/**
+ * What a response may carry unless a caller says otherwise. A body is read whole
+ * (and redacted, and parsed) inside a 128 MB isolate that also serves the
+ * dashboard, so the default is well under the maximum: provider payloads are
+ * paginated and logs are line-limited.
+ */
+export const DEFAULT_RESPONSE_CEILING_BYTES = 8 * 1024 * 1024;
 
 export const DEFAULT_RETRY_POLICY: RetryPolicy = {
   maxAttempts: 3,
@@ -358,7 +373,7 @@ class ProviderHttpClient implements HttpClient {
     );
     this.retry = mergeRetryPolicy(DEFAULT_RETRY_POLICY, options.retry);
     this.responseCeilingBytes =
-      options.responseCeilingBytes ?? HTTP_RESPONSE_CEILING_BYTES;
+      options.responseCeilingBytes ?? DEFAULT_RESPONSE_CEILING_BYTES;
     if (
       !Number.isSafeInteger(this.responseCeilingBytes) ||
       this.responseCeilingBytes < 1 ||
@@ -369,7 +384,7 @@ class ProviderHttpClient implements HttpClient {
         "HTTP response limit must be between 1 byte and 25 MiB.",
       );
     this.onDiagnostic = options.onDiagnostic;
-    this.fetchImplementation = options.fetch ?? fetch;
+    this.fetchImplementation = freeFunctionFetch(options.fetch);
     this.sleep = options.sleep ?? defaultSleep;
     this.random = options.random ?? Math.random;
   }
@@ -443,6 +458,7 @@ class ProviderHttpClient implements HttpClient {
               path: url.pathname,
               attempt,
               code: failure.code,
+              ...rootCauseField(failure),
             },
             secrets,
           );
@@ -458,6 +474,7 @@ class ProviderHttpClient implements HttpClient {
               path: url.pathname,
               attempt,
               code: failure.code,
+              ...rootCauseField(failure),
             },
             secrets,
           );
@@ -472,6 +489,7 @@ class ProviderHttpClient implements HttpClient {
             attempt,
             retryInMs: waitMs,
             code: failure.code,
+            ...rootCauseField(failure),
           },
           secrets,
         );
@@ -555,8 +573,10 @@ class ProviderHttpClient implements HttpClient {
         );
 
         let response: Response;
+        // A local, so the call below has no receiver at all.
+        const send = this.fetchImplementation;
         try {
-          response = await this.fetchImplementation(hop.url, {
+          response = await send(hop.url, {
             method: hop.method,
             headers: { ...hop.headers },
             ...(hop.body.payload === undefined
@@ -863,6 +883,53 @@ class ProviderHttpClient implements HttpClient {
   }
 }
 
+const CAUSE_DEPTH_LIMIT = 8;
+
+/**
+ * Messages of platform and programming faults that are safe to show: they name a
+ * runtime restriction, never a URL, header or credential. Any other message
+ * (a network error may embed the request URL or a header value) is withheld.
+ */
+const PLATFORM_FAULT_MESSAGE: readonly RegExp[] = [
+  /^Illegal invocation(?:$|[^a-z])/,
+  /^Invalid redirect value(?:$|[^a-z])/,
+  /(?:^|[^a-z])not implemented(?:$|[^a-z])/i,
+  /(?:^|[^a-z])is not a function$/,
+];
+
+/**
+ * The diagnostic field naming the real error at the bottom of a failure's
+ * `cause` chain, or nothing when there is no cause (an HTTP status failure).
+ *
+ * It carries the error's class name, its short `code` (`ECONNREFUSED`,
+ * `UND_ERR_SOCKET`, ...) and, only for a recognised platform fault, a capped
+ * message. That is what tells `TypeError: Illegal invocation` (a bug) from
+ * "could not be reached" (a network), without a diagnostic ever repeating text
+ * that may carry a secret.
+ */
+function rootCauseField(failure: CliError): { readonly cause?: string } {
+  let current: unknown = failure.cause;
+  if (current === undefined) return {};
+  for (
+    let depth = 0;
+    depth < CAUSE_DEPTH_LIMIT &&
+    typeof current === "object" &&
+    current !== null &&
+    (current as { cause?: unknown }).cause !== undefined;
+    depth += 1
+  )
+    current = (current as { cause?: unknown }).cause;
+  if (!(current instanceof Error)) return { cause: "Error" };
+  const parts: string[] = [current.name === "" ? "Error" : current.name];
+  const code = (current as { code?: unknown }).code;
+  if (typeof code === "string" && /^[A-Z][A-Z0-9_]{2,40}$/.test(code))
+    parts.push(code);
+  const message = current.message.replaceAll(/\s+/g, " ").trim();
+  if (PLATFORM_FAULT_MESSAGE.some((pattern) => pattern.test(message)))
+    parts.push(message.slice(0, 120));
+  return { cause: parts.join(": ") };
+}
+
 function statusErrorCode(status: number): ErrorCode {
   switch (status) {
     case 401:
@@ -1070,6 +1137,24 @@ function strictHttpUrl(value: string | URL): URL {
 
 async function cancelBody(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => undefined);
+}
+
+/**
+ * The fetch every request goes through, bound to nothing.
+ *
+ * workerd throws `TypeError: Illegal invocation` when the global `fetch` is
+ * called with any receiver but `undefined`, and a call written
+ * `this.fetchImplementation(...)` would give it the client as its receiver. So
+ * the call goes through a local, and the implementation, whether it
+ * is the injected one (a caller may well pass the global `fetch`) or the global
+ * itself, is only ever reached through a closure that calls it as a plain
+ * function. The global is looked up at call time, which also lets a test
+ * replace it.
+ */
+export function freeFunctionFetch(injected?: typeof fetch): typeof fetch {
+  return injected === undefined
+    ? (input, init) => fetch(input, init)
+    : (input, init) => injected(input, init);
 }
 
 async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {

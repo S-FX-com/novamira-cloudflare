@@ -13,9 +13,11 @@ import {
   certificateFailure,
   NO_TOOLKIT_STATUSES,
   notAnApiAnswer,
+  panelUnreachable,
   parseToolkitInstallations,
   runWpCli,
   TOOLKIT_INSTALLATIONS,
+  transportUnreachable,
   type ToolkitInstallation,
   uapiEnvelopeData,
 } from "./cpanel-uapi.js";
@@ -141,11 +143,8 @@ async function whmGuarded<T>(
   try {
     return await run();
   } catch (error) {
-    if (certificateFailure(error))
-      throw new CliError(
-        "network_error",
-        "The WHM address has no valid certificate for its name. Use the server's hostname with a valid certificate, or ask your host which address to use.",
-      );
+    if (certificateFailure(error) || transportUnreachable(error))
+      throw panelUnreachable("WHM", error);
     if (error instanceof CliError) {
       // The shared HTTP client records the response status in `details.status`.
       const status = error.details?.status;

@@ -48,6 +48,7 @@ import {
   dynamicAuth,
   jsonBody,
 } from "../http-client.js";
+import { type TokenScope, tokenScopeFor } from "../token-cache.js";
 import {
   type ActionResult,
   type HostingEnvironment,
@@ -60,6 +61,9 @@ import {
 } from "../types.js";
 
 const PROVIDER: ProviderKind = "kinsta";
+
+/** A company id never changes for a key; it is remembered this long at most. */
+const COMPANY_ID_TTL_MS = 60 * 60 * 1000;
 
 /**
  * The ordered capability list of `KinstaClient.capabilities`, verbatim. Every
@@ -152,8 +156,10 @@ class KinstaClient implements ProviderClient {
   readonly #http: HttpClient;
   readonly #credentialSource: string;
   readonly #companyId: string | undefined;
+  readonly #tokens: TokenScope;
 
   constructor(context: ProviderClientContext) {
+    this.#tokens = tokenScopeFor(context);
     this.#http = context.createHttpClient({
       // The only place the secret is revealed: building `Authorization`. The
       // token is handed to the client as a literal secret so it is scrubbed
@@ -602,17 +608,24 @@ class KinstaClient implements ProviderClient {
   async #resolveCompanyId(requested?: string): Promise<string> {
     if (requested !== undefined && requested !== "") return requested;
     if (this.#companyId !== undefined) return this.#companyId;
-    const validation = await this.validate();
-    // Deviation: Go guards on a nil pointer that its own `Validate` can never
-    // produce. HQ treats an absent or empty `company` as the same failure,
-    // because sending `?company=` would silently query the wrong scope.
-    if (validation.companyId === null || validation.companyId === "") {
-      throw new CliError(
-        "provider_error",
-        "Kinsta validation did not return a company id; set the profile's company id and try again.",
-      );
-    }
-    return validation.companyId;
+    // Looked up once per credential and remembered (per isolate, keyed by the
+    // API key), not re-validated on every company-scoped call.
+    return this.#tokens.getOrLoad("company-id", async () => {
+      const validation = await this.validate();
+      // Deviation: Go guards on a nil pointer that its own `Validate` can never
+      // produce. HQ treats an absent or empty `company` as the same failure,
+      // because sending `?company=` would silently query the wrong scope.
+      if (validation.companyId === null || validation.companyId === "") {
+        throw new CliError(
+          "provider_error",
+          "Kinsta validation did not return a company id; set the profile's company id and try again.",
+        );
+      }
+      return {
+        value: validation.companyId,
+        expiresAt: Date.now() + COMPANY_ID_TTL_MS,
+      };
+    });
   }
 
   /** `bodyWithCompany`: default the `company` key of a create-site payload. */
