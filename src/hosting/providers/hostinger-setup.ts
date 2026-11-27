@@ -569,8 +569,12 @@ async function runHostingerSetup(
   let failure: { readonly error: unknown } | undefined;
   let activationAttempted = false;
   try {
-    if (archive) await put("novamira.zip", archive);
+    // The helper goes up FIRST: once its plugin file is whole, WordPress lists
+    // it and the provider's own uninstall removes the whole directory, ZIP
+    // included. A directory holding only the ZIP could not be removed by any
+    // call HQ may make, so that state is never the one a failure leaves.
     await put(`${slug}.php`, helper);
+    if (archive) await put("novamira.zip", archive);
     const uploaded = items(await files(remoteDirectory));
     if (
       !uploaded.some(

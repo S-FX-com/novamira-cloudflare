@@ -167,11 +167,12 @@ test("an error at the first upload request is unknown (the file may exist); the 
   assert.equal(account.dirOf(), undefined);
 });
 
-test("an error after the upload was created is placed:true and the helper is removed and read gone", async () => {
+test("an error once the helper is whole is placed:true and the helper (with the ZIP) is removed and read gone", async () => {
+  let patches = 0;
   const account = fakeHostinger({
-    existing: { version: "1.12.4", status: "inactive" },
     on: (step) => {
-      if (step === "tus-patch") throw networkError();
+      // The helper goes up first; the ZIP upload then fails.
+      if (step === "tus-patch" && ++patches === 2) throw networkError();
     },
   });
   const error = await rejection(run(account));
@@ -179,6 +180,32 @@ test("an error after the upload was created is placed:true and the helper is rem
   assert.equal(temporaryOf(error)["hostinger-helper"], "removed_verified");
   assert.equal(account.dirOf(), undefined, "nothing of the run is left");
   assert.equal(account.requestsTo("/uninstall").length, 1);
+});
+
+test("the helper is uploaded before the ZIP, so no failure leaves a ZIP-only directory", async () => {
+  const account = fakeHostinger();
+  await run(account);
+  const names = account.transfers
+    .filter((transfer) => transfer.method === "POST")
+    .map((transfer) => new URL(transfer.url).pathname.split("/").at(-1));
+  assert.deepEqual(names, [`${slugFor()}.php`, "novamira.zip"]);
+});
+
+test("an error while the helper itself is still being written leaves a file no plugin list shows: unverified, with the path to check", async () => {
+  const account = fakeHostinger({
+    on: (step) => {
+      if (step === "tus-patch") throw networkError();
+    },
+  });
+  const error = await rejection(run(account));
+  assert.equal(placementOf(error), true);
+  assert.equal(temporaryOf(error)["hostinger-helper"], "unverified");
+  assert.ok(account.dirOf(), "an empty helper file is still there");
+  assert.match(
+    error.details.warnings.join(" "),
+    /not yet in Hostinger's plugin list/,
+  );
+  assert.equal(account.requestsTo("/uninstall").length, 0);
 });
 
 test("a 401 AFTER placement stays unknown-or-placed and never becomes a clean refusal", async () => {

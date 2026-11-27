@@ -111,7 +111,11 @@ export function fakeHostinger(options = {}) {
         // can lag behind an upload when `options.unlisted` is set.
         if (!options.unlisted)
           for (const [name, files] of state.dirs)
-            if (files.has(`${name}.php`) && !state.plugins.has(name))
+            if (
+              // Only a whole plugin file (a header to read) is a plugin.
+              (files.get(`${name}.php`) ?? 0) > 0 &&
+              !state.plugins.has(name)
+            )
               rows.push({ name, version: "0.0.0", status: "inactive" });
         return rows;
       }
