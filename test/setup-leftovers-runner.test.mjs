@@ -153,6 +153,35 @@ const why = (world, id) =>
 /* A rejected credential                                                       */
 /* -------------------------------------------------------------------------- */
 
+test("an intent the job store refuses leaves no phantom obligation: the obligation was recorded, the provider was never asked", async () => {
+  const account = fakeHostinger();
+  const base = around(hostingerClient(account));
+  let world;
+  let interrupted = false;
+  const provider = {
+    ...base,
+    client: () => {
+      // Another instance declares the running job orphaned just before the
+      // runner's first mutating request: its intent is then refused.
+      if (!interrupted) {
+        interrupted = true;
+        world.instance("instance-B").runtime.jobs.interruptOrphans();
+      }
+      return base.client();
+    },
+  };
+  world = await jobsWorld({ provider, fetch: site().fetch });
+  const id = await runSetup(world);
+  assert.equal(job(world, id).status, "needs_verification");
+  assert.equal(account.transfers.filter((t) => t.method).length, 0);
+  assert.equal(account.requestsTo("/activate").length, 0);
+  assert.equal(
+    world.runtime.ledger.count(),
+    0,
+    "nothing was sent, so nothing is owed",
+  );
+});
+
 test("a bad API key before anything was placed is a plain failure that clears the obligation", async () => {
   const account = fakeHostinger({
     on: (step) => {

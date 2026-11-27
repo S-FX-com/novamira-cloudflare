@@ -119,6 +119,7 @@ export async function runSetupJob(
     let provider: ProviderKind | undefined;
     let placed: Placed[] = [];
     let unresolved: () => readonly string[] = () => [];
+    let requestSent: () => boolean = () => false;
 
     /** Clear every obligation whose artefact the adapter has accounted for. */
     const settleEvidence = (report: TemporaryReport | undefined): void => {
@@ -197,6 +198,10 @@ export async function runSetupJob(
       });
       provider = clients.raw.provider;
       unresolved = () => clients.guarded?.unresolvedSteps() ?? [];
+      requestSent = () =>
+        (clients.guarded?.dispatchedSteps() ?? []).some(
+          (entry) => entry.step === "setup-novamira",
+        );
       signal.throwIfAborted();
       const result = await provisionNovamira(
         {
@@ -227,7 +232,14 @@ export async function runSetupJob(
     } catch (error) {
       const cause = abortError(signal, error);
       if (cause instanceof DispatchRefusedError) {
-        // `recordIntent` already settled the job; nothing was sent.
+        // `recordIntent` already settled the job; nothing was sent. The
+        // obligations were recorded before that refusal, for artefacts that were
+        // never placed: ending them here keeps a phantom operator task out of
+        // the ledger. (Only when the setup request itself never went out.)
+        if (!requestSent()) {
+          for (const entry of placed) ledger.clear(entry.id);
+          placed = [];
+        }
         jobs.appendEvent(job.id, "warn", cause.message);
         return;
       }
