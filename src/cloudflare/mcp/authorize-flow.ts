@@ -276,7 +276,7 @@ export async function handleAuthorizeGet(
       type: "consent_shown",
       clientId: authRequest.clientId,
     });
-    return htmlResponse(
+    const page = htmlResponse(
       200,
       renderConsentPage({
         clientId: details.clientId,
@@ -289,6 +289,14 @@ export async function handleAuthorizeGet(
       }),
       consent.headers,
     );
+    // The dashboard's `Referrer-Policy: no-referrer` would make a browser send
+    // `Origin: null` on this page's same-origin form post (Fetch: a navigation
+    // under `no-referrer` serialises its Origin as null), which the Origin
+    // checks then refuse. `same-origin` keeps the real Origin for the post and
+    // still sends no Referer to Microsoft or the client. The page repeats it as
+    // a <meta> so a layer that re-applies the standard headers cannot undo it.
+    page.headers.set("Referrer-Policy", "same-origin");
+    return page;
   } catch (error) {
     return failureResponse(error, deps, "request");
   }

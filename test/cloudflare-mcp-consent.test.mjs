@@ -150,6 +150,10 @@ test("the consent page is a hardened, escaped, script-free page", async (t) => {
   assert.equal(consent.headers.get("x-frame-options"), "DENY");
   assert.equal(consent.headers.get("cache-control"), "no-store");
   assert.equal(consent.headers.get("x-content-type-options"), "nosniff");
+  // A navigation form post under `no-referrer` carries `Origin: null`; the page
+  // must not inherit that policy (header and meta, so neither can be undone alone).
+  assert.equal(consent.headers.get("referrer-policy"), "same-origin");
+  assert.match(consentHtml, /<meta name="referrer" content="same-origin">/u);
   // Client-supplied text is escaped and stripped of bidi controls.
   assert.doesNotMatch(consentHtml, /<img/u);
   assert.match(

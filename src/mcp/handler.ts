@@ -76,7 +76,7 @@ import type {
   McpHandlerPort,
   McpRequestContext,
 } from "../cloudflare/workspace-port.js";
-import { asCliError } from "../errors.js";
+import { asCliError, CliError } from "../errors.js";
 import {
   HEADER_METHOD,
   HEADER_NAME,
@@ -108,6 +108,7 @@ import {
   MCP_INSTRUCTIONS,
 } from "./guidance.js";
 import { BASELINE_SCOPE, normalizeHqScopes, type HqScope } from "./scopes.js";
+import type { RateLimiter } from "./rate-limit.js";
 import {
   listTools,
   toolError,
@@ -129,7 +130,7 @@ export const MCP_SERVER_NAME = "novamira-hq";
 export const MCP_SERVER_TITLE = "Novamira HQ";
 
 export type McpToolCallOutcome =
-  "ok" | "tool_error" | "denied_scope" | "denied_grant";
+  "ok" | "tool_error" | "denied_scope" | "denied_grant" | "rate_limited";
 
 /** Secret-free observability events. No arguments, no results, no tokens. */
 export type McpHandlerEvent =
@@ -172,6 +173,13 @@ export interface McpHandlerDependencies extends McpToolDependencies {
    */
   readonly runAs?: <T>(actor: Actor, run: () => Promise<T>) => Promise<T>;
   readonly onEvent?: (event: McpHandlerEvent) => void;
+  /**
+   * Per-grant limit on tool calls (`createRateLimiter` with the rules of
+   * `DEFAULT_TOOL_LIMITS`: `tool_read` for read-only tools, `tool_write` for
+   * everything else, keyed by grant id). A call over the limit is answered as a
+   * retryable `rate_limited` tool error. Without one, calls are unlimited.
+   */
+  readonly toolRateLimiter?: RateLimiter;
   /** Request body cap in bytes. */
   readonly maxBodyBytes?: number;
 }
@@ -679,7 +687,29 @@ export function createMcpHandler(
       emit({ ...base, outcome: "denied_grant" });
       return invalidToken();
     }
-    // 3. Strict argument validation, then the tool.
+    // 3. The per-grant call budget.
+    const budget = dependencies.toolRateLimiter?.check(
+      tool.annotations.readOnlyHint ? "tool_read" : "tool_write",
+      actor.grantId ?? "",
+    );
+    if (budget !== undefined && !budget.allowed) {
+      emit({ ...base, outcome: "rate_limited" });
+      return success(
+        era,
+        request.id,
+        {
+          ...toolError(
+            new CliError(
+              "rate_limited",
+              `Too many tool calls. Wait ${String(budget.retryAfterSeconds)} seconds before calling again.`,
+              { retryable: true },
+            ),
+          ),
+        },
+        serverInfo,
+      );
+    }
+    // 4. Strict argument validation, then the tool.
     try {
       const args = validateArguments(tool.inputSchema, argumentsValue);
       const toolContext = { actor, signal: context.signal };

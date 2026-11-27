@@ -26,6 +26,12 @@
  *   server acts on is taken from the form except the handle and which boxes
  *   were ticked.
  *
+ * The page overrides the dashboard's `Referrer-Policy: no-referrer` with
+ * `same-origin` (header and `<meta name="referrer">`): under `no-referrer` a
+ * browser serialises the `Origin` of a navigation form post as `null`, and the
+ * Origin checks on `POST /authorize` would refuse every real consent. Not
+ * verifiable without a browser; listed as a post-deploy acceptance check.
+ *
  * No `form-action` directive is set on purpose: after the post the browser is
  * redirected to Microsoft and then to the client's redirect URI, and Chrome
  * applies `form-action` to the redirects that follow a submission.
@@ -107,6 +113,7 @@ export function renderConsentPage(view: ConsentView): string {
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <meta name="robots" content="noindex">
+    <meta name="referrer" content="same-origin">
     <title>Authorize ${name} - Novamira HQ</title>
   </head>
   <body>
