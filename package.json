@@ -24,11 +24,11 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/copy-static.mjs && node scripts/legal-notices.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/legal-notices.mjs && node scripts/copy-static.mjs",
     "legal:check": "node scripts/legal-notices.mjs --check",
     "test": "bun run build && node --test test/*.test.mjs",
     "coverage": "bun run build && node --test --experimental-test-coverage --test-coverage-exclude=test/** --test-coverage-exclude=scripts/** --test-coverage-lines=93 --test-coverage-branches=85 --test-coverage-functions=92 test/*.test.mjs",
-    "lint": "eslint .",
+    "lint": "eslint . --ignore-pattern public/",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "headers": "node scripts/add-spdx-headers.mjs",
