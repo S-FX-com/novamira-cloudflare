@@ -14,17 +14,11 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
-import { UnixFileSecurity } from "../dist/config/file-security.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
 import { storedCredential } from "../dist/config/schema.js";
 import { createCredentialResolver } from "../dist/credentials/resolve.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
+import { coreFixture } from "./cloudflare-core-support.mjs";
 import { CliError } from "../dist/errors.js";
 import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import { createHttpClient } from "../dist/hosting/http-client.js";
@@ -176,14 +170,10 @@ test("wpengine validates credentials against /accounts", async () => {
 // without echoing the variable name, and nothing is requested.
 test("wpengine reads no credential from the environment", async () => {
   await withServer([{ body: '{"count":0,"results":[]}' }], async (server) => {
-    const root = await mkdtemp(join(tmpdir(), "novamira-hq-wpengine-"));
     process.env.WPE_API_PASSWORD = API_PASSWORD;
     process.env.WPENGINE_PASSWORD = API_PASSWORD;
+    const { config: store, sql } = await coreFixture();
     try {
-      const paths = platformPaths({ NOVAMIRA_HQ_HOME: root }, "linux", root);
-      const security = new UnixFileSecurity();
-      const locks = new ProfileLockManager(paths.stateDir, security);
-      const store = new ConfigStore(paths.configFile, locks, security);
       await assert.rejects(
         store.upsertHostingProfile("production", {
           provider: "wpengine",
@@ -221,7 +211,7 @@ test("wpengine reads no credential from the environment", async () => {
     } finally {
       delete process.env.WPE_API_PASSWORD;
       delete process.env.WPENGINE_PASSWORD;
-      await rm(root, { recursive: true, force: true });
+      sql.close();
     }
   });
 });

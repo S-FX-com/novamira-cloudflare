@@ -28,7 +28,7 @@ import {
   isCredentialId,
   withCredentialTransaction,
   withLockedCredentialTransaction,
-} from "../dist/credentials/store.js";
+} from "../dist/credentials/neutral.js";
 import {
   bytesOf,
   clock,

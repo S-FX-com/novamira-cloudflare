@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Static guarantees of the core stores: they never import node:fs (or anything
-// else workerd cannot run), and the extraction left every old import path
-// working with the very same values.
+// else workerd cannot run).
 
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -133,64 +132,4 @@ test("nothing the stores import, transitively, reaches a forbidden built-in", ()
 test("the ports module is type-only: it exports no runtime value", async () => {
   const ports = await import("../dist/storage/ports.js");
   assert.deepEqual(Object.keys(ports), []);
-});
-
-test("the extraction left every old import path working with the very same values", async () => {
-  const neutral = await import("../dist/credentials/neutral.js");
-  const store = await import("../dist/credentials/store.js");
-  for (const name of [
-    "SecretValue",
-    "SECRET_PLACEHOLDER",
-    "BackendCredentialStore",
-    "credentialId",
-    "isCredentialId",
-    "beginCredentialTransaction",
-    "withCredentialTransaction",
-    "withLockedCredentialTransaction",
-    "serializeCredentialRecord",
-    "CREDENTIAL_RECORD_VERSION",
-    "DEFAULT_CREDENTIAL_FIELD",
-  ]) {
-    assert.ok(neutral[name] !== undefined, `neutral exports ${name}`);
-    assert.equal(store[name], neutral[name], `store re-exports ${name}`);
-  }
-  assert.equal(typeof store.createCredentialStore, "function");
-  assert.equal(typeof store.FileCredentialBackend, "function");
-
-  const keys = await import("../dist/storage/lock-keys.js");
-  const profiles = await import("../dist/config/profiles.js");
-  const lock = await import("../dist/config/lock.js");
-  for (const name of [
-    "hostingProfileLockKey",
-    "pushLockKey",
-    "HOSTING_PROFILE_LOCK_PREFIX",
-    "PUSH_LOCK_PREFIX",
-  ])
-    assert.equal(profiles[name], keys[name], `profiles re-exports ${name}`);
-  assert.equal(lock.CONFIG_LOCK_KEY, keys.CONFIG_LOCK_KEY);
-  assert.equal(typeof profiles.ConfigStore, "function");
-  assert.equal(typeof lock.ProfileLockManager, "function");
-
-  const entry = await import("../dist/history/entry.js");
-  const history = await import("../dist/history/index.js");
-  for (const name of [
-    "HISTORY_LIMIT",
-    "needsAttention",
-    "attentionEntries",
-    "historyText",
-  ])
-    assert.equal(history[name], entry[name], `history re-exports ${name}`);
-  assert.equal(typeof history.HistoryStore, "function");
-});
-
-test("the widened credential diagnostic keeps the desktop file backend's shape", async () => {
-  const { FileCredentialBackend } =
-    await import("../dist/credentials/store.js");
-  const diagnostic = new FileCredentialBackend("/nowhere", {}).diagnostic();
-  assert.deepEqual(Object.keys(diagnostic).sort(), [
-    "backend",
-    "osBackedEncryption",
-    "warning",
-  ]);
-  assert.equal(diagnostic.backend, "file");
 });

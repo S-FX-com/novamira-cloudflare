@@ -2,21 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { CliError } from "../dist/errors.js";
-import { UnixFileSecurity } from "../dist/config/file-security.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
+import { coreFixture } from "./cloudflare-core-support.mjs";
 import {
   PROVIDER_KINDS,
   defaultApiBaseUrl,
   storedCredential,
 } from "../dist/config/schema.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import {
   ACTION_REQUEST_KINDS,
   ACTION_REQUEST_KINDS_ARE_EXHAUSTIVE,
@@ -114,13 +108,9 @@ const RESOLVER = {
 };
 
 async function isolatedStore() {
-  const root = await mkdtemp(join(tmpdir(), "novamira-hq-hosting-"));
-  const paths = platformPaths({ NOVAMIRA_HQ_HOME: root }, "linux", root);
-  const security = new UnixFileSecurity();
-  const locks = new ProfileLockManager(paths.stateDir, security);
-  const store = new ConfigStore(paths.configFile, locks, security);
-  await store.upsertHostingProfile("production", PROFILE);
-  return { root, store };
+  const { config, sql } = await coreFixture();
+  await config.upsertHostingProfile("production", PROFILE);
+  return { sql, store: config };
 }
 
 /**
@@ -267,7 +257,7 @@ test("ClientFromProfile refuses a provider with no registered client", async () 
       },
     );
   } finally {
-    await rm(state.root, { recursive: true, force: true });
+    state.sql.close();
   }
 });
 
@@ -348,7 +338,7 @@ test("a registered provider receives a provider-neutral, secret-safe context", a
       code: "internal_error",
     });
   } finally {
-    await rm(state.root, { recursive: true, force: true });
+    state.sql.close();
   }
 });
 
@@ -445,7 +435,7 @@ test("provider action inputs remain available internally but are redacted from o
       },
     );
   } finally {
-    await rm(state.root, { recursive: true, force: true });
+    state.sql.close();
   }
 });
 
@@ -501,7 +491,7 @@ test("provider semantic errors redact action input secrets", async () => {
       },
     );
   } finally {
-    await rm(state.root, { recursive: true, force: true });
+    state.sql.close();
   }
 });
 

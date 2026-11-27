@@ -12,13 +12,13 @@ import test from "node:test";
 import { SqlHistoryJournal } from "../dist/cloudflare/do/stores/history.js";
 import { CliError } from "../dist/errors.js";
 import {
+  HISTORY_LIMIT,
   attentionEntries,
   historyText,
   isEvictable,
   needsAttention,
   parseEntry,
 } from "../dist/history/entry.js";
-import { HISTORY_LIMIT } from "../dist/history/index.js";
 import { historyClient } from "../dist/history/client.js";
 import { ACTION_REQUEST_KINDS } from "../dist/hosting/client.js";
 import { runHostingWorkflow } from "../dist/operation-context.js";

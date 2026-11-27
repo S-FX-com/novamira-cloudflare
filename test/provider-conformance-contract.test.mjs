@@ -24,17 +24,11 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 
-import { UnixFileSecurity } from "../dist/config/file-security.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
 import { PROVIDER_KINDS, storedCredential } from "../dist/config/schema.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
+import { coreFixture } from "./cloudflare-core-support.mjs";
 import { CliError } from "../dist/errors.js";
 import {
   ACTION_REQUEST_KINDS,
@@ -305,15 +299,8 @@ function replacer(_key, value) {
  * store, with the network replaced.
  */
 async function withClient(provider, body, seen = []) {
-  const root = await mkdtemp(join(tmpdir(), "novamira-hq-conformance-"));
+  const { config: store, sql } = await coreFixture();
   try {
-    const paths = platformPaths({ NOVAMIRA_HQ_HOME: root });
-    const security = new UnixFileSecurity();
-    const store = new ConfigStore(
-      paths.configFile,
-      new ProfileLockManager(paths.stateDir, security),
-      security,
-    );
     await store.upsertHostingProfile(provider, {
       provider,
       credential: storedCredential(STORED_ID),
@@ -355,7 +342,7 @@ async function withClient(provider, body, seen = []) {
 
     await body(await factory.clientFromProfile(provider));
   } finally {
-    await rm(root, { recursive: true, force: true });
+    sql.close();
   }
 }
 

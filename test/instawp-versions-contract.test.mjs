@@ -9,7 +9,7 @@ import {
   executeBackupRestore,
   prepareBackupRestore,
 } from "../dist/hosting/backup-restore.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import { renderBackupCreate } from "../dist/web/views/backup-create.js";
 import { renderHtml } from "../dist/web/html.js";
 import { backupChoices } from "../dist/web/services/restore.js";

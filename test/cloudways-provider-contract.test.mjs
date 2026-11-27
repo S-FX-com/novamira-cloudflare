@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
 
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import { storedCredential } from "../dist/config/schema.js";
 import { createHttpClient } from "../dist/hosting/http-client.js";
 import { createCloudwaysClient } from "../dist/hosting/providers/cloudways.js";

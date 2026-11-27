@@ -20,7 +20,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import { redact } from "../dist/output/redact.js";
 import {
   wpCliOutputObservable,

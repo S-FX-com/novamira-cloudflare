@@ -23,7 +23,7 @@ import {
   createCredentialResolver,
   resolveCredential,
 } from "../dist/credentials/resolve.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import {
   providerEndpointPolicy,
   validateProviderApiBaseUrl,

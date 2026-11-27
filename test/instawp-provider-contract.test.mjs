@@ -16,7 +16,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import { storedCredential } from "../dist/config/schema.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import {
   ACTION_REQUEST_KINDS,
   READ_REQUEST_KINDS,

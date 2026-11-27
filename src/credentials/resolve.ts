@@ -12,18 +12,11 @@ export {
 } from "./neutral.js";
 
 /**
- * Largest accepted secret. Provider API keys and machine tokens are a few
- * kilobytes at most; anything larger is a mis-pointed path or a paste accident.
- */
-export const MAX_SECRET_BYTES = 64 * 1024;
-
-/**
  * Hosted credential policy (DESIGN section 5): **a credential reference is
  * `stored` and nothing else.** `env:` and `file:` references are refused here as
  * well as in the schema, so a reference that somehow reached the resolver still
  * cannot name a Worker secret or a file. This module reads no environment, no
- * file and no process state, and imports neither `node:fs` nor the file-backed
- * credential store.
+ * file and no process state, and imports no Node built-in.
  */
 export interface CredentialResolverOptions {
   /** Where `stored` references are looked up. */
@@ -67,43 +60,6 @@ async function resolveStoredCredential(
     );
   }
   return store.require(id);
-}
-
-/**
- * Reads a secret from a stream. Kept for embedders that feed a secret in
- * through a pipe; the hosted service never calls it.
- */
-export async function readSecretFromStdin(
-  stream: AsyncIterable<Uint8Array | string>,
-): Promise<SecretValue> {
-  const chunks: Uint8Array[] = [];
-  const encoder = new TextEncoder();
-  let size = 0;
-  for await (const chunk of stream) {
-    const bytes = typeof chunk === "string" ? encoder.encode(chunk) : chunk;
-    size += bytes.byteLength;
-    if (size > MAX_SECRET_BYTES) {
-      throw new CliError(
-        "usage_error",
-        `The secret read from standard input is larger than ${String(MAX_SECRET_BYTES)} bytes.`,
-      );
-    }
-    chunks.push(bytes);
-  }
-  const joined = new Uint8Array(size);
-  let offset = 0;
-  for (const bytes of chunks) {
-    joined.set(bytes, offset);
-    offset += bytes.byteLength;
-  }
-  const value = new TextDecoder().decode(joined).replace(/[\r\n]+$/, "");
-  if (value === "") {
-    throw new CliError(
-      "usage_error",
-      "No secret was provided on standard input.",
-    );
-  }
-  return new SecretValue(value, "stdin", "stdin");
 }
 
 function unsupportedCredentialRef(type: unknown): never {

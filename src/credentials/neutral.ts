@@ -30,7 +30,12 @@ export const SECRET_PLACEHOLDER = "[REDACTED]";
 
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
-export type SecretSource = "env" | "file" | "stored" | "stdin";
+/**
+ * Where a secret came from. There is one place: the credential store. (The
+ * desktop build also read environment variables, files and standard input; the
+ * hosted service reads none of them.)
+ */
+export type SecretSource = "stored";
 
 /**
  * An opaque carrier for a provider secret. `toString`, template interpolation,
@@ -39,7 +44,7 @@ export type SecretSource = "env" | "file" | "stored" | "stdin";
  */
 export class SecretValue {
   readonly source: SecretSource;
-  /** Non-secret description of where the value came from, e.g. `env:KINSTA_API_KEY`. */
+  /** Non-secret description of where the value came from, e.g. `stored:<id>`. */
   readonly description: string;
   readonly length: number;
   #value: string;
