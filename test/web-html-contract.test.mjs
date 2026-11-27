@@ -15,28 +15,22 @@
  * site (which is exactly what this `.mjs` file is), and that what the browser
  * receives is what the constructors promised.
  *
- * Fully offline and socket-free. Pages are rendered through `server.dispatch`,
+ * Fully offline and socket-free. Pages are rendered through `app.dispatch`,
  * which takes a plain request object and returns a plain response; SSE frames
- * are produced with a `ServerResponse`-shaped stub. Each case that needs a
- * config file isolates itself under `NOVAMIRA_HQ_HOME` in a temporary directory.
+ * are read from the Web `Response` `streamSse` returns. Each case that needs
+ * stores builds them over an in-memory `node:sqlite` database.
  *
  * The numbering in the section banners is the spec's numbered rule list, so a
  * rule and its test can be found from either side.
  */
 
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { defaultFileSecurity } from "../dist/config/file-security.js";
-import { atomicWriteFile } from "../dist/config/atomic-write.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
+import { actorKey } from "../dist/cloudflare/actor.js";
 import { CliError } from "../dist/errors.js";
 import * as ds from "../dist/web/datastar.js";
 import {
@@ -63,6 +57,7 @@ import {
   attr,
   classAttr,
   escapeHtml,
+  externalHref,
   flagAttr,
   hrefAttr,
   html,
@@ -83,8 +78,8 @@ import {
   ALL_PROFILES_SENTINEL,
 } from "../dist/web/signals.js";
 import { streamSse } from "../dist/web/sse.js";
-import { createDashboardServer } from "../dist/web/server.js";
 import {
+  renderIdentity,
   renderMain,
   renderNav,
   renderToast,
@@ -98,6 +93,7 @@ import {
   renderSitesResult,
   renderSitesStatus,
 } from "../dist/web/views/sites.js";
+import { actor, fixture, request } from "./web-app-support.mjs";
 
 const TOKEN = "c".repeat(64);
 
@@ -105,74 +101,27 @@ const TOKEN = "c".repeat(64);
 /* Fixtures                                                                   */
 /* -------------------------------------------------------------------------- */
 
-const CONFIG = {
-  version: 1,
-  hostingProfiles: {
-    dev: {
-      provider: "kinsta",
-      credential: { type: "env", name: "KINSTA_API_KEY" },
-      companyId: "company-1",
-    },
-  },
-  pushes: {},
-};
-
-const temporaryRoots = [];
-const openServers = [];
+const openFixtures = [];
 
 after(async () => {
-  for (const server of openServers) await server.close();
-  for (const root of temporaryRoots)
-    await rm(root, { recursive: true, force: true });
+  for (const opened of openFixtures) await opened.cleanup();
 });
 
 /**
- * A dashboard server whose token is fixed, driven only through `dispatch`. It
- * never binds a socket; `after` closes it anyway, so a future case that does
- * bind cannot leave a listener behind.
+ * A dashboard whose token is fixed and whose signed-in user has already accepted
+ * the first-run warning, driven only through `dispatch`. It never touches the
+ * network; `after` closes the database.
  */
 async function dashboard() {
-  const home = await mkdtemp(join(tmpdir(), "novamira-hq-html-"));
-  temporaryRoots.push(home);
-  const environment = { NOVAMIRA_HQ_HOME: home };
-  const paths = platformPaths(environment, process.platform, home);
-  const security = defaultFileSecurity();
-  await atomicWriteFile(paths.configFile, JSON.stringify(CONFIG), security);
-  const store = new ConfigStore(
-    paths.configFile,
-    new ProfileLockManager(paths.stateDir, security),
-    security,
-  );
-  const server = createDashboardServer({
-    version: "0.1.0-test",
-    paths,
-    store,
-    hosting: {},
-    history: { list: async () => [] },
-    credentials: async () => {
-      throw new Error("the conventions test must not build a credential store");
-    },
-    environment,
-    fetch: async () => {
-      throw new Error("the conventions test must not make a request");
-    },
-    now: () => 1_700_000_000_000,
-    randomToken: () => TOKEN,
-  });
-  openServers.push(server);
-  return server;
+  const opened = await fixture({ token: TOKEN });
+  opened.runtime.acknowledgements.record(actorKey(actor()));
+  openFixtures.push(opened);
+  return opened.app;
 }
 
 /** Render one routed path and return its markup. */
-async function page(server, path) {
-  const target = new URL(path, "http://127.0.0.1:8787");
-  const response = await server.dispatch({
-    method: "GET",
-    path: decodeURIComponent(target.pathname),
-    query: target.searchParams,
-    headers: { host: "127.0.0.1:8787" },
-    body: async () => "",
-  });
+async function page(app, path) {
+  const response = await app.dispatch(request(path));
   assert.equal(response.kind, "html", path);
   assert.equal(response.status, 200, path);
   return response.body.markup;
@@ -273,10 +222,9 @@ async function webSources() {
 /**
  * The minimum `RouteContext` `createRouteTable` needs.
  *
- * 6b turned the second positional `token` argument into a field on the context
- * and added the service record; a test that only wants the *table* still has to
- * supply both, which is the point — a handler cannot be constructed without the
- * things it needs.
+ * A test that only wants the *table* still has to supply the context a handler
+ * would close over, which is the point — a handler cannot be constructed
+ * without the things it needs.
  */
 function routeContext(overrides = {}) {
   return {
@@ -285,8 +233,12 @@ function routeContext(overrides = {}) {
       pushes: [],
       version: "0.0.0-test",
     }),
+    version: "0.0.0-test",
     token: TOKEN,
+    actor: actor(),
+    signal: new AbortController().signal,
     now: () => 1_700_000_000_000,
+    history: { list: async () => [] },
     providers: {
       upsert: async () => ({ name: "x" }),
       remove: async () => ({ name: "x" }),
@@ -304,6 +256,7 @@ function routeContext(overrides = {}) {
         expiresAt: null,
         groups: [],
       }),
+      snapshot: () => undefined,
       warm: () => undefined,
       invalidate: () => undefined,
       envResolver:
@@ -315,7 +268,11 @@ function routeContext(overrides = {}) {
       upsert: async () => "x",
       remove: async () => "x",
     },
-    environment: {},
+    setupJobs: { snapshot: () => undefined, latestForTarget: () => undefined },
+    acknowledgements: {
+      forUser: () => ({ accepted: async () => true, accept: async () => {} }),
+    },
+    sourceUrl: "https://source.example/novamira-hq",
     ...overrides,
   };
 }
@@ -1075,37 +1032,9 @@ test("29: every routed page carries main, nav and toast", async () => {
   }
 });
 
-/** Drive `streamSse` with a `ServerResponse`-shaped stub; Go's `sseBody`. */
+/** Drive `streamSse` and read the whole event stream; Go's `sseBody`. */
 async function sseBody(handler) {
-  const message = new EventEmitter();
-  let written = "";
-  let ended = false;
-  // `streamSse` registers the SDK's disconnect listener on the response, so the
-  // stub has to be an emitter with a `writableEnded` — see the regression test
-  // in `web-server-contract.test.mjs`.
-  const events = new EventEmitter();
-  const response = {
-    statusCode: 0,
-    on: (event, listener) => (events.on(event, listener), response),
-    once: (event, listener) => (events.once(event, listener), response),
-    get writableEnded() {
-      return ended;
-    },
-    setHeader: () => undefined,
-    getHeader: () => undefined,
-    writeHead: () => response,
-    flushHeaders: () => undefined,
-    write: (chunk) => {
-      written += chunk;
-      return true;
-    },
-    end: () => {
-      ended = true;
-      events.emit("close");
-    },
-  };
-  await streamSse(message, response, handler);
-  return written;
+  return streamSse(handler).text();
 }
 
 /** Go's `ssePatchBlock`, verbatim in behaviour. */
@@ -1225,11 +1154,19 @@ test("33: the root signal object carries exactly the declared keys, and no siteF
   assert.ok(!("newMenuOpen" in signals.sites));
 });
 
-test("34: signals.token is the server's token", async () => {
+test("34: signals.token is the request's CSRF token, and it appears exactly twice: the root signals and the sign-out form", async () => {
   const server = await dashboard();
-  const signals = rootSignals(await page(server, "/hosting-accounts"));
+  const markup = await page(server, "/hosting-accounts");
+  const signals = rootSignals(markup);
   assert.equal(signals.token, server.token);
   assert.equal(signals.token, TOKEN);
+  // Once in the root `data-signals`, once in the sign-out form's hidden `csrf`
+  // field, and nowhere else: not a header, a URL, a script or a second form.
+  assert.equal(markup.split(TOKEN).length - 1, 2);
+  assert.ok(
+    markup.includes(`<input type="hidden" name="csrf" value="${TOKEN}">`),
+  );
+  assert.equal(markup.split('name="csrf"').length - 1, 1);
 });
 
 test("35: ?new=host opens the provider form; ?new=site opens nothing", async () => {
@@ -1589,4 +1526,94 @@ test("no secret-shaped value can reach the markup, a URL or an SSE frame", async
     !frame.includes(TOKEN),
     "the mutation token never travels on the wire",
   );
+});
+
+/* -------------------------------------------------------------------------- */
+/* G. The hosted build's own rules                                            */
+/* -------------------------------------------------------------------------- */
+
+test("44: no rendered text and no view source names the loopback server, its token or this computer", async () => {
+  const words = [
+    /loopback/i,
+    /127\.0\.0\.1/,
+    /\bdesktop\b/i,
+    /this computer/i,
+    /per-process/i,
+    /keychain/i,
+    /localhost/i,
+  ];
+  const body = await corpus();
+  for (const word of words)
+    assert.doesNotMatch(body, word, `rendered: ${String(word)}`);
+  const { files } = await webSources();
+  for (const file of files) {
+    if (!/[\\/](views|handlers)[\\/]/.test(file.path)) continue;
+    for (const word of words)
+      assert.doesNotMatch(file.code, word, `${file.path}: ${String(word)}`);
+  }
+});
+
+test("45: externalHref admits plain https URLs only and cannot be broken out of", () => {
+  assert.equal(
+    renderAttr(externalHref("https://source.example/novamira-hq")),
+    ' href="https://source.example/novamira-hq"',
+  );
+  // The fragment is dropped, the rest is the platform's normalization.
+  assert.equal(
+    renderAttr(externalHref("https://source.example/a#readme")),
+    ' href="https://source.example/a"',
+  );
+  for (const bad of [
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "http://source.example/",
+    "//source.example/",
+    "/relative",
+    "https://user:password@source.example/",
+    "https://source.example/a b",
+    "https://source.example/\u0000",
+    "",
+    "ftp://source.example/",
+  ])
+    assert.throws(() => externalHref(bad), isInternalError, bad);
+  // A quote or an angle bracket in the path is percent-encoded by URL parsing,
+  // and the attribute escaper handles whatever is left, so no attribute closes.
+  const rendered = renderAttr(
+    externalHref('https://source.example/"><script>x'),
+  );
+  assert.ok(rendered.startsWith(' href="https://source.example/'));
+  assert.equal(rendered.split('"').length, 3, rendered);
+  assert.ok(!rendered.includes("<"), rendered);
+  // The error never carries the value.
+  assert.throws(
+    () => externalHref("javascript:SECRET-VALUE"),
+    (error) => {
+      assert.ok(!String(error.message).includes("SECRET-VALUE"));
+      assert.ok(!JSON.stringify(error.details ?? {}).includes("SECRET-VALUE"));
+      return true;
+    },
+  );
+});
+
+test("46: the sign-out form is a plain POST with an escaped label and a hidden csrf field, and says nothing about roles", () => {
+  const markup = renderHtml(
+    renderIdentity({ label: '<img src=x onerror="alert(1)">', csrf: TOKEN }),
+  );
+  assert.ok(
+    markup.includes(
+      `<form class="sidebar-signout" method="post" action="/auth/logout"><input type="hidden" name="csrf" value="${TOKEN}">`,
+    ),
+    markup,
+  );
+  assert.ok(markup.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
+  assert.ok(!markup.includes("<img"));
+  assert.ok(markup.includes(">Sign out</button>"));
+  assert.ok(!/role|admin|owner|operator/i.test(markup.replace('role="', "")));
+  // A value that would close the attribute stays inside it.
+  const hostile = renderHtml(
+    renderIdentity({ label: "x", csrf: '"><script>alert(1)</script>' }),
+  );
+  assert.ok(!hostile.includes("<script"));
+  // No script, no `data-on`: it works with the page's signals in any state.
+  assert.ok(!markup.includes("data-on"));
 });
