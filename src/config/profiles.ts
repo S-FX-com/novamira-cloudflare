@@ -6,9 +6,20 @@ import { lstat, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import { CliError } from "../errors.js";
+import {
+  CONFIG_LOCK_KEY,
+  HOSTING_PROFILE_LOCK_PREFIX,
+  PUSH_LOCK_PREFIX,
+  hostingProfileLockKey,
+  pushLockKey,
+} from "../storage/lock-keys.js";
+import type {
+  ConfigRepository,
+  HostingProfileEntry,
+  LockManager,
+} from "../storage/ports.js";
 import { atomicWriteFile } from "./atomic-write.js";
 import type { VerifiedFileSecurity } from "./file-security.js";
-import { CONFIG_LOCK_KEY, type ProfileLockManager } from "./lock.js";
 import {
   emptyConfigDocument,
   emptyNameMap,
@@ -23,27 +34,16 @@ import {
   type HostingProfile,
 } from "./schema.js";
 
-/**
- * Lock key prefixes. The whole-document key is `CONFIG_LOCK_KEY`, so profile
- * and push keys are namespaced: a hosting profile that happened to be
- * named `config` must not collide with the document lock (one
- * `ProfileLockManager` refuses to hold the same key twice).
- */
-export const HOSTING_PROFILE_LOCK_PREFIX = "hosting-profile:";
-export const PUSH_LOCK_PREFIX = "push:";
-
-export function hostingProfileLockKey(name: string): string {
-  return `${HOSTING_PROFILE_LOCK_PREFIX}${name}`;
-}
-
-export function pushLockKey(name: string): string {
-  return `${PUSH_LOCK_PREFIX}${name}`;
-}
-
-export interface HostingProfileEntry {
-  readonly name: string;
-  readonly profile: HostingProfile;
-}
+// The lock key vocabulary and the entry type moved to `src/storage/` so the
+// Workspace Durable Object's repository shares them. Re-exported so every
+// existing import path keeps working.
+export {
+  HOSTING_PROFILE_LOCK_PREFIX,
+  PUSH_LOCK_PREFIX,
+  hostingProfileLockKey,
+  pushLockKey,
+};
+export type { HostingProfileEntry };
 
 /** Lock keys held by the current async call chain, for re-entrancy detection. */
 const heldLockKeys = new AsyncLocalStorage<ReadonlySet<string>>();
@@ -116,13 +116,13 @@ function pushNotFound(name: string, pushes: readonly string[]): CliError {
  * Nothing written here is secret: a `stored` credential keeps only an opaque
  * id, and the secret itself lives in the credential store.
  */
-export class ConfigStore {
+export class ConfigStore implements ConfigRepository {
   /** In-process wait queue, one chain per lock key. */
   private readonly queue = new Map<string, Promise<void>>();
 
   constructor(
     public readonly configFile: string,
-    private readonly locks: ProfileLockManager,
+    private readonly locks: LockManager,
     private readonly security: VerifiedFileSecurity,
   ) {}
 
