@@ -147,6 +147,12 @@ export interface NovamiraSetupDependencies {
   readonly report?: ProgressReporter;
   /** Dashboard lifecycle cancellation; CLI callers leave it absent. */
   readonly signal?: AbortSignal;
+  /**
+   * The job's id. A provider-API setup names every temporary artefact it places
+   * by it (the Hostinger helper, the cPanel installer), so an interrupted run
+   * can be cleaned up by this id alone.
+   */
+  readonly runId?: string;
 }
 
 export type CompatibilityStatus = "supported" | "skipped";

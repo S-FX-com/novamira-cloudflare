@@ -7,6 +7,7 @@ import {
   currentPushHistoryContext,
 } from "../operation-context.js";
 import type { ProviderClient } from "../hosting/client.js";
+import { placementOf } from "../hosting/setup-run.js";
 import type { ActionResult, OperationStatus } from "../hosting/types.js";
 import { hasVerifiedCompletion } from "../hosting/verified-action.js";
 import { asRecord } from "../json.js";
@@ -46,6 +47,10 @@ export function historyClient(
   channel: () => HistoryChannel,
 ): ProviderClient {
   const listPushTargets = client.listPushTargets?.bind(client);
+  // Setup housekeeping (removing a run's own temporary files, a read-only look
+  // at Novamira) is not a user action: it is forwarded and never journalled.
+  const cleanupSetupLeftovers = client.cleanupSetupLeftovers?.bind(client);
+  const inspectNovamira = client.inspectNovamira?.bind(client);
   return {
     provider: client.provider,
     validate: () => client.validate(),
@@ -53,6 +58,8 @@ export function historyClient(
     getSite: (id) => client.getSite(id),
     listEnvironments: (id) => client.listEnvironments(id),
     ...(listPushTargets === undefined ? {} : { listPushTargets }),
+    ...(cleanupSetupLeftovers === undefined ? {} : { cleanupSetupLeftovers }),
+    ...(inspectNovamira === undefined ? {} : { inspectNovamira }),
     read: (request) => client.read(request),
     ...(client.wpCliResultsObservable === undefined
       ? {}
@@ -115,13 +122,19 @@ export function historyClient(
         result = await client.action(request);
       } catch (error) {
         const code = asCliError(error).code;
-        const rejected = [
-          "usage_error",
-          "provider_unsupported",
-          "credential_missing",
-          "credential_invalid",
-          "confirmation_required",
-        ].includes(code);
+        // An adapter's own placement flag decides (a 401 after a helper was
+        // placed is NOT a clean rejection); the code list is the fallback.
+        const placed = placementOf(error);
+        const rejected =
+          placed === undefined
+            ? [
+                "usage_error",
+                "provider_unsupported",
+                "credential_missing",
+                "credential_invalid",
+                "confirmation_required",
+              ].includes(code)
+            : placed === false;
         await saveOutcome(() =>
           history.finish(id, rejected ? "failed" : "needs_verification", {
             errorCode: code,

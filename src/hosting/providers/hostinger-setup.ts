@@ -323,19 +323,25 @@ export async function inspectHostingerNovamira(
   const plugin = rows(await api(at.pluginsPath)).find(
     (entry) => entry.name === "novamira",
   );
+  const siteUrl =
+    typeof at.installation.url === "string"
+      ? { siteUrl: at.installation.url }
+      : {};
   if (plugin !== undefined) {
     const version =
       typeof plugin.version === "string" && isSemver(plugin.version)
         ? { version: plugin.version }
         : {};
-    if (plugin.status === "active") return { plugin: "active", ...version };
-    if (plugin.status === "inactive") return { plugin: "inactive", ...version };
-    return { plugin: "installed", ...version };
+    if (plugin.status === "active")
+      return { plugin: "active", ...version, ...siteUrl };
+    if (plugin.status === "inactive")
+      return { plugin: "inactive", ...version, ...siteUrl };
+    return { plugin: "installed", ...version, ...siteUrl };
   }
   const directory = items(await filesOf(api, at)("wp-content/plugins")).some(
     (entry) => entry.name === "novamira",
   );
-  return { plugin: directory ? "installed" : "absent" };
+  return { plugin: directory ? "installed" : "absent", ...siteUrl };
 }
 
 /* -------------------------------------------------------------------------- */

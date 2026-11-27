@@ -30,7 +30,16 @@
 import { createHash } from "node:crypto";
 
 import { CliError, type ErrorCode } from "../../errors.js";
-import type { ActionRequest, ProviderClient } from "../../hosting/client.js";
+import type {
+  ActionRequest,
+  ProviderClient,
+  SetupCleanupInput,
+} from "../../hosting/client.js";
+import {
+  isRunId,
+  isTemporaryKind,
+  placementOf,
+} from "../../hosting/setup-run.js";
 import type { ActionResult, OperationStatus } from "../../hosting/types.js";
 import { asRecord } from "../../json.js";
 import type { IntentResult, JobStore } from "../do/stores/jobs.js";
@@ -97,6 +106,97 @@ export function classifyAction(request: ActionRequest): ActionClass {
   return { mutating: true, step: request.kind };
 }
 
+/* -------------------------------------------------------------------------- */
+/* Cleanup of a run's own temporary artefacts                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What a cleanup call is. It removes something, so it is a mutation and gets
+ * the same treatment (an intent before it is sent, no blind repeat); but it is
+ * the ONE kind of removal HQ allows, so it is classified separately:
+ * `allowed: "temporary-artefact"` means the thing removed is HQ's own generated
+ * setup artefact (the Hostinger helper, the cPanel installer, a WHM session)
+ * named by a run id. A site, environment, backup, domain, DNS record or any
+ * customer data is not a cleanup kind and is refused here.
+ */
+export interface CleanupClass {
+  readonly mutating: true;
+  /** `cleanup:<kind>`. */
+  readonly step: string;
+  readonly allowed: "temporary-artefact";
+}
+
+/** `undefined` for anything that is not one of HQ's temporary setup artefacts. */
+export function classifyCleanup(kind: string): CleanupClass | undefined {
+  return isTemporaryKind(kind)
+    ? { mutating: true, step: `cleanup:${kind}`, allowed: "temporary-artefact" }
+    : undefined;
+}
+
+const NOT_CLEANABLE =
+  "Only the temporary files of this setup run can be removed this way.";
+
+function checkCleanup(
+  input: SetupCleanupInput,
+  runId: string | undefined,
+): CleanupClass {
+  const kind = classifyCleanup(input.kind);
+  if (
+    kind === undefined ||
+    !isRunId(input.runId) ||
+    (runId !== undefined && input.runId !== runId)
+  )
+    throw new CliError("provider_unsupported", NOT_CLEANABLE);
+  return kind;
+}
+
+/**
+ * The client the cleanup runner uses for ONE obligation. Every call of
+ * `cleanupSetupLeftovers` is classified (allowed kinds only, the run id of the
+ * obligation only), announces itself through `onAttempt` BEFORE the provider is
+ * asked (the audit trail), and is single-shot: a second call on the same
+ * wrapper is refused, so one attempt never repeats a removal. A rejection is
+ * rethrown unchanged; the obligation stays, and the next attempt starts with a
+ * read (the adapter's rule), never with a blind repeat.
+ */
+export function guardCleanupClient(
+  client: ProviderClient,
+  scope: { readonly runId: string; readonly kind: string },
+  onAttempt: (kind: CleanupClass) => void,
+): ProviderClient {
+  const cleanup = client.cleanupSetupLeftovers?.bind(client);
+  const inspect = client.inspectNovamira?.bind(client);
+  let used = false;
+  return {
+    provider: client.provider,
+    validate: () => client.validate(),
+    listSites: (options) => client.listSites(options),
+    getSite: (id) => client.getSite(id),
+    listEnvironments: (id) => client.listEnvironments(id),
+    read: (request) => client.read(request),
+    action: (request) => client.action(request),
+    operationStatus: (id) => client.operationStatus(id),
+    ...(inspect === undefined ? {} : { inspectNovamira: inspect }),
+    ...(cleanup === undefined
+      ? {}
+      : {
+          async cleanupSetupLeftovers(input: SetupCleanupInput) {
+            const kind = checkCleanup(input, scope.runId);
+            if (input.kind !== scope.kind)
+              throw new CliError("provider_unsupported", NOT_CLEANABLE);
+            if (used)
+              throw new CliError(
+                "conflict",
+                "This cleanup was already sent once; it is verified by a read next time, never sent twice.",
+              );
+            used = true;
+            onAttempt(kind);
+            await cleanup(input);
+          },
+        }),
+  };
+}
+
 /** A digest of what is about to be sent (never the abort signal). */
 export function requestDigest(request: ActionRequest): string {
   const { kind } = request;
@@ -151,10 +251,17 @@ export class DispatchRefusedError extends CliError {
  * missing credential, an unsupported WordPress). A step that ends with one of
  * these is *resolved*: nothing was applied, so the job is plainly `failed`.
  *
- * `credential_invalid` is deliberately absent. An HTTP 401 can arrive on any
- * request of a multi-request setup, including after a helper was placed, so it
- * stays an unknown outcome. `timeout`, `network_error` and `provider_error`
- * are absent for the same reason.
+ * This list is only the fallback for an adapter that does not say. The three
+ * provider-API setups stamp `details.placed` on every error at the exact point
+ * it is known (see `hosting/setup-run.ts`), and the flag wins: `placed: false`
+ * is a refusal before anything was sent whatever the code (a 401 on the first
+ * read is a plain "credential rejected"), and any other value keeps the step
+ * unresolved whatever the code.
+ *
+ * `credential_invalid` is deliberately absent from the fallback. An HTTP 401
+ * can arrive on any request of a multi-request setup, including after a helper
+ * was placed, so without a flag it stays an unknown outcome. `timeout`,
+ * `network_error` and `provider_error` are absent for the same reason.
  */
 export const REFUSED_BEFORE_SEND: ReadonlySet<ErrorCode> = new Set([
   "confirmation_required",
@@ -163,6 +270,19 @@ export const REFUSED_BEFORE_SEND: ReadonlySet<ErrorCode> = new Set([
   "credential_missing",
   "server_unsupported",
 ]);
+
+/**
+ * Whether `error` says nothing was sent that could change the site. An
+ * adapter's explicit placement flag decides; only an error with no flag falls
+ * back to the code list.
+ */
+export function refusedBeforeSend(error: unknown): error is CliError {
+  if (!(error instanceof CliError)) return false;
+  const placed = placementOf(error);
+  return placed === undefined
+    ? REFUSED_BEFORE_SEND.has(error.code)
+    : placed === false;
+}
 
 export interface DispatchedStep {
   readonly step: string;
@@ -206,6 +326,17 @@ export interface GuardHooks {
     request: ActionRequest,
     error: CliError,
   ) => Promise<void> | void;
+  /**
+   * The provider's request ended in an error that is NOT a refusal before
+   * sending: something may have been placed. The step stays unresolved. Runs
+   * before the error propagates; the setup runner reads the adapter's
+   * per-artefact evidence off the error here.
+   */
+  readonly onError?: (
+    step: string,
+    request: ActionRequest,
+    error: unknown,
+  ) => Promise<void> | void;
 }
 
 export type IntentStore = Pick<JobStore, "recordIntent" | "recordOperation">;
@@ -221,6 +352,8 @@ export function guardProviderClient(
   const stepOfOperation = new Map<string, string>();
   const dispatched: DispatchedStep[] = [];
   const listPushTargets = client.listPushTargets?.bind(client);
+  const cleanup = client.cleanupSetupLeftovers?.bind(client);
+  const inspect = client.inspectNovamira?.bind(client);
 
   return {
     provider: client.provider,
@@ -240,6 +373,43 @@ export function guardProviderClient(
       ? {}
       : {
           wpCliOutputObservable: () => client.wpCliOutputObservable?.() ?? true,
+        }),
+    // A read-only look at Novamira: not a mutation, no intent.
+    ...(inspect === undefined ? {} : { inspectNovamira: inspect }),
+    // Removing this run's own temporary artefact: a mutation of the allowed
+    // kind. It needs a job intent first, is refused for any other run id, and
+    // a removal that ends in an error stays unresolved (the job cannot be
+    // called settled while an artefact may remain).
+    ...(cleanup === undefined
+      ? {}
+      : {
+          async cleanupSetupLeftovers(input: SetupCleanupInput) {
+            const kind = checkCleanup(input, jobId);
+            const count = (used.get(kind.step) ?? 0) + 1;
+            used.set(kind.step, count);
+            const step =
+              count === 1 ? kind.step : `${kind.step}#${String(count)}`;
+            const intent = jobs.recordIntent(
+              jobId,
+              step,
+              createHash("sha256")
+                .update(
+                  canonicalJson({
+                    cleanup: input.kind,
+                    runId: input.runId,
+                    envId: input.envId,
+                  }),
+                )
+                .digest("hex"),
+            );
+            if (intent.state !== "proceed")
+              throw new DispatchRefusedError(intent);
+            unresolved.add(step);
+            dispatched.push({ step, operationId: null });
+            await cleanup(input);
+            // Resolved: the adapter read the artefact absent.
+            unresolved.delete(step);
+          },
         }),
     unresolvedSteps: () => [...unresolved],
     dispatchedSteps: () => dispatched.map((entry) => ({ ...entry })),
@@ -270,10 +440,10 @@ export function guardProviderClient(
       try {
         result = await client.action(request);
       } catch (error) {
-        if (error instanceof CliError && REFUSED_BEFORE_SEND.has(error.code)) {
+        if (refusedBeforeSend(error)) {
           unresolved.delete(step);
           await hooks.onRefused?.(step, request, error);
-        }
+        } else await hooks.onError?.(step, request, error);
         throw error;
       }
 

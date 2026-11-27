@@ -344,13 +344,15 @@ export async function inspectCpanelNovamira(
     site.documentRoot,
     signal,
   );
-  if (row === undefined) return { plugin: "absent" };
+  const siteUrl = site.siteUrl === "" ? {} : { siteUrl: site.siteUrl };
+  if (row === undefined) return { plugin: "absent", ...siteUrl };
   const version = row.version;
   return {
     plugin: "installed",
     ...(rest.length === 0 && typeof version === "string" && isSemver(version)
       ? { version }
       : {}),
+    ...siteUrl,
   };
 }
 

@@ -529,6 +529,12 @@ export type NovamiraPluginState =
 export interface NovamiraInspection {
   readonly plugin: NovamiraPluginState;
   readonly version?: string;
+  /**
+   * The environment's public site address as the provider reports it, so the
+   * caller can read the site's public readiness document without a second
+   * provider lookup.
+   */
+  readonly siteUrl?: string;
 }
 
 /**
