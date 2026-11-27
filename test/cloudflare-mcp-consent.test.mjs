@@ -501,6 +501,78 @@ test("the upstream transaction is bound to the browser, single-use and tamper-ev
   }
 });
 
+test("the upstream callback binds the ID token to this transaction's nonce and to the sealed cookie's state", async (t) => {
+  // An ID token without the nonce (or with another one) is not accepted.
+  const noNonce = await createHarness(t);
+  noNonce.mock.state.omitNonce = true;
+  const refused = await authorize(noNonce, createBrowser(noNonce), {});
+  assert.equal(refused.callback.status, 400);
+  assert.equal(refused.callback.headers.get("location"), null);
+  assert.match(await refused.callback.text(), /could not be verified/u);
+  assert.equal(
+    noNonce.rpcCalls.filter((call) => call.method === "registerGrant").length,
+    0,
+  );
+
+  // A sealed cookie from another transaction (its state differs) is refused even
+  // though it is authentic and the library's own cookie matches.
+  const harness = await createHarness(t);
+  const start = async () => {
+    const browser = createBrowser(harness);
+    const pair = await pkce();
+    const page = await browser.get(authorizeUrl({ challenge: pair.challenge }));
+    const posted = await browser.post(`${ORIGIN}/authorize`, {
+      handle: consentHandle(await page.text()),
+      decision: "approve",
+      scope: "hq:read",
+    });
+    return { browser, location: posted.headers.get("location") };
+  };
+  const first = await start();
+  const second = await start();
+  const jar = new Map(first.browser.cookies);
+  jar.set("__Host-hq_mcp_up", second.browser.cookies.get("__Host-hq_mcp_up"));
+  first.browser.cookies = jar;
+  const swapped = await first.browser.get(
+    harness.mock.authorize(first.location),
+  );
+  assert.equal(swapped.status, 400);
+  assert.equal(swapped.headers.get("location"), null);
+  assert.ok(
+    harness.events.some(
+      (event) =>
+        event.type === "upstream_denied" && event.reason === "state_mismatch",
+    ),
+  );
+});
+
+test("the sealed upstream cookie expires after ten minutes even if the library's record did not", async (t) => {
+  const start = Date.UTC(2026, 10, 27, 12, 0, 0);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const harness = await createHarness(t);
+  harness.kv.ignoreExpiry = true;
+  const browser = createBrowser(harness);
+  const pair = await pkce();
+  const page = await browser.get(authorizeUrl({ challenge: pair.challenge }));
+  const posted = await browser.post(`${ORIGIN}/authorize`, {
+    handle: consentHandle(await page.text()),
+    decision: "approve",
+    scope: "hq:read",
+  });
+  t.mock.timers.tick(11 * 60 * 1000);
+  const callback = await browser.get(
+    harness.mock.authorize(posted.headers.get("location")),
+  );
+  assert.equal(callback.status, 400);
+  assert.equal(callback.headers.get("location"), null);
+  assert.ok(
+    harness.events.some(
+      (event) =>
+        event.type === "upstream_denied" && event.reason === "login_expired",
+    ),
+  );
+});
+
 test("Entra cancelling the sign-in sends the client access_denied, without Entra's text", async (t) => {
   const harness = await createHarness(t);
   const browser = createBrowser(harness);

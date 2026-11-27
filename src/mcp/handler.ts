@@ -41,10 +41,12 @@
  * <needed>", resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`.
  * The challenge always names the baseline `hq:read` next to the missing scope,
  * so a client that re-authorizes for exactly the challenged set keeps read
- * access. After the scope check, the grant must still be live in the Durable
- * Object's grant index (the admin kill switch is a strongly consistent
- * cut-off for every tool, not KV-propagation bound): otherwise `401`
- * `invalid_token`.
+ * access. The grant must also still be live in the Durable Object's grant
+ * index (the admin kill switch is a strongly consistent cut-off for every
+ * request, not KV-propagation bound): otherwise `401` `invalid_token`. For
+ * `tools/call` that check runs right after the scope check; every other request
+ * (`initialize`, `tools/list`, `prompts/*`, `server/discover`, `ping`) runs it
+ * before it is answered.
  *
  * **Verified against the published specification (2026-11-27):** the
  * 2026-07-28 Streamable HTTP, versioning, discover, base-protocol (`_meta`,
@@ -852,6 +854,14 @@ export function createMcpHandler(
             : validateLegacy(jsonRpc, request.headers);
         if (refusal !== undefined) {
           return refusal;
+        }
+        // Every request of a dead grant is refused, not only tool calls:
+        // `tools/call` runs the same check itself, after its scope check.
+        if (
+          jsonRpc.method !== "tools/call" &&
+          !(await dependencies.grants.isGrantActive(context.actor))
+        ) {
+          return invalidToken();
         }
         return dispatch(era, jsonRpc, context);
       }

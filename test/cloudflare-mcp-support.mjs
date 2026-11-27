@@ -75,11 +75,17 @@ export function loadMcp() {
 export class MemoryKv {
   entries = new Map();
   writes = 0;
+  /** Keep expired entries: lets a test prove a check that the KV TTL would otherwise mask. */
+  ignoreExpiry = false;
 
   async get(key, options) {
     const entry = this.entries.get(key);
     if (entry === undefined) return null;
-    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now() / 1000) {
+    if (
+      !this.ignoreExpiry &&
+      entry.expiresAt !== undefined &&
+      entry.expiresAt <= Date.now() / 1000
+    ) {
       this.entries.delete(key);
       return null;
     }

@@ -111,6 +111,41 @@ test("a grant registration that fails (Durable Object unreachable) is 503 and th
   assert.equal(indexRows(harness).length, 1);
 });
 
+test("a grant is dated from the consent: a principal cut off after consent finds it dead even if re-enabled before the exchange", async (t) => {
+  freeze(t);
+  const harness = await createHarness(t);
+  const flow = await authorize(harness, createBrowser(harness), {});
+  t.mock.timers.tick(1000);
+  const key = harness.actorKeyFor();
+  await harness.workspace.killPrincipal({ principalKey: key, by: "system" });
+  t.mock.timers.tick(1000);
+  await harness.workspace.enablePrincipal({ principalKey: key, by: "system" });
+  t.mock.timers.tick(1000);
+  const token = await exchangeCode(harness, {
+    code: flow.code,
+    verifier: flow.pkce.verifier,
+  });
+  assert.equal(
+    token.status,
+    200,
+    "the principal is enabled, so the exchange itself is accepted",
+  );
+  const registered = harness.rpcCalls.find(
+    (call) => call.method === "registerGrant",
+  ).input;
+  assert.equal(
+    registered.createdAt,
+    START,
+    "dated from the consent, not from the exchange",
+  );
+  const call = await mcpCall(harness, token.json.access_token, "tools/list");
+  assert.equal(
+    call.status,
+    401,
+    "a grant consented before the cut-off is dead on arrival",
+  );
+});
+
 test("the per-principal grant cap refuses the exchange", async (t) => {
   freeze(t);
   const harness = await createHarness(t);
@@ -226,6 +261,31 @@ test("a code expires after ten minutes; the resource and the scope cannot be ret
 });
 
 /* -------------------------------- refresh ------------------------------- */
+
+test("an access token never carries Entra's refresh token, after the exchange or after a refresh", async (t) => {
+  const { harness, tokens } = await signedIn(t);
+  const helpers = harness.oauthHelpers();
+  const inspect = async (accessToken) => {
+    const summary = await helpers.unwrapToken(accessToken);
+    assert.ok(summary, "the access token is readable by the library");
+    return summary.grant.props;
+  };
+  const first = await inspect(tokens.access_token);
+  assert.deepEqual(Object.keys(first).sort(), [
+    "authorizedAt",
+    "grantId",
+    "name",
+    "oid",
+    "tid",
+    "upn",
+    "v",
+  ]);
+  assert.doesNotMatch(JSON.stringify(first), /refresh|SENTINEL/iu);
+  const refreshed = await refreshToken(harness, tokens.refresh_token);
+  const second = await inspect(refreshed.json.access_token);
+  assert.deepEqual(Object.keys(second).sort(), Object.keys(first).sort());
+  assert.equal(second.grantId, first.grantId);
+});
 
 test("an Entra invalid_grant on refresh revokes the grant, its tokens and its index row", async (t) => {
   for (const codes of [[50173], [50076], [50057]]) {
@@ -416,6 +476,15 @@ test("a refresh for a different person, or an unverifiable ID token, never refre
     const refreshed = await refreshToken(harness, tokens.refresh_token);
     assert.equal(refreshed.status, 503, label);
     assert.equal((await grantsInLibrary(harness)).length, 1, label);
+    if (label === "no id_token") {
+      assert.ok(
+        harness.events.some(
+          (event) =>
+            event.type === "refresh_unavailable" &&
+            event.cause === "no_id_token",
+        ),
+      );
+    }
     assert.equal(indexRows(harness).length, 1, label);
   }
   // A deployment problem (the acct claim vanished from tokens) is not a revocation.
@@ -558,6 +627,8 @@ test("killPrincipalGrants: killPrincipal first, then the library, then removeGra
     by: "system",
   });
   assert.equal((await refreshToken(harness, tokens.refresh_token)).status, 400);
+  // A consent given after the cut-off works (the clock is frozen: let it move).
+  t.mock.timers.tick(1000);
   const fresh = await signInAndExchange(harness, {});
   assert.equal(
     (await mcpCall(harness, fresh.tokens.access_token, "tools/list")).status,

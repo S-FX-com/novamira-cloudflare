@@ -164,6 +164,22 @@ test("an oversized body is 413, declared or streamed", async () => {
     }),
   );
   assert.equal(declared.status, 413);
+  const lying = await send(
+    handler,
+    new Request(`${ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": "999999",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    }),
+  );
+  assert.equal(
+    lying.status,
+    413,
+    "a declared length over the cap is refused before reading",
+  );
   const stream = new ReadableStream({
     start(controller) {
       const chunk = new TextEncoder().encode("x".repeat(100));
@@ -701,6 +717,36 @@ test("a grant that is no longer live is 401 invalid_token, for any tool, with no
   assert.equal(answer.json.error, "invalid_token");
   assert.deepEqual(calls, [{ isGrantActive: "grant-0123456789" }]);
   assert.equal(events.at(-1).outcome, "denied_grant");
+});
+
+test("a dead grant is refused for every request, not only tool calls", async () => {
+  const { handler, calls } = makeHandler({ grantActive: false });
+  const requests = [
+    modernRequest("tools/list"),
+    modernRequest("prompts/list"),
+    modernRequest("prompts/get", { name: "novamira_hq_guide" }),
+    modernRequest("server/discover"),
+    modernRequest("ping"),
+    legacyRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25" },
+    }),
+    legacyRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  ];
+  for (const request of requests) {
+    const answer = await send(handler, request);
+    assert.equal(answer.status, 401);
+    assert.equal(answer.json.error, "invalid_token");
+  }
+  assert.equal(calls.length, requests.length);
+  // A notification needs no answer and reveals nothing, so it is not checked.
+  const notification = await send(
+    handler,
+    legacyRequest({ jsonrpc: "2.0", method: "notifications/initialized" }),
+  );
+  assert.equal(notification.status, 202);
 });
 
 test("a tool call without its scope is 403 insufficient_scope naming the baseline and the missing scope", async () => {
