@@ -59,26 +59,24 @@
  */
 
 import type { ProviderKind } from "../../config/schema.js";
-import type { ErrorCode } from "../../errors.js";
 import { cpanelFamily } from "../../hosting/types.js";
 import type { NovamiraSetupResult } from "../../provisioning/index.js";
 import * as ds from "../datastar.js";
-import {
-  getStream,
-  post,
-  seq,
-  set,
-  jsBoolean,
-  signal,
-  not,
-  or,
-} from "../expr.js";
+import { post, seq, set, jsBoolean, signal, not, or } from "../expr.js";
 import { classAttr, hrefAttr, html, idAttr, url, type Html } from "../html.js";
 import type {
-  SetupJobEvent,
   SetupJobFailure,
   SetupJobSnapshot,
 } from "../services/setup-jobs.js";
+import {
+  isActiveStatus,
+  renderEvents,
+  renderNeedsVerification,
+  STATUS_LEVELS,
+  STATUS_PILL,
+  streamInit,
+} from "./job-progress.js";
+import type { JobStatusName } from "../../cloudflare/ops-port.js";
 import { statusClass, type NoticeLevel } from "./types.js";
 
 /* -------------------------------------------------------------------------- */
@@ -102,6 +100,11 @@ export interface SetupView {
   readonly job: SetupJobSnapshot | null;
   /** The target profile's provider kind, when the config names it. */
   readonly provider?: ProviderKind;
+  /**
+   * Which re-arm of the progress stream this render belongs to. The stream URL
+   * carries it, so each re-armed stream is a different `data-init` value.
+   */
+  readonly streamRev?: number;
 }
 
 const EMPTY_SETUP: SetupView = Object.freeze({
@@ -167,13 +170,13 @@ export function renderSetupPage(view: SetupView = EMPTY_SETUP): Html {
  * progress list freeze.
  */
 export function renderSetupWork(view: SetupView): Html {
-  const streaming = view.job !== null && view.job.status === "running";
+  const streaming = view.job !== null && isActiveStatus(view.job.status);
   return html`<div${idAttr("setup-work")} class="setup-work"${
     streaming
-      ? ds.init(
-          getStream(url(`/_dashboard/setup/jobs/${view.jobId}/stream`), {
-            include: [],
-          }),
+      ? streamInit(
+          `/_dashboard/setup/jobs/${view.jobId}/stream`,
+          {},
+          view.streamRev ?? 0,
         )
       : false
   }>${renderSetupWorkBody(view)}</div>`;
@@ -191,10 +194,14 @@ export function renderSetupWorkBody(view: SetupView, now = Date.now()): Html {
   return html`<div class="setup-grid">${result === null ? false : renderSetupResult(result)}${renderTargetPanel(view, status)}${
     view.jobId === ""
       ? renderActionPanel(view)
-      : status === "done"
+      : status === "succeeded"
         ? html`<details class="setup-detail"><summary>Technical details</summary>${progress}</details>`
         : progress
-  }${job?.status === "error" ? renderSetupFailure(job.error) : false}</div>`;
+  }${job?.status === "failed" ? renderSetupFailure(job.error) : false}${
+    job?.status === "needs_verification"
+      ? renderSetupUnverified(view, job)
+      : false
+  }</div>`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -202,7 +209,7 @@ export function renderSetupWorkBody(view: SetupView, now = Date.now()): Html {
 /* -------------------------------------------------------------------------- */
 
 /** The job status a `ready` view has before anything has been started. */
-type SetupDisplayStatus = SetupJobSnapshot["status"] | "ready";
+type SetupDisplayStatus = JobStatusName | "ready";
 
 /**
  * Job status → notice level.
@@ -212,11 +219,9 @@ type SetupDisplayStatus = SetupJobSnapshot["status"] | "ready";
  * nobody had thought of styled itself silently. This lookup is total over a
  * four-member union, so a new status is a compile error here.
  */
-const STATUS_LEVELS: Readonly<Record<SetupDisplayStatus, NoticeLevel>> = {
+const DISPLAY_LEVELS: Readonly<Record<SetupDisplayStatus, NoticeLevel>> = {
   ready: "warn",
-  running: "warn",
-  done: "ok",
-  error: "danger",
+  ...STATUS_LEVELS,
 };
 
 function dlField(label: string, value: string): Html {
@@ -228,8 +233,8 @@ function renderTargetPanel(view: SetupView, status: SetupDisplayStatus): Html {
   const envDisplay = view.envName === "" ? view.envId : view.envName;
   return html`<section class="panel"><div class="panel-head"><div><h2>Target</h2><p>${target}</p></div><span${classAttr(
     "pill",
-    statusClass(STATUS_LEVELS[status]),
-  )}>${status}</span></div><dl class="details-list">${
+    statusClass(DISPLAY_LEVELS[status]),
+  )}>${status === "ready" ? "ready" : STATUS_PILL[status]}</span></div><dl class="details-list">${
     view.siteLabel === "" ? false : dlField("Site", view.siteLabel)
   }${dlField("Environment", envDisplay)}${dlField(
     "Hosting account",
@@ -295,49 +300,17 @@ function renderActionPanel(view: SetupView): Html {
 /* Progress                                                                   */
 /* -------------------------------------------------------------------------- */
 
-const EVENT_LEVELS: Readonly<Record<SetupJobEvent["level"], NoticeLevel>> = {
-  info: "neutral",
-  ok: "ok",
-  error: "danger",
-};
-
-/**
- * `HH:MM`, Go's `time.Kitchen`.
- *
- * `Intl` is a `node:` builtin, so the locale format costs no dependency. The
- * locale is pinned to `en-US` rather than taken from the host: the dashboard's
- * copy is English, and a mixed-locale page reads like a bug.
- */
-function eventTime(millis: number): string {
-  return new Date(millis).toLocaleTimeString("en-US", {
-    hour: "numeric",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-/** Go's `renderSetupEvents` (`views.go:1269-1293`). */
+/** Go's `renderSetupEvents` (`views.go:1269-1293`), over the durable job's events. */
 function renderSetupEvents(view: SetupView, now: number): Html {
   const events = view.job?.events ?? [];
+  const status = view.job?.status;
   const waiting =
-    view.job?.status === "running"
-      ? html`<div class="setup-wait"><span class="spinner" aria-hidden="true"></span><div><strong>Setup in progress</strong><p>Waiting for your hosting provider. A step can take 30 seconds or longer.</p><span role="timer">${Math.max(0, Math.floor((now - view.job.startedAt) / 1000))} seconds elapsed</span></div></div>`
+    view.job !== null && status !== undefined && isActiveStatus(status)
+      ? html`<div class="setup-wait"><span class="spinner" aria-hidden="true"></span><div><strong>${status === "queued" ? "Setup is queued" : "Setup in progress"}</strong><p>${status === "queued" ? "It starts within a few seconds; you can close this page and come back." : "Waiting for your hosting provider. A step can take 30 seconds or longer. You can close this page: the job keeps running."}</p><span role="timer">${Math.max(0, Math.floor((now - view.job.startedAt) / 1000))} seconds elapsed</span></div></div>`
       : false;
   return html`<section class="panel"><div class="panel-head"><div><h2>Progress</h2><p>${
     view.jobId
-  }</p></div></div>${waiting}<ol class="events">${
-    events.length === 0
-      ? html`<li><time></time><span class="event-level">info</span><span>Waiting for progress.</span></li>`
-      : [...events]
-          .reverse()
-          .map(
-            (event) =>
-              html`<li><time>${eventTime(event.at)}</time><span${classAttr(
-                "event-level",
-                statusClass(EVENT_LEVELS[event.level]),
-              )}>${event.level}</span><span>${event.message}</span></li>`,
-          )
-  }</ol></section>`;
+  }</p></div></div>${waiting}${renderEvents(events)}</section>`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -408,7 +381,7 @@ function detail(prefix: string, value: string | null): string {
  * provider message containing the word "timeout" is no longer reported as an
  * unreachable site.
  */
-const HUMANIZED: Partial<Record<ErrorCode, string>> = {
+const HUMANIZED: Readonly<Record<string, string>> = {
   network_error:
     "Couldn't reach the site. Check the URL and that the site is online.",
   timeout:
@@ -426,8 +399,31 @@ const HUMANIZED: Partial<Record<ErrorCode, string>> = {
 
 const HUMANIZED_DEFAULT = "Setup failed. See the technical details below.";
 
-export function humanizeSetupError(code: ErrorCode): string {
-  return HUMANIZED[code] ?? HUMANIZED_DEFAULT;
+export function humanizeSetupError(code: string): string {
+  return Object.hasOwn(HUMANIZED, code)
+    ? (HUMANIZED[code] ?? HUMANIZED_DEFAULT)
+    : HUMANIZED_DEFAULT;
+}
+
+/**
+ * Setup is `needs_verification` when a request may have reached the site and
+ * HQ cannot tell. Setup is safe to run again (it never overwrites an existing
+ * installation), so the page says what to look at and offers the record-keeping
+ * actions; a new setup can be started at any time.
+ */
+function renderSetupUnverified(view: SetupView, job: SetupJobSnapshot): Html {
+  return html`<section class="panel"><div class="panel-head"><h2>Setup not confirmed</h2></div>${renderNeedsVerification(
+    {
+      jobId: job.id,
+      kind: "setup",
+      summary:
+        job.error?.message ??
+        "Setup stopped before HQ could confirm what reached the site.",
+      check:
+        "Open WordPress → Plugins on this site and check whether Novamira is installed and active, and whether its AI Abilities settings are on. Starting setup again is safe: it never overwrites an existing installation.",
+      busy: "setup.submitting",
+    },
+  )}${view.jobId === "" ? false : html`<p class="field-help">Job ${view.jobId}</p>`}</section>`;
 }
 
 /**

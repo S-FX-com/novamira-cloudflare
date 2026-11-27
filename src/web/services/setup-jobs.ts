@@ -2,85 +2,62 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * The Novamira-setup job registry: ids, the bounded event log, the
- * running/latest-for-target lookups, and the runner that calls
- * `provisionNovamira`.
+ * The Novamira-setup service: a thin adapter between the dashboard handlers and
+ * the durable job engine.
  *
- * **What the Go did.** `*Server` carried `setupJobs map[string]*novamiraSetupJob`
- * behind `jobsMu`, and `startNovamiraSetupJob` (`server.go:1020-1057`) minted an
- * id, wrote a `running` record and launched a goroutine running
- * `setupNovamiraWithProgress` — a second, dashboard-local copy of the whole
- * provisioning sequence, which ended by creating a WordPress application
- * password and writing a `site_profiles` entry (`server.go:1254-1296`). The map
- * was unbounded in both dimensions: jobs were never evicted and an event log
- * grew for as long as the process lived.
+ * **What it used to be.** An in-process registry: a `Map` of at most 32 jobs, a
+ * bounded event log per job, a double-click guard, and a fire-and-forget promise
+ * that ran `provisionNovamira` for as long as the process lived. None of that
+ * survives a Durable Object that is evicted after a minute of idle, so none of
+ * it is here any more.
  *
- * **What HQ does instead, and what it deletes.** The sequence is not
- * reimplemented at all: this service calls `provisionNovamira` from
- * `src/provisioning/`, which has no command framework, no `Renderer` and no
- * `CommandIo` in its graph — and wires its
- * `report` channel to {@link SetupJobService}'s event log. That channel exists
- * for exactly this caller; `src/provisioning/setup.ts:147` says so. The two
- * deleted steps are simply absent: HQ creates no WordPress user, holds no site
- * token and writes no site profile, so the flow ends at the last `wp option
- * update` and the run's value is the `novamira auth login` handoff the result
- * already carries.
+ * **What it is now.** `startFor` inserts a queued job through
+ * {@link HostingOperations.startSetup} (idempotent per target: a second start
+ * returns the same job) and returns at once; the alarm runs it
+ * (`src/cloudflare/jobs/runners/setup.ts`). `getFor` / `latestFor` read the
+ * job's durable state; nothing here keeps a job in memory.
  *
- * **Three departures from Go, each with a reason.**
- *
- * 1. *The registry is bounded.* {@link MAX_JOBS} records, evicting the oldest
- *    **finished** job first and never a running one, and {@link MAX_EVENTS}
- *    events per job, keeping the most recent. An operator's dashboard session is
- *    not a transcript store, and an unbounded map on a process that lives for a
- *    working day is a slow leak nobody notices.
- * 2. *The hosting client is resolved before the job is minted.* Go started the
- *    goroutine first, so a typo in `?profile=` produced a job that failed
- *    instantly with a provider error in its log. Here it is an ordinary
- *    `profile_not_found` from {@link SetupJobService.start}, which the handler
- *    turns into a `danger` notice — no job record is created for a target that
- *    does not exist. Everything the provisioning service itself refuses (an
- *    unobservable WP-CLI provider, PHP below 8.0, a failing compatibility
- *    preflight) still lands as a job error, because those verdicts belong to
- *    `provisionNovamira` and must not be second-guessed here.
- * 3. *The stored error is `{ code, message }`, never the `CliError`.* In
- *    particular never its `details`: a failed compatibility preflight carries the
- *    entire install record there (`setup.ts:213-226`), `failureEnvelope`'s
- *    `redact()` runs on the JSON path only, and this value is rendered into a
- *    page.
+ * **The stored outcome is `{ code, message }`, never the `CliError`.** A failed
+ * compatibility preflight carries the whole install record in `details`, and
+ * this value is rendered into a page; the runner stores only the two fields and
+ * this adapter reads only those.
  *
  * **Nothing here renders.** A service may not import a view; `views/setup.ts`
- * takes a {@link SetupJobSnapshot} and turns it into markup. Snapshots are
- * copies, so a caller cannot mutate a live job by holding one.
+ * turns a {@link SetupJobSnapshot} into markup.
+ *
+ * ### Legacy members
+ *
+ * `snapshot`, `latestForTarget` and `shutdown` exist only because
+ * `src/web/routes.ts` and `src/web/server.ts` (not part of this slice) still
+ * call them. They hold no state and answer "nothing": the page loaders must move
+ * to `getFor` / `latestFor` (see the hand-off notes), after which the three go.
  */
 
-import { randomBytes } from "node:crypto";
-import { asCliError, CliError, type ErrorCode } from "../../errors.js";
-import type { HostingClientFactory } from "../../hosting/factory.js";
-import {
-  provisionNovamira,
-  type HttpFetch,
-  type NovamiraSetupResult,
-  type ProgressLevel,
-} from "../../provisioning/index.js";
+import { CliError } from "../../errors.js";
+import type { Actor } from "../../cloudflare/actor.js";
+import type { DashboardHostingOperations } from "../../cloudflare/jobs/operations.js";
+import type { JobDetail } from "../../cloudflare/jobs/operations.js";
+import type { JobEventView, JobStatusName } from "../../cloudflare/ops-port.js";
+import { JOB_LIMITS } from "../../cloudflare/do/stores/jobs.js";
+import { asRecord } from "../../json.js";
+import type { NovamiraSetupResult } from "../../provisioning/index.js";
 
-/** Go's three job states, unchanged. There is no `queued`: a job starts running. */
-export type SetupJobStatus = "running" | "done" | "error";
+/** The durable job statuses, unchanged: there is a real `queued` and `observing` now. */
+export type SetupJobStatus = JobStatusName;
 
-/**
- * `provisionNovamira`'s two progress levels plus the terminal `error` the runner
- * appends itself. `views/setup.ts` maps them onto notice levels.
- */
-export type SetupJobEventLevel = ProgressLevel | "error";
+/** `provisionNovamira`'s two progress levels plus the `warn` and `error` the runner appends. */
+export type SetupJobEventLevel = JobEventView["level"];
 
 export interface SetupJobEvent {
-  /** Unix milliseconds, from the injected clock. */
+  /** Unix milliseconds. */
   readonly at: number;
   readonly level: SetupJobEventLevel;
   readonly message: string;
 }
 
 export interface SetupJobFailure {
-  readonly code: ErrorCode;
+  /** A `CliError` code, or `failed` / `needs_verification` when none was stored. */
+  readonly code: string;
   readonly message: string;
 }
 
@@ -89,11 +66,16 @@ export interface SetupJobSnapshot {
   readonly status: SetupJobStatus;
   readonly profile: string;
   readonly envId: string;
+  /** When the job was created (queued jobs have not started yet). */
   readonly startedAt: number;
   readonly finishedAt: number | null;
+  /** The latest progress sentence. */
+  readonly message: string;
+  /** Who started it. Display only. */
+  readonly startedBy: string;
   readonly events: readonly SetupJobEvent[];
   readonly result: NovamiraSetupResult | null;
-  /** `{ code, message }` only — never a `CliError`, never its `details`. */
+  /** `{ code, message }` only: never a `CliError`, never its `details`. */
   readonly error: SetupJobFailure | null;
 }
 
@@ -106,299 +88,187 @@ export interface SetupJobStartInput {
   readonly temporaryInstaller?: boolean;
 }
 
+export interface SetupJobStart {
+  readonly jobId: string;
+  /** `false` when a setup for this target was already active (the double-click guard). */
+  readonly created: boolean;
+}
+
 export interface SetupJobService {
   /**
-   * Start a run, or return the id of the one already running against this
-   * target. Rejects when the hosting profile cannot be resolved.
+   * Queue a setup, or return the job already active for this target. Rejects
+   * with `profile_not_found` for an unknown profile (no job is created).
    */
-  start(input: SetupJobStartInput): Promise<string>;
+  startFor(actor: Actor, input: SetupJobStartInput): Promise<SetupJobStart>;
+  /** One job with its events, or `undefined`. */
+  getFor(actor: Actor, id: string): Promise<SetupJobSnapshot | undefined>;
+  /** The most recent job for a target, whatever its status. */
+  latestFor(
+    actor: Actor,
+    profile: string,
+    envId: string,
+  ): Promise<SetupJobSnapshot | undefined>;
+  /**
+   * An operator who checked WordPress settles a setup stuck in
+   * `needs_verification`. Dashboard only; audited by the operations layer.
+   */
+  resolveFor(
+    actor: Actor,
+    id: string,
+    outcome: "succeeded" | "failed",
+  ): Promise<SetupJobSnapshot>;
+
+  /** Legacy: holds no state; still read by `routes.ts`. Always `undefined`. */
   snapshot(id: string): SetupJobSnapshot | undefined;
-  /** The most recently started job for a target, whatever its status. */
+  /** Legacy: holds no state; still read by `routes.ts`. Always `undefined`. */
   latestForTarget(profile: string, envId: string): SetupJobSnapshot | undefined;
-  /** Cancel and await every accepted run. Idempotent. */
+  /** Legacy: nothing to stop; jobs belong to the alarm, not to this process. */
   shutdown(): Promise<void>;
 }
 
 export interface SetupJobServiceOptions {
-  readonly hosting: HostingClientFactory;
-  /** Injected record; nothing under `src/web/` reads `process.env`. */
-  readonly environment: NodeJS.ProcessEnv;
-  /** The one outbound-HTTP seam, handed straight to `provisionNovamira`. */
-  readonly fetch: HttpFetch;
-  readonly now: () => number;
-  /** Overridable so a contract test can pin a job id. */
-  readonly randomId?: () => string;
-  readonly maxJobs?: number;
-  readonly maxEvents?: number;
-  /** Runner seam for lifecycle tests; production uses the shared service. */
-  readonly provision?: typeof provisionNovamira;
+  /** The durable engine's operations. Without it every call is `provider_unsupported`. */
+  readonly operations?: DashboardHostingOperations;
+  /** Legacy: ignored; the in-process runner's inputs, still passed by `server.ts`. */
+  readonly hosting?: unknown;
+  /** Legacy: ignored. */
+  readonly environment?: unknown;
+  /** Legacy: ignored. */
+  readonly fetch?: unknown;
+  /** Legacy: ignored. */
+  readonly now?: unknown;
+  /** Legacy: ignored. */
+  readonly randomId?: unknown;
+  /** Legacy: ignored. */
+  readonly maxJobs?: unknown;
+  /** Legacy: ignored. */
+  readonly maxEvents?: unknown;
+  /** Legacy: ignored. */
+  readonly provision?: unknown;
+}
+
+/** Display of the retention the store applies (kept as exports for the barrels). */
+export const MAX_JOBS: number = JOB_LIMITS.maxActive.setup;
+export const MAX_EVENTS: number = JOB_LIMITS.maxEventsPerJob;
+
+/* -------------------------------------------------------------------------- */
+/* Mapping                                                                     */
+/* -------------------------------------------------------------------------- */
+
+function text(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key];
+  return typeof value === "string" ? value : null;
 }
 
 /**
- * How many job records the process keeps. An operator installs Novamira onto a
- * handful of environments in a session; thirty-two is generous for that and
- * bounded for everything else.
+ * The stored setup result, re-validated. It came out of SQLite, so it is
+ * checked for the fields the view reads; anything else is "no result" and the
+ * page falls back to the job's message.
  */
-export const MAX_JOBS = 32;
-
-/**
- * How many events one job keeps, most recent first out of the *front*.
- * `provisionNovamira` reports about a dozen; two hundred and fifty-six is room
- * for a pathological retry loop and a hard stop for a runaway one.
- */
-export const MAX_EVENTS = 256;
-
-/** The first event of every job, exactly Go's (`server.go:1039`). */
-const STARTED_MESSAGE = "Setup job started.";
-
-/** The last event of a successful job, exactly Go's (`server.go:1126`). */
-const FINISHED_MESSAGE = "Setup finished.";
-
-interface SetupJob {
-  readonly id: string;
-  status: SetupJobStatus;
-  readonly profile: string;
-  readonly envId: string;
-  readonly startedAt: number;
-  finishedAt: number | null;
-  events: SetupJobEvent[];
-  result: NovamiraSetupResult | null;
-  error: SetupJobFailure | null;
+export function parseSetupResult(value: unknown): NovamiraSetupResult | null {
+  const record = asRecord(value);
+  const plugin = asRecord(record?.plugin);
+  const abilities = asRecord(record?.aiAbilities);
+  const compatibility = asRecord(record?.compatibility);
+  const handoff = asRecord(record?.handoff);
+  if (
+    record === undefined ||
+    plugin === undefined ||
+    abilities === undefined ||
+    compatibility === undefined ||
+    handoff === undefined ||
+    text(record, "siteUrl") === null ||
+    text(record, "envId") === null ||
+    text(plugin, "slug") === null ||
+    typeof plugin.activated !== "boolean" ||
+    typeof abilities.enabled !== "boolean" ||
+    (compatibility.status !== "supported" &&
+      compatibility.status !== "skipped") ||
+    text(handoff, "commandLine") === null ||
+    !Array.isArray(record.warnings)
+  )
+    return null;
+  return value as NovamiraSetupResult;
 }
 
-function snapshotOf(job: SetupJob): SetupJobSnapshot {
+export function snapshotOfJob(job: JobDetail): SetupJobSnapshot {
   return {
     id: job.id,
     status: job.status,
     profile: job.profile,
-    envId: job.envId,
-    startedAt: job.startedAt,
+    envId: job.targetEnvId,
+    startedAt: job.startedAt ?? job.createdAt,
     finishedAt: job.finishedAt,
-    // A copy: the stream handler holds a snapshot across an await, and a live
-    // array would let the runner mutate what has already been rendered.
-    events: [...job.events],
-    result: job.result,
+    message: job.message,
+    startedBy: job.startedBy,
+    events: job.events.map((event) => ({
+      at: event.at,
+      level: event.level,
+      message: event.message,
+    })),
+    result: job.status === "succeeded" ? parseSetupResult(job.result) : null,
     error: job.error,
   };
 }
 
+const UNWIRED = (): CliError =>
+  new CliError(
+    "provider_unsupported",
+    "Novamira setup is not available: the job engine is not connected.",
+  );
+
 export function createSetupJobService(
-  options: SetupJobServiceOptions,
+  options: SetupJobServiceOptions = {},
 ): SetupJobService {
-  const maxJobs = options.maxJobs ?? MAX_JOBS;
-  const maxEvents = options.maxEvents ?? MAX_EVENTS;
-  const jobs = new Map<string, SetupJob>();
-  const reservations = new Map<string, Promise<string>>();
-  const tasks = new Set<Promise<void>>();
-  const controller = new AbortController();
-  const provision = options.provision ?? provisionNovamira;
-  let shuttingDown = false;
-  let shutdownPromise: Promise<void> | undefined;
-
-  const append = (id: string, level: SetupJobEventLevel, message: string) => {
-    const job = jobs.get(id);
-    if (job === undefined) return;
-    job.events.push({ at: options.now(), level, message });
-    if (job.events.length > maxEvents) {
-      job.events = job.events.slice(job.events.length - maxEvents);
-    }
+  const operations = (): DashboardHostingOperations => {
+    if (options.operations === undefined) throw UNWIRED();
+    return options.operations;
   };
 
-  /**
-   * Make room for one more record.
-   *
-   * Only a finished job is ever evicted, and the oldest one first. Dropping a
-   * running job would strand a page whose `#setup-work` is streaming: the stream
-   * loop reads "the job disappeared" and stops, and the operator is left looking
-   * at a half-finished install with no way to learn how it ended.
-   */
-  const evict = (): void => {
-    while (jobs.size >= maxJobs) {
-      let oldest: SetupJob | undefined;
-      for (const job of jobs.values()) {
-        if (job.status === "running") continue;
-        if (oldest === undefined || job.startedAt < oldest.startedAt) {
-          oldest = job;
-        }
-      }
-      if (oldest === undefined) return;
-      jobs.delete(oldest.id);
-    }
-  };
-
-  const hasCapacity = (): boolean => {
-    let running = 0;
-    for (const job of jobs.values()) {
-      if (job.status === "running") running += 1;
-    }
-    return running + reservations.size < maxJobs;
-  };
-
-  const runningForTarget = (
-    profile: string,
-    envId: string,
-  ): SetupJob | undefined => latestMatch(jobs, profile, envId, true);
-
-  const finishOk = (id: string, result: NovamiraSetupResult): void => {
-    const job = jobs.get(id);
-    if (job === undefined) return;
-    job.finishedAt = options.now();
-    job.status = "done";
-    job.result = result;
-    append(id, "ok", FINISHED_MESSAGE);
-  };
-
-  const finishError = (id: string, error: unknown): void => {
-    const job = jobs.get(id);
-    if (job === undefined) return;
-    const cliError = asCliError(error);
-    job.finishedAt = options.now();
-    job.status = "error";
-    // `code` and `message`, and nothing else. `details` on a compatibility
-    // failure carries the whole install record, and this value is rendered.
-    job.error = { code: cliError.code, message: cliError.message };
-    append(id, "error", cliError.message);
-  };
-
-  const targetKey = (profile: string, envId: string): string =>
-    JSON.stringify([profile, envId]);
-
-  const unavailable = (): CliError =>
-    new CliError(
-      "conflict",
-      shuttingDown
-        ? "The dashboard is shutting down and cannot start setup."
-        : "All setup job capacity is occupied; wait for a running setup to finish.",
-    );
-
-  const shutdown = (): Promise<void> => {
-    if (shutdownPromise !== undefined) return shutdownPromise;
-    shuttingDown = true;
-    controller.abort(
-      new CliError(
-        "conflict",
-        "Setup was cancelled because the dashboard stopped.",
-      ),
-    );
-    shutdownPromise = (async () => {
-      while (reservations.size > 0 || tasks.size > 0) {
-        await Promise.allSettled([...reservations.values(), ...tasks]);
-      }
-    })();
-    return shutdownPromise;
+  const getFor: SetupJobService["getFor"] = async (actor, id) => {
+    const job = await operations().getJobDetail(actor, id, {
+      includeEvents: true,
+    });
+    return job?.kind === "setup" ? snapshotOfJob(job) : undefined;
   };
 
   return {
-    start: (input) => {
-      const profile = input.profile.trim();
-      const envId = input.envId.trim();
-      if (profile === "" || envId === "") {
-        throw new CliError(
-          "usage_error",
-          "Setup needs a hosting profile and an environment; open it from the Sites page.",
-        );
-      }
-      if (shuttingDown) return Promise.reject(unavailable());
-      // The double-click guard, and Go's (`server.go:1023-1025`): two installs
-      // racing on one environment is the one outcome an impatient operator can
-      // produce with a mouse.
-      const running = runningForTarget(profile, envId);
-      if (running !== undefined) return Promise.resolve(running.id);
-
-      const key = targetKey(profile, envId);
-      const reserved = reservations.get(key);
-      if (reserved !== undefined) return reserved;
-      if (!hasCapacity()) return Promise.reject(unavailable());
-
-      const reservation = (async (): Promise<string> => {
-        try {
-          // Before the record exists, so an unknown profile or an unreadable
-          // credential is a start failure rather than an instant failed job.
-          const client = await options.hosting.clientFromProfile(profile);
-          controller.signal.throwIfAborted();
-
-          reservations.delete(key);
-          evict();
-          const id = options.randomId?.() ?? randomBytes(16).toString("hex");
-          const startedAt = options.now();
-          jobs.set(id, {
-            id,
-            status: "running",
-            profile,
-            envId,
-            startedAt,
-            finishedAt: null,
-            events: [
-              { at: startedAt, level: "info", message: STARTED_MESSAGE },
-            ],
-            result: null,
-            error: null,
-          });
-
-          const task = (async () => {
-            try {
-              const result = await provision(
-                {
-                  client,
-                  hostingProfile: profile,
-                  fetch: options.fetch,
-                  signal: controller.signal,
-                  report: (level, message) => {
-                    append(id, level, message);
-                  },
-                },
-                {
-                  envId,
-                  aiAbilities: input.aiAbilities,
-                  ...(input.temporaryInstaller === true
-                    ? { temporaryInstaller: true }
-                    : {}),
-                },
-              );
-              finishOk(id, result);
-            } catch (error) {
-              finishError(id, error);
-            }
-          })();
-          tasks.add(task);
-          void task.finally(() => tasks.delete(task));
-          return id;
-        } finally {
-          reservations.delete(key);
-        }
-      })();
-      reservations.set(key, reservation);
-      return reservation;
+    async startFor(actor, input) {
+      const started = await operations().startSetup(actor, {
+        profile: input.profile.trim(),
+        envId: input.envId.trim(),
+        aiAbilities: input.aiAbilities,
+        ...(input.temporaryInstaller === true
+          ? { temporaryInstaller: true }
+          : {}),
+      });
+      return { jobId: started.jobId, created: started.created };
     },
 
-    snapshot: (id) => {
-      const job = jobs.get(id);
-      return job === undefined ? undefined : snapshotOf(job);
+    getFor,
+
+    async latestFor(actor, profile, envId) {
+      const latest = await operations().latestJobForTarget(
+        actor,
+        "setup",
+        profile.trim(),
+        envId.trim(),
+      );
+      return latest === undefined ? undefined : getFor(actor, latest.id);
     },
 
-    latestForTarget: (profile, envId) => {
-      const job = latestMatch(jobs, profile.trim(), envId.trim(), false);
-      return job === undefined ? undefined : snapshotOf(job);
+    async resolveFor(actor, id, outcome) {
+      // Of this kind, or not found: a push id must not be settled as a setup.
+      if ((await getFor(actor, id)) === undefined)
+        throw new CliError("not_found", "Not found.");
+      await operations().resolveNeedsVerification(actor, id, { outcome });
+      const job = await getFor(actor, id);
+      if (job === undefined) throw new CliError("not_found", "Not found.");
+      return job;
     },
-    shutdown,
+
+    snapshot: () => undefined,
+    latestForTarget: () => undefined,
+    shutdown: () => Promise.resolve(),
   };
-}
-
-/**
- * Go's `runningSetupJobForTarget` / `latestSetupJobForTarget`
- * (`server.go:1059-1091`), which differed only in one `continue`.
- */
-function latestMatch(
-  jobs: ReadonlyMap<string, SetupJob>,
-  profile: string,
-  envId: string,
-  runningOnly: boolean,
-): SetupJob | undefined {
-  let match: SetupJob | undefined;
-  for (const job of jobs.values()) {
-    if (job.profile !== profile || job.envId !== envId) continue;
-    if (runningOnly && job.status !== "running") continue;
-    if (match === undefined || job.startedAt > match.startedAt) match = job;
-  }
-  return match;
 }

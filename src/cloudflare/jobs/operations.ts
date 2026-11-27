@@ -97,6 +97,19 @@ export interface BackupCreatePlan {
   readonly envId: string;
   /** The provider-side label the backup will carry. */
   readonly tag: string;
+  /** The environment's primary URL, for the review page. */
+  readonly targetUrl: string;
+}
+
+/** What the restore review page prints; present when the caller named the site. */
+export interface RestoreDisplay {
+  readonly profile: string;
+  readonly environment: string;
+  readonly backupId: string;
+  /** Only when the caller said which site the environment is in. */
+  readonly siteId?: string;
+  /** `undefined` when the caller did not say which site the environment is in. */
+  readonly targetUrl?: string;
 }
 
 /**
@@ -120,6 +133,17 @@ export interface DashboardHostingOperations extends HostingOperations {
     actor: Actor,
     input: PushPlanInput,
   ): Promise<PlanView<EnvironmentPushPlan> & { readonly display: PushDisplay }>;
+  /**
+   * `siteId` is optional (MCP does not know it). With it, the environment must
+   * exist under that site and have a primary domain, and the review page gets
+   * its URL.
+   */
+  planRestore(
+    actor: Actor,
+    input: RestorePlanInput & { readonly siteId?: string },
+  ): Promise<
+    PlanView<BackupRestorePlan> & { readonly display: RestoreDisplay }
+  >;
   planBackupCreate(
     actor: Actor,
     input: BackupCreatePlanInput,
@@ -488,8 +512,10 @@ export function createHostingOperations(
 
   async function planRestore(
     actor: Actor,
-    input: RestorePlanInput,
-  ): Promise<PlanView<BackupRestorePlan>> {
+    input: RestorePlanInput & { readonly siteId?: string },
+  ): Promise<
+    PlanView<BackupRestorePlan> & { readonly display: RestoreDisplay }
+  > {
     requireLiveGrant(actor, "restore");
     const profile = input.profile.trim();
     const digest = await profileDigest(profile);
@@ -502,6 +528,33 @@ export function createHostingOperations(
         ? {}
         : { notifiedUserId: input.notifiedUserId }),
     });
+    let targetUrl: string | undefined;
+    const siteId = input.siteId?.trim() ?? "";
+    if (siteId !== "") {
+      const environment = (await client.listEnvironments(siteId)).find(
+        (candidate) => candidate.id === plan.targetEnvironmentId,
+      );
+      if (
+        environment?.primaryDomain === undefined ||
+        environment.primaryDomain === ""
+      )
+        throw new CliError(
+          "not_found",
+          "The provider could not identify the destination environment and URL.",
+        );
+      targetUrl = normalizeSiteUrl(
+        environment.primaryDomain,
+        {},
+        "--url",
+      ).siteUrl;
+    }
+    const display: RestoreDisplay = {
+      profile,
+      environment: plan.targetEnvironmentId,
+      backupId: plan.backupId,
+      ...(siteId === "" ? {} : { siteId }),
+      ...(targetUrl === undefined ? {} : { targetUrl }),
+    };
     const payload: RestoreJobInput = {
       version: PAYLOAD_VERSION,
       profile,
@@ -516,11 +569,7 @@ export function createHostingOperations(
         kind: "restore",
         profile,
         targetEnvId: plan.targetEnvironmentId,
-        meta: {
-          profile,
-          environment: plan.targetEnvironmentId,
-          backupId: plan.backupId,
-        },
+        meta: display,
       },
     });
     record(actor, "restore.plan", plan.targetEnvironmentId, {
@@ -531,6 +580,7 @@ export function createHostingOperations(
       confirmationId: issued.confirmationId,
       expiresAt: issued.expiresAt,
       plan,
+      display,
     };
   }
 
@@ -608,6 +658,8 @@ export function createHostingOperations(
       siteId,
       envId,
       tag: `Novamira HQ ${new Date(now()).toISOString()}`,
+      targetUrl: normalizeSiteUrl(environment.primaryDomain, {}, "--url")
+        .siteUrl,
     };
     const payload: BackupCreateJobInput = {
       version: PAYLOAD_VERSION,
@@ -626,7 +678,14 @@ export function createHostingOperations(
         kind: "backup-create",
         profile,
         targetEnvId: envId,
-        meta: { profile, environment: envId, label: plan.tag },
+        meta: {
+          profile,
+          environment: envId,
+          label: plan.tag,
+          provider: plan.provider,
+          siteId,
+          targetUrl: plan.targetUrl,
+        },
       },
     });
     record(actor, "backup.plan", envId, { profile });
