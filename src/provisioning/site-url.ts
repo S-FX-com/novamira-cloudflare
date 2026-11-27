@@ -25,8 +25,9 @@
  * variable. Only an https URL naming a public host is accepted; an IP address
  * (in any encoding), `localhost`, `.local`, `.internal` and the other reserved
  * names are refused, as is any port but 443, because those are exactly the
- * destinations the egress layer will not reach. The `environment` argument is
- * kept so existing callers compile; it is **ignored**.
+ * destinations the egress layer will not reach. There is no environment
+ * argument any more; a deprecated three-argument overload remains only so the
+ * callers that still pass `{}` compile, and it ignores that argument.
  *
  * Every rejection is `usage_error`. No rejection ever echoes the raw value: a
  * rejected URL may carry userinfo, and `details.url` is printed on stdout in
@@ -48,8 +49,9 @@ export interface NormalizedSite {
 }
 
 /**
- * The environment record the desktop build read an opt-in from. It no longer
- * has any effect; the type remains so callers keep their three-argument call.
+ * The environment record the desktop build read an opt-in from. It has no
+ * effect and only types the legacy three-argument overload. (Not tagged
+ * `@deprecated`: that would fail lint at every caller that still passes `{}`.)
  */
 export interface InsecureHttpEnvironment {
   readonly NOVAMIRA_HQ_ALLOW_INSECURE_HTTP?: string | undefined;
@@ -86,13 +88,28 @@ function invalid(
 
 /**
  * Normalize a site URL to the exact form the site CLI accepts, and to the bare
- * host written to `novamira_ai_abilities_domain`. `_environment` is ignored.
+ * host written to `novamira_ai_abilities_domain`.
  */
 export function normalizeSiteUrl(
   raw: string,
-  _environment: InsecureHttpEnvironment,
   source: SiteUrlSource,
+): NormalizedSite;
+/**
+ * Legacy form: the environment argument is ignored, because nothing in it can
+ * relax the policy any more. Pass `(raw, source)`.
+ */
+export function normalizeSiteUrl(
+  raw: string,
+  environment: InsecureHttpEnvironment,
+  source: SiteUrlSource,
+): NormalizedSite;
+export function normalizeSiteUrl(
+  raw: string,
+  second: InsecureHttpEnvironment | SiteUrlSource,
+  third?: SiteUrlSource,
 ): NormalizedSite {
+  const source: SiteUrlSource =
+    typeof second === "string" ? second : (third ?? "--url");
   const trimmed = raw.trim();
   if (trimmed === "")
     throw invalid("The WordPress site URL is empty.", "", source);

@@ -361,12 +361,38 @@ test("an unknown hosting profile is a start failure, not an instant failed job",
   assert.ok(stream.last("toast").html.includes("danger"));
 });
 
-test("a request without a signed-in user can start nothing", async () => {
-  const world = await webWorld({ fetch: siteFetch(), provider: wpProvider() });
-  delete world.context.actor;
-  const { stream } = await runStart(world);
-  assert.equal(world.runtime.jobs.list().length, 0);
-  assert.match(stream.last("toast").html, /no signed-in user/);
+test("3g: closing the dashboard does not stop a setup, the engine owns the job's lifetime", async () => {
+  const provider = wpProvider();
+  const world = await webWorld({ fetch: siteFetch(), provider });
+  // The member starts a setup and goes away at once: the request's abort
+  // signal fires and every service object of this "process" is dropped.
+  const closed = new AbortController();
+  const { stream } = await run(startHandler(world), {
+    method: "POST",
+    path: "/_dashboard/setup/start",
+    query: TARGET,
+    signals: APPROVED,
+    signal: closed.signal,
+  });
+  closed.abort();
+  assert.equal(stream.closed, true);
+  const [queuedJob] = world.runtime.jobs.list({ kind: "setup" });
+  assert.equal(
+    queuedJob.status,
+    "queued",
+    "persisted, not held by the request",
+  );
+  assert.deepEqual(provider.mutatingCalls(), [], "nothing ran inline");
+
+  // The alarm, not any request, runs it to completion. A brand-new service
+  // over the same durable state (a recreated Durable Object) sees the result.
+  await world.engine.runAlarm();
+  const { createSetupJobService } =
+    await import("../dist/web/services/setup-jobs.js");
+  const reborn = createSetupJobService({ operations: world.ops });
+  const finished = await reborn.getFor(world.actor, queuedJob.id);
+  assert.equal(finished.status, "succeeded");
+  assert.ok(finished.result !== null, "the result survived with the job");
 });
 
 test("the temporary installer approval reaches a cPanel target only when ticked, and never another provider's", async () => {
@@ -414,7 +440,7 @@ test("6: the job route patches setup-work outer", async () => {
   assert.match(stream.patches[0].html, /id="setup-work"/);
 });
 
-test("8: an unknown or malformed job path, or no user, is a JSON 404, not a stream", async () => {
+test("8: an unknown or malformed job path is a JSON 404, not a stream", async () => {
   const world = await webWorld({ fetch: siteFetch(), provider: wpProvider() });
   for (const path of [
     "/_dashboard/setup/jobs/does-not-exist",
@@ -426,12 +452,6 @@ test("8: an unknown or malformed job path, or no user, is a JSON 404, not a stre
     assert.equal(response.kind, "json", path);
     assert.equal(response.status, 404, path);
   }
-  const job = await queued(world);
-  delete world.context.actor;
-  const { response } = await run(createSetupJobHandler(world.context), {
-    path: `/_dashboard/setup/jobs/${job.id}`,
-  });
-  assert.equal(response.status, 404);
 });
 
 test("7: the stream stops when the client goes away", async () => {

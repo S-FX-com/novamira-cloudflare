@@ -56,8 +56,6 @@
  * is the form subtree, in the request body.
  */
 
-import { randomInt } from "node:crypto";
-
 import { PROVIDER_KINDS, type ProviderKind } from "../../config/schema.js";
 import { providerLabel } from "../../hosting/types.js";
 import * as ds from "../datastar.js";
@@ -298,8 +296,23 @@ function selectedProviderProfilePlaceholder(): Expr {
 
 const FIRST_PROVIDER_KIND: string = PROVIDER_KINDS[0];
 
+/**
+ * A uniform integer in `[0, maxExclusive)` from the platform's CSPRNG. Rejection
+ * sampling over 32 random bits, so no residue is favoured. (`node:crypto`'s
+ * `randomInt` did this; `globalThis.crypto` is what the Worker has.)
+ */
+function randomBelow(maxExclusive: number): number {
+  const limit = 0x1_0000_0000 - (0x1_0000_0000 % maxExclusive);
+  const word = new Uint32Array(1);
+  for (;;) {
+    globalThis.crypto.getRandomValues(word);
+    const value = word[0] ?? 0;
+    if (value < limit) return value % maxExclusive;
+  }
+}
+
 export function shuffledProviderKinds(
-  draw: (maxExclusive: number) => number = randomInt,
+  draw: (maxExclusive: number) => number = randomBelow,
 ): readonly ProviderKind[] {
   const kinds = [...PROVIDER_KINDS];
   for (let index = kinds.length - 1; index > 0; index -= 1) {

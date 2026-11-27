@@ -268,7 +268,10 @@ function routeContext(overrides = {}) {
       upsert: async () => "x",
       remove: async () => "x",
     },
-    setupJobs: { snapshot: () => undefined, latestForTarget: () => undefined },
+    setupJobs: {
+      getFor: async () => undefined,
+      latestFor: async () => undefined,
+    },
     acknowledgements: {
       forUser: () => ({ accepted: async () => true, accept: async () => {} }),
     },

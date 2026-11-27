@@ -148,7 +148,7 @@ test("a restore and a backup are resolved through their own page", async () => {
   );
 });
 
-test("an MCP actor can never resolve, and a request with no user can resolve nothing", async () => {
+test("an MCP actor can never resolve a job that needs verification", async () => {
   const world = await webWorld();
   const id = await unverifiedSetup(world);
   world.context.actor = human("mallory", {
@@ -162,12 +162,10 @@ test("an MCP actor can never resolve, and a request with no user can resolve not
     kind: "setup",
   });
   assert.match(mcp.stream.last("toast").html, /danger/);
-  delete world.context.actor;
-  const none = await resolve(world, {
-    job: id,
-    outcome: "succeeded",
-    kind: "setup",
-  });
-  assert.match(none.stream.last("toast").html, /no signed-in user/);
   assert.equal(world.runtime.jobs.get(id).status, "needs_verification");
+  // The same member over the dashboard channel can: it is the channel, not the
+  // job, that was refused.
+  world.context.actor = world.actor;
+  await resolve(world, { job: id, outcome: "succeeded", kind: "setup" });
+  assert.equal(world.runtime.jobs.get(id).status, "succeeded");
 });

@@ -261,6 +261,82 @@ test("a context without a usable token fails closed: nothing is served and no ha
   }
 });
 
+test("a context without a usable actor fails closed: nothing is served and no handler runs", async () => {
+  const f = await fixture({ extraRoutes: TEST_ROUTES });
+  try {
+    calls.guarded = 0;
+    const unusable = [
+      undefined,
+      null,
+      {},
+      // Not a dashboard user: an MCP grant has no business at the dashboard.
+      actor({ channel: "mcp", clientId: "c", grantId: "g" }),
+      actor({ channel: undefined }),
+      actor({ oid: "" }),
+      actor({ tid: "" }),
+      actor({ oid: "has:colon" }),
+      actor({ tid: "white space" }),
+      { ...actor(), oid: 42 },
+    ];
+    for (const bad of unusable) {
+      const label = JSON.stringify(bad) ?? "undefined";
+      const guarded = await f.app.dispatch(
+        request("/_dashboard/test/guarded", {
+          headers: { [TOKEN_HEADER]: TOKEN },
+        }),
+        { actor: bad },
+      );
+      assert.equal(guarded.status, 500, label);
+      assert.equal(guarded.envelope.error.code, "internal_error", label);
+      const page = await f.app.dispatch(request("/about"), { actor: bad });
+      assert.equal(page.status, 500, label);
+      assert.ok(!page.body.markup.includes("data-signals"), label);
+      // The Web adapter answers the same way and still carries the headers.
+      const web = await f.app.handle(webRequest("/about"), { actor: bad });
+      assert.equal(web.status, 500, label);
+      assertSecurityHeaders(web, label);
+      await web.arrayBuffer();
+    }
+    assert.equal(calls.guarded, 0, "no handler ran for any of them");
+    // The control: a good actor reaches the same route.
+    const ok = await f.app.dispatch(
+      request("/_dashboard/test/guarded", {
+        headers: { [TOKEN_HEADER]: TOKEN },
+      }),
+    );
+    assert.equal(ok.status, 200);
+    assert.equal(calls.guarded, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("POST /_dashboard/jobs/resolve is a token-guarded route: GET is 405, no token is 403, and it only settles a record", async () => {
+  const f = await fixture();
+  try {
+    const path = "/_dashboard/jobs/resolve?job=j&outcome=succeeded&kind=setup";
+    assert.equal((await f.app.dispatch(request(path))).status, 405);
+    const refused = await f.app.dispatch(request(path, { method: "POST" }));
+    assert.equal(refused.status, 403);
+    const wrongToken = await f.app.dispatch(
+      request(path, {
+        method: "POST",
+        headers: { [TOKEN_HEADER]: "b".repeat(64) },
+      }),
+    );
+    assert.equal(wrongToken.status, 403);
+    // With the token the route exists and answers as an event stream; the
+    // verdict is refused by the job layer (this job does not exist), which the
+    // handler reports as a notice rather than a failed HTTP request.
+    const served = await f.app.dispatch(
+      request(path, { method: "POST", headers: { [TOKEN_HEADER]: TOKEN } }),
+    );
+    assert.equal(served.kind, "sse");
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("the token reaches the page exactly twice: the root data-signals and the sign-out form", async () => {
   const f = await fixture();
   try {
@@ -547,11 +623,12 @@ test("every kind of response carries the security headers: html, json, text, 404
     extraRoutes: TEST_ROUTES,
     services: {
       restore: {
-        snapshot: () => undefined,
-        list: () => {
+        // A page that cannot read the job it was asked to show is an error
+        // page. (The job *list* is display-only and never fails a page.)
+        getJob: async () => {
           throw new CliError(
             "internal_error",
-            "The restore list is unavailable.",
+            "The restore job is unavailable.",
           );
         },
       },
@@ -594,7 +671,7 @@ test("every kind of response carries the security headers: html, json, text, 404
       ],
       [
         "error page",
-        webRequest("/backup-restore"),
+        webRequest("/backup-restore?job=job-1"),
         500,
         /^text\/html; charset=utf-8$/,
       ],
@@ -618,7 +695,7 @@ test("every kind of response carries the security headers: html, json, text, 404
       await response.arrayBuffer();
     }
     // The error page says what failed in words, and nothing else.
-    const page = await f.app.handle(webRequest("/backup-restore"));
+    const page = await f.app.handle(webRequest("/backup-restore?job=job-1"));
     const markup = await page.text();
     assert.match(markup, /Something went wrong/);
     assert.doesNotMatch(markup, /stack|at file:/);
@@ -962,21 +1039,6 @@ test("the warm inventory survives the app being rebuilt: a Durable Object evicti
 /* No node: module and no process.env under src/web                           */
 /* -------------------------------------------------------------------------- */
 
-/**
- * Files under `src/web/` that another work package owns and that still import a
- * `node:` module in THIS branch. The rule is "none": these exist only so each
- * package can land independently, and every entry must go. The test fails when
- * an entry no longer has an import (delete it from the list), so the list can
- * only shrink.
- */
-const PENDING_NODE_IMPORTS = new Map([
-  ["services/restore.ts", "owned by the jobs package"],
-  ["services/push-execution.ts", "owned by the jobs package"],
-  ["services/setup-jobs.ts", "owned by the jobs package"],
-  ["views/providers.ts", "owned by the hardening package"],
-  ["handlers/providers.ts", "owned by the hardening package"],
-]);
-
 async function webTypeScript() {
   const root = fileURLToPath(new URL("../src/web/", import.meta.url));
   const files = [];
@@ -1016,27 +1078,18 @@ test("no module under src/web imports a node: built-in", async () => {
   for (const file of await webTypeScript())
     if (NODE_IMPORT.test(file.code) || /require\(\s*["']node:/.test(file.code))
       offenders.add(file.relative);
-  const unexpected = [...offenders].filter(
-    (file) => !PENDING_NODE_IMPORTS.has(file),
-  );
-  assert.deepEqual(unexpected, [], "src/web must import no node: module");
-  const stale = [...PENDING_NODE_IMPORTS.keys()].filter(
-    (file) => !offenders.has(file),
-  );
   assert.deepEqual(
-    stale,
+    [...offenders],
     [],
-    "these files are clean now: remove them from PENDING_NODE_IMPORTS",
+    "src/web must import no node: module (use globalThis.crypto and the other Web APIs)",
   );
 });
 
-test("nothing under src/web reads process.env, uses Buffer, or listens on a socket", async () => {
+test("nothing under src/web reads process.env, uses Buffer or process, or listens on a socket", async () => {
   for (const file of await webTypeScript()) {
     assert.doesNotMatch(file.code, /process\.env/, file.relative);
-    if (!PENDING_NODE_IMPORTS.has(file.relative)) {
-      assert.doesNotMatch(file.code, /\bBuffer\b/, file.relative);
-      assert.doesNotMatch(file.code, /\bprocess\./, file.relative);
-    }
+    assert.doesNotMatch(file.code, /\bBuffer\b/, file.relative);
+    assert.doesNotMatch(file.code, /\bprocess\./, file.relative);
     assert.doesNotMatch(file.code, /createServer|\.listen\(/, file.relative);
   }
 });

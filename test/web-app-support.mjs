@@ -95,20 +95,21 @@ export function fakeServices(overrides = {}) {
       lastChecked: () => null,
       ...overrides.providers,
     },
+    // The job services take the signed-in actor first; these fakes know of no
+    // job at all.
     setupJobs: {
-      snapshot: () => undefined,
-      latestForTarget: () => undefined,
+      getFor: async () => undefined,
+      latestFor: async () => undefined,
       ...overrides.setupJobs,
     },
     pushExecution: {
-      snapshot: () => undefined,
-      list: () => [],
-      refresh: async () => undefined,
+      getJob: async () => undefined,
+      listJobs: async () => [],
       ...overrides.pushExecution,
     },
     restore: {
-      snapshot: () => undefined,
-      list: () => [],
+      getJob: async () => undefined,
+      listJobs: async () => [],
       ...overrides.restore,
     },
   };
@@ -156,7 +157,8 @@ export const DEFAULT_PROFILES = {
  * `pushes` (saved pushes to seed), `hosting`, `services` (overrides for the four
  * injected fakes), `now`, `sourceUrl`, `publicOrigin`, `extraRoutes`,
  * `setupPollMs`, `sseMaxDurationMs`, `onDiagnostic`, `sites` (a prebuilt sites
- * service), `token`, `actor`.
+ * service), `removalPlans` (replaces the app's own in-isolate one; a function
+ * receives the runtime stores), `token`, `actor`.
  */
 export async function fixture(options = {}) {
   const sql = createNodeSqliteStore();
@@ -196,6 +198,14 @@ export async function fixture(options = {}) {
     now,
     ...services,
     ...(options.sites === undefined ? {} : { sites: options.sites }),
+    ...(options.removalPlans === undefined
+      ? {}
+      : {
+          removalPlans:
+            typeof options.removalPlans === "function"
+              ? options.removalPlans(runtime)
+              : options.removalPlans,
+        }),
     ...(options.setupPollMs === undefined
       ? {}
       : { setupPollMs: options.setupPollMs }),

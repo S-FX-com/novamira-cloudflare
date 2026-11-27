@@ -12,12 +12,6 @@
  * job at once, the alarm sends the single provider request and observes it.
  * Neither flow creates a backup behind the operator's back: a restore never
  * does, and "Create backup" is its own explicit confirmation.
- *
- * ### Legacy members
- *
- * `snapshot`, `list` and `shutdown` are still called by `routes.ts` and
- * `server.ts` (outside this slice). They hold no state; the page loaders must
- * move to `getJob` / `listJobs` (see the hand-off notes).
  */
 
 import { CliError } from "../../errors.js";
@@ -144,13 +138,6 @@ export interface RestoreService {
     id: string,
     outcome: "succeeded" | "failed",
   ): Promise<RestoreJob>;
-
-  /** Legacy: holds no state; still read by `routes.ts`. Always `undefined`. */
-  snapshot(id: string): RestoreJob | undefined;
-  /** Legacy: holds no state; still read by `routes.ts`. Always empty. */
-  list(): readonly RestoreJob[];
-  /** Legacy: nothing to stop. */
-  shutdown(): Promise<void>;
 }
 
 const UNWIRED = (): CliError =>
@@ -197,26 +184,8 @@ export function restoreJobOf(job: JobDetail): RestoreJob {
 }
 
 export function createRestoreService(
-  options: RestoreServiceOptions,
-): RestoreService;
-/**
- * Legacy positional wiring, still used by `src/web/server.ts`. It yields a
- * service that is not connected to the job engine.
- */
-export function createRestoreService(
-  store: unknown,
-  hosting: unknown,
-  now?: unknown,
-): RestoreService;
-export function createRestoreService(...args: unknown[]): RestoreService {
-  const first = args[0];
-  const options: RestoreServiceOptions =
-    typeof first === "object" &&
-    first !== null &&
-    ("operations" in first || "hosting" in first) &&
-    !("requireHostingProfile" in first)
-      ? (first as RestoreServiceOptions)
-      : {};
+  options: RestoreServiceOptions = {},
+): RestoreService {
   const operations = (): DashboardHostingOperations => {
     if (options.operations === undefined) throw UNWIRED();
     return options.operations;
@@ -286,8 +255,7 @@ export function createRestoreService(...args: unknown[]): RestoreService {
         );
       return {
         target,
-        targetUrl: normalizeSiteUrl(environment.primaryDomain, {}, "--url")
-          .siteUrl,
+        targetUrl: normalizeSiteUrl(environment.primaryDomain, "--url").siteUrl,
         provider: client.provider,
         backups: backupChoices(
           await client.read({ kind: "backups", envId: target.env }),
@@ -364,9 +332,5 @@ export function createRestoreService(...args: unknown[]): RestoreService {
       if (job === undefined) throw new CliError("not_found", "Not found.");
       return job;
     },
-
-    snapshot: () => undefined,
-    list: () => [],
-    shutdown: () => Promise.resolve(),
   };
 }

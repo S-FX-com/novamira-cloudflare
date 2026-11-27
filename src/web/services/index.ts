@@ -63,8 +63,6 @@ export {
 
 export {
   createSetupJobService,
-  MAX_EVENTS,
-  MAX_JOBS,
   type SetupJobEvent,
   type SetupJobEventLevel,
   type SetupJobFailure,

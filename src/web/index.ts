@@ -88,8 +88,6 @@ export {
   acknowledgementFor,
   createSitesService,
   restrictToProfiles,
-  MAX_EVENTS,
-  MAX_JOBS,
   SITES_CACHE_TTL_MS,
   type AcknowledgementPort,
   type AppAcknowledgement,
