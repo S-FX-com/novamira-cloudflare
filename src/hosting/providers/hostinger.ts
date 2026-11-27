@@ -27,6 +27,8 @@ import {
   rejectAgencyOperation,
 } from "./hostinger-agency.js";
 import {
+  cleanupHostingerSetup,
+  inspectHostingerNovamira,
   setupHostingerNovamira,
   hostingerPluginInventory,
 } from "./hostinger-setup.js";
@@ -34,8 +36,10 @@ import {
 import { CliError } from "../../errors.js";
 import {
   type ActionRequest,
+  type NovamiraInspection,
   type ProviderClient,
   type ReadRequest,
+  type SetupCleanupInput,
   assertNever,
   unsupportedActionRequest,
   unsupportedOperation,
@@ -514,6 +518,22 @@ class HostingerClient implements ProviderClient {
    */
   operationStatus(): Promise<OperationStatus> {
     return Promise.reject(unsupportedOperation(PROVIDER, "operation status"));
+  }
+
+  /**
+   * Removes the run's temporary setup helper by its run id and resolves only
+   * once the plugin inventory and the plugins directory both show it gone.
+   */
+  cleanupSetupLeftovers(input: SetupCleanupInput): Promise<void> {
+    return cleanupHostingerSetup(this.#http, input);
+  }
+
+  /** Read-only: is Novamira installed, and active, on this environment? */
+  inspectNovamira(input: {
+    readonly envId: string;
+    readonly signal?: AbortSignal;
+  }): Promise<NovamiraInspection> {
+    return inspectHostingerNovamira(this.#http, input);
   }
 
   #url(path: string): string {
