@@ -3,7 +3,7 @@
 
 /** Shared mock WHM server for the WHM contract tests. */
 
-import { envCredential } from "../../dist/config/schema.js";
+import { storedCredential } from "../../dist/config/schema.js";
 import { SecretValue } from "../../dist/credentials/resolve.js";
 import { createHttpClient } from "../../dist/hosting/http-client.js";
 import { createWhmClientWith } from "../../dist/hosting/providers/whm.js";
@@ -55,7 +55,7 @@ export function whmFixture(routes = {}, options = {}) {
     profileName: "test",
     profile: {
       provider: "whm",
-      credential: envCredential("WHM_API_TOKEN"),
+      credential: storedCredential("a".repeat(64)),
       ...(options.missingUrl ? {} : { apiBaseUrl: baseUrl }),
       ...(identity === undefined ? {} : { companyId: identity }),
     },

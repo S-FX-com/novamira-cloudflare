@@ -52,17 +52,14 @@ export const DEFAULT_SANDYWP_API_BASE_URL = "https://app.sandywp.com";
 export const DEFAULT_SANDYWP_CREDENTIAL_ENV = "SANDYWP_API_KEY";
 export const DEFAULT_PRESSABLE_API_BASE_URL = "https://my.pressable.com/v1";
 export const DEFAULT_PRESSABLE_CREDENTIAL_ENV = "PRESSABLE_CLIENT_SECRET";
-export const DEFAULT_PRESSABLE_CLIENT_ID_ENV = "PRESSABLE_CLIENT_ID";
 export const DEFAULT_PRESSABLE_TOKEN_URL =
   "https://my.pressable.com/auth/token";
 export const DEFAULT_PANTHEON_API_BASE_URL = "https://api.pantheon.io";
 export const DEFAULT_PANTHEON_CREDENTIAL_ENV = "PANTHEON_MACHINE_TOKEN";
 export const DEFAULT_WPENGINE_API_BASE_URL = "https://api.wpengineapi.com/v1";
 export const DEFAULT_WPENGINE_CREDENTIAL_ENV = "WPE_API_PASSWORD";
-export const DEFAULT_WPENGINE_API_USER_ID_ENV = "WPE_API_USER_ID";
 export const DEFAULT_ROCKETNET_API_BASE_URL = "https://api.rocket.net";
 export const DEFAULT_ROCKETNET_CREDENTIAL_ENV = "ROCKETNET_PASSWORD";
-export const DEFAULT_ROCKETNET_USERNAME_ENV = "ROCKETNET_USERNAME";
 export const DEFAULT_HOSTINGER_API_BASE_URL =
   "https://developers.hostinger.com";
 export const DEFAULT_HOSTINGER_CREDENTIAL_ENV = "HOSTINGER_API_TOKEN";
@@ -79,12 +76,10 @@ export const DEFAULT_XCLOUD_CREDENTIAL_ENV = "XCLOUD_API_TOKEN";
 // provide its own panel URL and username before the adapter makes a request.
 export const DEFAULT_CPANEL_API_BASE_URL = "https://cpanel.invalid:2083";
 export const DEFAULT_CPANEL_CREDENTIAL_ENV = "CPANEL_API_TOKEN";
-export const DEFAULT_CPANEL_USERNAME_ENV = "CPANEL_USERNAME";
 // WHM is self-hosted. This placeholder is never contacted: a profile must
 // provide its own WHM URL before the adapter makes a request.
 export const DEFAULT_WHM_API_BASE_URL = "https://whm.invalid:2087";
 export const DEFAULT_WHM_CREDENTIAL_ENV = "WHM_API_TOKEN";
-export const DEFAULT_WHM_USERNAME_ENV = "WHM_USERNAME";
 
 export interface ProviderDefaults {
   readonly apiBaseUrl: string;
@@ -92,14 +87,10 @@ export interface ProviderDefaults {
    * Legacy: hosted HQ has no `env` credential references and reads no
    * environment. Kept only because the live-provider workflow scan
    * (`test/provider-live-contract.test.mjs`) uses these names to prove no CI
-   * workflow carries a provider credential.
+   * workflow carries a provider credential. (The identity half of a two-part
+   * credential is the profile's `companyId`; it never had a variable here.)
    */
   readonly credentialEnv: string;
-  /**
-   * Legacy: the identity half of a two-part credential now comes from the
-   * profile's `companyId`; nothing reads this variable any more.
-   */
-  readonly identityEnv?: string;
   /** OAuth token endpoint, for providers that exchange a client secret. */
   readonly tokenUrl?: string;
 }
@@ -126,18 +117,15 @@ export const PROVIDER_DEFAULTS: Readonly<
   pressable: {
     apiBaseUrl: DEFAULT_PRESSABLE_API_BASE_URL,
     credentialEnv: DEFAULT_PRESSABLE_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_PRESSABLE_CLIENT_ID_ENV,
     tokenUrl: DEFAULT_PRESSABLE_TOKEN_URL,
   },
   wpengine: {
     apiBaseUrl: DEFAULT_WPENGINE_API_BASE_URL,
     credentialEnv: DEFAULT_WPENGINE_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_WPENGINE_API_USER_ID_ENV,
   },
   rocketnet: {
     apiBaseUrl: DEFAULT_ROCKETNET_API_BASE_URL,
     credentialEnv: DEFAULT_ROCKETNET_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_ROCKETNET_USERNAME_ENV,
   },
   hostinger: {
     apiBaseUrl: DEFAULT_HOSTINGER_API_BASE_URL,
@@ -158,12 +146,10 @@ export const PROVIDER_DEFAULTS: Readonly<
   cpanel: {
     apiBaseUrl: DEFAULT_CPANEL_API_BASE_URL,
     credentialEnv: DEFAULT_CPANEL_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_CPANEL_USERNAME_ENV,
   },
   whm: {
     apiBaseUrl: DEFAULT_WHM_API_BASE_URL,
     credentialEnv: DEFAULT_WHM_CREDENTIAL_ENV,
-    identityEnv: DEFAULT_WHM_USERNAME_ENV,
   },
 };
 
@@ -180,37 +166,23 @@ export function defaultCredentialEnv(provider: ProviderKind): string {
 }
 
 /**
- * Where a credential reference points. A plaintext secret is never one of the
- * options: `stored` keeps an opaque id whose secret lives in HQ's credential
- * store (the Workspace Durable Object's AES-GCM table) — DESIGN section 5.
+ * Where a credential lives. There is exactly one place: `stored` keeps an opaque
+ * id whose secret is an AES-GCM record in the Workspace Durable Object's
+ * credential table (DESIGN section 5). A plaintext secret is never a field, and
+ * there is no reference to an environment variable or a file: either would let a
+ * signed-in member name any Worker secret and have HQ send it to a provider URL
+ * they control.
  *
- * **Only `stored` references are accepted** by the parser, the resolver, the
- * factory and the provider service. The `env` and `file` members stay in this
- * type for the moment because other modules still switch over them
- * (`web/views/types.ts`, `cloudflare/do/stores/core-policy.ts`); they can never
- * be produced by anything that validates, and the integrator narrows the type to
- * `stored` once those switches are gone.
+ * The type is a single member, so nothing can switch over a variant that cannot
+ * exist. Values that arrive from outside the type system (a stored row, a posted
+ * form, a JavaScript caller) are checked where they enter: `parseCredentialRef`
+ * here, `requireStoredReference` before a row is written and `resolveCredential`
+ * before a secret is read. Each refuses anything else by its type name, without
+ * echoing the variable or path it carried.
  */
-export type CredentialRef =
-  | { readonly type: "env"; readonly name: string }
-  | { readonly type: "file"; readonly path: string }
-  | { readonly type: "stored"; readonly id: string };
-
-export type CredentialRefType = CredentialRef["type"];
-
-export const CREDENTIAL_REF_TYPES = ["env", "file", "stored"] as const;
-
-/** The reference types that are accepted: `stored` only. */
-export const ACCEPTED_CREDENTIAL_REF_TYPES = ["stored"] as const;
-
-/** @deprecated An `env` reference is refused everywhere; test fixtures only. */
-export function envCredential(name: string): CredentialRef {
-  return { type: "env", name };
-}
-
-/** @deprecated A `file` reference is refused everywhere; test fixtures only. */
-export function fileCredential(path: string): CredentialRef {
-  return { type: "file", path };
+export interface CredentialRef {
+  readonly type: "stored";
+  readonly id: string;
 }
 
 export function storedCredential(id: string): CredentialRef {
@@ -219,18 +191,7 @@ export function storedCredential(id: string): CredentialRef {
 
 /** Non-secret description of where a credential lives, safe for any output. */
 export function credentialSource(credential: CredentialRef): string {
-  switch (credential.type) {
-    case "env":
-      return `env:${credential.name}`;
-    case "file":
-      return `file:${credential.path}`;
-    case "stored":
-      return `stored:${credential.id}`;
-    default: {
-      const unexpected: never = credential;
-      return String(unexpected);
-    }
-  }
+  return `stored:${credential.id}`;
 }
 
 export interface HostingProfile {
@@ -269,10 +230,11 @@ export interface SavedPush {
 }
 
 /**
- * The `config.json` document. There is deliberately no `siteProfiles` field:
- * HQ never holds a site credential (boundary rule). Unknown fields — including
- * a stray `siteProfiles` left over from a hand-migrated `config.toml` — are
- * ignored on load and dropped on the next save.
+ * The workspace configuration document: the hosting accounts and saved pushes,
+ * as the Durable Object's `hosting_profiles` and `saved_pushes` rows assemble
+ * them. There is deliberately no `siteProfiles` field: HQ never holds a site
+ * credential (boundary rule). Unknown fields — including a stray `siteProfiles`
+ * from the Go predecessor — are ignored on load and dropped on the next save.
  */
 export interface ConfigDocument {
   readonly version: typeof CONFIG_FORMAT_VERSION;
@@ -398,7 +360,7 @@ function optionalBoolean(
   return value;
 }
 
-/** Names double as map keys, lock keys, and keychain account components. */
+/** Names double as map keys and as lock keys (`hosting-profile:<name>`). */
 export function validateProfileName(name: string): string {
   const normalized = name.normalize("NFC");
   if (
@@ -465,9 +427,9 @@ function parseApiBaseUrl(
  * else looks at them. Only the reference *type* is reported back; an
  * environment-variable name or a file path is never echoed.
  *
- * A `value` field is rejected outright rather than ignored: legacy
- * `config.toml` stored secrets inline, and silently dropping one would leave
- * the operator believing the secret was migrated.
+ * A `value` field is rejected outright rather than ignored: the Go
+ * predecessor stored secrets inline, and silently dropping one would leave the
+ * operator believing the secret was migrated.
  */
 export function parseCredentialRef(
   value: unknown,
@@ -482,7 +444,8 @@ export function parseCredentialRef(
   }
   const type = requireString(record, "type", path);
   if (type !== "stored") {
-    const known = (CREDENTIAL_REF_TYPES as readonly string[]).includes(type);
+    // The two kinds the desktop build accepted get a sentence of their own.
+    const known = type === "env" || type === "file";
     throw new CliError(
       "schema_validation_failed",
       known
@@ -535,15 +498,6 @@ export function parseHostingProfile(
           ),
         }),
   };
-}
-
-export function isHostingProfile(value: unknown): value is HostingProfile {
-  try {
-    parseHostingProfile(value, "hostingProfile");
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -601,15 +555,6 @@ export function parseSavedPush(
     pushFiles: optionalBoolean(record, "pushFiles", path),
     searchReplace: optionalBoolean(record, "searchReplace", path),
   };
-}
-
-export function isSavedPush(value: unknown): value is SavedPush {
-  try {
-    parseSavedPush(value, "push");
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function parseRecordOf<T>(

@@ -46,9 +46,6 @@ import { JOB_STREAM_MAX_MS } from "../views/job-progress.js";
 
 export { JOB_STREAM_MAX_MS };
 
-/** Default gap between two reads of a job row while a stream is open. */
-export const JOB_STREAM_POLL_MS = 1_000;
-
 /** The signed-in user of this request (the route context always carries one). */
 export function actorOf(context: RouteContext): Actor {
   return context.actor;

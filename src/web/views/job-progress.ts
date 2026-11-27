@@ -43,11 +43,6 @@ export function isActiveStatus(status: JobStatusName): boolean {
   return status === "queued" || status === "running" || status === "observing";
 }
 
-/** The job will not change by itself any more (an operator may still settle `needs_verification`). */
-export function isSettledStatus(status: JobStatusName): boolean {
-  return status === "succeeded" || status === "failed";
-}
-
 /**
  * Whether the page should keep a progress stream open for this status. An
  * unconfirmed job is only worth watching when something can still settle it

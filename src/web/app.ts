@@ -60,6 +60,7 @@
  * has already committed a 200.
  */
 
+import { actorKey, type Actor } from "../cloudflare/actor.js";
 import type {
   DashboardAppPort,
   DashboardRequestContext,
@@ -97,6 +98,10 @@ import {
   type HostingToolsService,
 } from "./services/hosting-tools.js";
 import type { ProviderService } from "./services/providers.js";
+import {
+  createMemoryRemovalPlans,
+  type ProviderRemovalPlans,
+} from "./services/removal-plans.js";
 import type { PushExecutionService } from "./services/push-execution.js";
 import { createPushService, type PushService } from "./services/pushes.js";
 import type { RestoreService } from "./services/restore.js";
@@ -146,6 +151,13 @@ export interface DashboardAppDependencies {
 
   /** The provider-profile service. Injected; see the module comment for `onMutated`. */
   readonly providers: ProviderService;
+  /**
+   * The one-use confirmations of "Remove hosting account". Optional: the app
+   * builds an in-isolate one (`createMemoryRemovalPlans`) once, when it is
+   * created. A composition root that wants a plan to survive a Durable Object
+   * eviction passes `createStoredRemovalPlans(runtime.confirmations)`.
+   */
+  readonly removalPlans?: ProviderRemovalPlans;
   /** The Novamira-setup job service. Injected. */
   readonly setupJobs: SetupJobService;
   /** The push planning/execution service. Injected. */
@@ -178,6 +190,7 @@ export interface DashboardAppDependencies {
 
 /** The dependencies plus the services this app builds itself. */
 export interface DashboardAppServices extends DashboardAppDependencies {
+  readonly removalPlans: ProviderRemovalPlans;
   readonly sites: SitesService;
   readonly pushes: PushService;
   readonly hostingTools: HostingToolsService;
@@ -225,6 +238,11 @@ export function createAppServices(
     ...dependencies,
     sourceUrl,
     ...(publicOrigin === undefined ? {} : { publicOrigin }),
+    // Built here, once, and never in `createRouteContext`: the context is built
+    // per request and a plan kept in it would be gone before it is confirmed.
+    removalPlans:
+      dependencies.removalPlans ??
+      createMemoryRemovalPlans({ now: dependencies.now }),
     sites,
     pushes: createPushService({
       store: dependencies.config,
@@ -279,6 +297,7 @@ export function createRouteContext(
     signal: request.signal,
     now: app.now,
     providers: app.providers,
+    removalPlans: app.removalPlans,
     sites: app.sites,
     pushes: app.pushes,
     setupJobs: app.setupJobs,
@@ -298,6 +317,37 @@ export function createRouteContext(
 /* -------------------------------------------------------------------------- */
 /* The app                                                                    */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * The signed-in member must be present and well formed before any handler is
+ * built. The Durable Object verifies the actor from the Worker's signed headers
+ * before the app runs, so a context without one is a deployment bug, never a
+ * visitor: it fails closed (500) instead of running a handler as nobody. The
+ * value is checked as `unknown` because it crosses a runtime boundary the type
+ * system cannot see.
+ */
+function requireDashboardActor(actor: unknown): void {
+  const candidate = (actor ?? undefined) as Partial<Actor> | undefined;
+  if (
+    typeof candidate !== "object" ||
+    candidate.channel !== "dashboard" ||
+    typeof candidate.tid !== "string" ||
+    typeof candidate.oid !== "string"
+  )
+    throw unusableActor();
+  try {
+    actorKey({ tid: candidate.tid, oid: candidate.oid });
+  } catch {
+    throw unusableActor();
+  }
+}
+
+function unusableActor(): CliError {
+  return new CliError(
+    "internal_error",
+    "The dashboard request carries no usable signed-in user.",
+  );
+}
 
 function requireToken(request: DashboardRequest, expected: string): boolean {
   const presented = request.headers[DASHBOARD_TOKEN_HEADER.toLowerCase()];
@@ -351,6 +401,7 @@ export function createDashboardApp(
   ): Promise<DashboardResponse> => {
     let table: readonly Route[];
     try {
+      requireDashboardActor(context.actor);
       if (context.csrfToken.length < MIN_CSRF_TOKEN_LENGTH) {
         throw new CliError(
           "internal_error",

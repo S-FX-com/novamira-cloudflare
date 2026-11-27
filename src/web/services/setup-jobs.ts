@@ -25,12 +25,8 @@
  * **Nothing here renders.** A service may not import a view; `views/setup.ts`
  * turns a {@link SetupJobSnapshot} into markup.
  *
- * ### Legacy members
- *
- * `snapshot`, `latestForTarget` and `shutdown` exist only because
- * `src/web/routes.ts` and `src/web/server.ts` (not part of this slice) still
- * call them. They hold no state and answer "nothing": the page loaders must move
- * to `getFor` / `latestFor` (see the hand-off notes), after which the three go.
+ * Every method takes the acting member explicitly: the service holds no state
+ * and has no notion of a "current" user.
  */
 
 import { CliError } from "../../errors.js";
@@ -38,7 +34,6 @@ import type { Actor } from "../../cloudflare/actor.js";
 import type { DashboardHostingOperations } from "../../cloudflare/jobs/operations.js";
 import type { JobDetail } from "../../cloudflare/jobs/operations.js";
 import type { JobEventView, JobStatusName } from "../../cloudflare/ops-port.js";
-import { JOB_LIMITS } from "../../cloudflare/do/stores/jobs.js";
 import { asRecord } from "../../json.js";
 import type { NovamiraSetupResult } from "../../provisioning/index.js";
 
@@ -117,39 +112,12 @@ export interface SetupJobService {
     id: string,
     outcome: "succeeded" | "failed",
   ): Promise<SetupJobSnapshot>;
-
-  /** Legacy: holds no state; still read by `routes.ts`. Always `undefined`. */
-  snapshot(id: string): SetupJobSnapshot | undefined;
-  /** Legacy: holds no state; still read by `routes.ts`. Always `undefined`. */
-  latestForTarget(profile: string, envId: string): SetupJobSnapshot | undefined;
-  /** Legacy: nothing to stop; jobs belong to the alarm, not to this process. */
-  shutdown(): Promise<void>;
 }
 
 export interface SetupJobServiceOptions {
   /** The durable engine's operations. Without it every call is `provider_unsupported`. */
   readonly operations?: DashboardHostingOperations;
-  /** Legacy: ignored; the in-process runner's inputs, still passed by `server.ts`. */
-  readonly hosting?: unknown;
-  /** Legacy: ignored. */
-  readonly environment?: unknown;
-  /** Legacy: ignored. */
-  readonly fetch?: unknown;
-  /** Legacy: ignored. */
-  readonly now?: unknown;
-  /** Legacy: ignored. */
-  readonly randomId?: unknown;
-  /** Legacy: ignored. */
-  readonly maxJobs?: unknown;
-  /** Legacy: ignored. */
-  readonly maxEvents?: unknown;
-  /** Legacy: ignored. */
-  readonly provision?: unknown;
 }
-
-/** Display of the retention the store applies (kept as exports for the barrels). */
-export const MAX_JOBS: number = JOB_LIMITS.maxActive.setup;
-export const MAX_EVENTS: number = JOB_LIMITS.maxEventsPerJob;
 
 /* -------------------------------------------------------------------------- */
 /* Mapping                                                                     */
@@ -266,9 +234,5 @@ export function createSetupJobService(
       if (job === undefined) throw new CliError("not_found", "Not found.");
       return job;
     },
-
-    snapshot: () => undefined,
-    latestForTarget: () => undefined,
-    shutdown: () => Promise.resolve(),
   };
 }

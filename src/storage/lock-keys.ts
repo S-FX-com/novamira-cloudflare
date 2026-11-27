@@ -4,16 +4,16 @@
 /**
  * Lock key vocabulary shared by every `LockManager` implementation.
  *
- * Platform-neutral on purpose (no `node:fs`, no imports at all): the desktop
- * `ProfileLockManager` and the Workspace Durable Object's keyed mutex must agree
- * on key names byte for byte, because the keys are the contract — they decide
- * which operations exclude each other.
+ * Platform-neutral on purpose (no `node:fs`, no imports at all): every
+ * `LockManager` implementation and every caller must agree on key names byte
+ * for byte, because the keys are the contract — they decide which operations
+ * exclude each other.
  */
 
 /**
  * Lock key that serialises whole-config reads and writes (as opposed to the
- * per-hosting-profile keys). Desktop only: in the Durable Object this lock
- * collapses into one synchronous SQL transaction and is never a lock key.
+ * per-hosting-profile keys). The Durable Object's configuration changes are one
+ * synchronous SQL transaction, so this key is reserved and never taken.
  */
 export const CONFIG_LOCK_KEY = "config";
 

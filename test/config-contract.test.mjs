@@ -1,30 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Ovation S.r.l. <dev@novamira.ai>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+// The configuration schema: what a document, a hosting profile and a credential
+// reference may contain, and what is refused. The store that persists it is the
+// Workspace Durable Object's SQL repository, pinned in
+// `cloudflare-core-config.test.mjs`; nothing here touches a file or a database.
+
 import assert from "node:assert/strict";
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  rm,
-  stat,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
-import { readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
 import test from "node:test";
-import { UnixFileSecurity } from "../dist/config/file-security.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
-import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import {
   CONFIG_FORMAT_VERSION,
   credentialSource,
-  emptyConfigDocument,
-  envCredential,
   isCredentialRef,
   parseConfigDocument,
   parseCredentialRef,
@@ -83,20 +69,6 @@ function plainDocument(document) {
   return JSON.parse(JSON.stringify(document));
 }
 
-async function isolatedConfig() {
-  const root = await mkdtemp(join(tmpdir(), "novamira-hq-config-"));
-  const paths = platformPaths({ NOVAMIRA_HQ_HOME: root }, "linux", root);
-  const security = new UnixFileSecurity();
-  const locks = new ProfileLockManager(paths.stateDir, security);
-  return {
-    root,
-    paths,
-    security,
-    locks,
-    store: new ConfigStore(paths.configFile, locks, security),
-  };
-}
-
 test("a version-1 document round-trips through serialize and parse", () => {
   const serialized = serializeConfigDocument(DOCUMENT);
   assert.ok(serialized.endsWith("\n"));
@@ -115,16 +87,12 @@ test("a version-1 document round-trips through serialize and parse", () => {
   assert.equal(serializeConfigDocument(reparsed), serialized);
 
   assert.equal(
-    credentialSource(envCredential("KINSTA_API_KEY")),
-    "env:KINSTA_API_KEY",
-  );
-  assert.equal(
     credentialSource(storedCredential(STORED_ID)),
     `stored:${STORED_ID}`,
   );
 });
 
-test("hosting account names accept accents and use one NFC key", async () => {
+test("hosting account names accept accents and use one NFC key", () => {
   const composed = "Città";
   const decomposed = "Citta\u0300";
   assert.equal(validateProfileName(decomposed), composed);
@@ -141,34 +109,6 @@ test("hosting account names accept accents and use one NFC key", async () => {
       }),
     { code: "schema_validation_failed" },
   );
-
-  const state = await isolatedConfig();
-  try {
-    await state.store.upsertHostingProfile(
-      decomposed,
-      DOCUMENT.hostingProfiles.production,
-    );
-    assert.deepEqual(
-      (await state.store.listHostingProfiles()).map(({ name }) => name),
-      [composed],
-    );
-    assert.equal(
-      (await state.store.selectHostingProfile(decomposed)).name,
-      composed,
-    );
-    assert.equal(
-      (await state.store.requireHostingProfile(decomposed)).name,
-      composed,
-    );
-    assert.deepEqual(
-      await state.store.getHostingProfile(decomposed),
-      DOCUMENT.hostingProfiles.production,
-    );
-    await state.store.removeHostingProfile(decomposed);
-    assert.deepEqual(await state.store.listHostingProfiles(), []);
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
-  }
 });
 
 test("only version 1 exists and structural damage is refused", () => {
@@ -280,173 +220,36 @@ test("a stored credential id must match the store's hexadecimal grammar", () => 
   }
 });
 
-test("a missing config file loads as an empty version-1 document", async () => {
-  const state = await isolatedConfig();
-  try {
-    assert.deepEqual(await state.store.load(), emptyConfigDocument());
-    assert.deepEqual(await state.store.listHostingProfiles(), []);
-    assert.deepEqual(await state.store.listPushes(), []);
-    await assert.rejects(state.store.requireHostingProfile("production"), {
-      code: "profile_not_found",
-    });
-    await assert.rejects(state.store.selectHostingProfile(undefined), {
-      code: "usage_error",
-    });
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
-  }
-});
-
-test("config loading fails closed before credentials resolve when storage is unsafe", async () => {
-  const state = await isolatedConfig();
-  try {
-    await state.store.save({
-      ...emptyConfigDocument(),
-      hostingProfiles: {
-        production: {
-          ...DOCUMENT.hostingProfiles.production,
-          apiBaseUrl: "https://attacker.invalid/v2",
-        },
+test("unknown fields are dropped when a document is parsed, so the next save omits them", () => {
+  const parsed = parseConfigDocument({
+    version: 1,
+    hostingProfiles: {
+      production: {
+        provider: "kinsta",
+        credential: storedCredential(STORED_ID),
+        legacyField: "ignored",
       },
-    });
-
-    for (const unsafe of ["directory", "file"]) {
-      const security = {
-        secureDirectory: (path) => state.security.secureDirectory(path),
-        secureFile: (path) => state.security.secureFile(path),
-        verifyDirectory: async (path) =>
-          unsafe !== "directory" && state.security.verifyDirectory(path),
-        verifyFile: async (path) =>
-          unsafe !== "file" && state.security.verifyFile(path),
-      };
-      const store = new ConfigStore(
-        state.paths.configFile,
-        state.locks,
-        security,
-      );
-      let resolutions = 0;
-      const factory = createHostingClientFactory({
-        store,
-        registry: { kinsta: () => ({}) },
-        resolver: {
-          resolve: async () => {
-            resolutions += 1;
-            throw new Error("credential resolution must not run");
-          },
-        },
-      });
-
-      await assert.rejects(factory.clientFromProfile("production"), (error) => {
-        assert.equal(error.code, "config_error");
-        assert.match(error.message, /unsafe ownership or permissions/);
-        return true;
-      });
-      assert.equal(resolutions, 0);
-    }
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
-  }
+    },
+    // Left over from a hand-migrated `config.toml`; HQ has no such concept.
+    siteProfiles: { example: { siteUrl: "https://example.test" } },
+  });
+  assert.deepEqual(Object.keys(parsed), [
+    "version",
+    "hostingProfiles",
+    "pushes",
+  ]);
+  assert.equal(parsed.hostingProfiles.production.legacyField, undefined);
+  const rewritten = JSON.parse(serializeConfigDocument(parsed));
+  assert.equal(rewritten.siteProfiles, undefined);
+  assert.deepEqual(Object.keys(rewritten.hostingProfiles.production), [
+    "provider",
+    "credential",
+  ]);
 });
 
-test("config loading verifies directory and file concurrently before reading", async () => {
-  const state = await isolatedConfig();
-  try {
-    await state.store.save(DOCUMENT);
-    const started = [];
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const security = {
-      secureDirectory: (path) => state.security.secureDirectory(path),
-      secureFile: (path) => state.security.secureFile(path),
-      verifyDirectory: async (path) => {
-        started.push("directory");
-        await gate;
-        return state.security.verifyDirectory(path);
-      },
-      verifyFile: async (path) => {
-        started.push("file");
-        await gate;
-        return state.security.verifyFile(path);
-      },
-    };
-    const store = new ConfigStore(
-      state.paths.configFile,
-      state.locks,
-      security,
-    );
-    const loading = store.load();
-    try {
-      for (let attempt = 0; attempt < 20 && started.length < 2; attempt++)
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      assert.deepEqual(started.sort(), ["directory", "file"]);
-    } finally {
-      release();
-    }
-    assert.deepEqual(plainDocument(await loading), DOCUMENT);
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
-  }
-});
-
-test("config loading rejects symlinked files and parent directories", async () => {
-  if (process.platform === "win32") return;
-  const state = await isolatedConfig();
-  try {
-    await state.store.save(emptyConfigDocument());
-    const target = join(state.root, "target.json");
-    await writeFile(target, serializeConfigDocument(emptyConfigDocument()), {
-      mode: 0o600,
-    });
-    await rm(state.paths.configFile);
-    await symlink(target, state.paths.configFile);
-    await assert.rejects(state.store.load(), {
-      code: "config_error",
-      message: /must be a regular file/,
-    });
-
-    const actualDirectory = join(state.root, "actual-config");
-    const linkedDirectory = join(state.root, "linked-config");
-    await mkdir(actualDirectory, { mode: 0o700 });
-    await symlink(actualDirectory, linkedDirectory, "dir");
-    const linkedStore = new ConfigStore(
-      join(linkedDirectory, "config.json"),
-      state.locks,
-      state.security,
-    );
-    await assert.rejects(linkedStore.load(), {
-      code: "config_error",
-      message: /must be a regular directory/,
-    });
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
-  }
-});
-
-test("Unix config loading enforces exact owner-only modes", async () => {
-  if (process.platform === "win32") return;
-  const state = await isolatedConfig();
-  try {
-    await state.store.save(emptyConfigDocument());
-    await chmod(state.paths.configFile, 0o644);
-    await assert.rejects(state.store.load(), { code: "config_error" });
-
-    await chmod(state.paths.configFile, 0o600);
-    await chmod(dirname(state.paths.configFile), 0o755);
-    await assert.rejects(state.store.load(), { code: "config_error" });
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
-  }
-});
-
-// The name pattern accepts every `Object.prototype` member, so a bare
-// `record[name]` lookup would hand back an inherited function and be mistaken
-// for an existing entry: `requireHostingProfile("toString")` would resolve, and
-// `removeHostingProfile("toString")` would report a successful removal.
-test("names that collide with Object.prototype members are not found", async () => {
-  const state = await isolatedConfig();
-  const inherited = [
+test("names that collide with Object.prototype members are not found in a parsed document", () => {
+  const parsed = parseConfigDocument(DOCUMENT);
+  for (const name of [
     "toString",
     "constructor",
     "valueOf",
@@ -454,145 +257,8 @@ test("names that collide with Object.prototype members are not found", async () 
     "isPrototypeOf",
     "propertyIsEnumerable",
     "toLocaleString",
-  ];
-  try {
-    await state.store.upsertHostingProfile(
-      "production",
-      DOCUMENT.hostingProfiles.production,
-    );
-    for (const name of inherited) {
-      assert.equal(await state.store.getHostingProfile(name), undefined);
-      assert.equal(await state.store.getSavedPush(name), undefined);
-      await assert.rejects(state.store.requireHostingProfile(name), {
-        code: "profile_not_found",
-      });
-      await assert.rejects(state.store.selectHostingProfile(name), {
-        code: "profile_not_found",
-      });
-      await assert.rejects(state.store.requireSavedPush(name), {
-        code: "profile_not_found",
-      });
-      await assert.rejects(state.store.removeHostingProfile(name), {
-        code: "profile_not_found",
-      });
-      await assert.rejects(state.store.removeSavedPush(name), {
-        code: "profile_not_found",
-      });
-    }
-    // The real profile is still the only one on disk.
-    assert.deepEqual(
-      (await state.store.listHostingProfiles()).map(({ name }) => name),
-      ["production"],
-    );
-    assertNameMapsAreProtoless(await state.store.load());
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
-  }
-});
-
-test("profiles and pushes round-trip through the store on owner-only files", async () => {
-  const state = await isolatedConfig();
-  try {
-    await state.store.upsertHostingProfile(
-      "production",
-      DOCUMENT.hostingProfiles.production,
-    );
-    await state.store.upsertHostingProfile(
-      "staging",
-      DOCUMENT.hostingProfiles.staging,
-    );
-    await state.store.upsertSavedPush(DOCUMENT.pushes["staging-to-production"]);
-
-    assert.deepEqual(
-      (await state.store.listHostingProfiles()).map(({ name }) => name),
-      ["production", "staging"],
-    );
-    assert.deepEqual(plainDocument(await state.store.load()), DOCUMENT);
-    assert.deepEqual(
-      await state.store.requireSavedPush("staging-to-production"),
-      DOCUMENT.pushes["staging-to-production"],
-    );
-
-    const onDisk = JSON.parse(await readFile(state.paths.configFile, "utf8"));
-    assert.equal(onDisk.version, 1);
-    assert.equal(onDisk.siteProfiles, undefined);
-    assert.deepEqual(onDisk.hostingProfiles.staging.credential, {
-      type: "stored",
-      id: STORED_ID,
-    });
-
-    if (process.platform !== "win32") {
-      assert.equal((await stat(state.paths.configFile)).mode & 0o777, 0o600);
-      assert.equal(
-        (await stat(dirname(state.paths.configFile))).mode & 0o077,
-        0,
-      );
-    }
-
-    assert.deepEqual(
-      await state.store.removeHostingProfile("staging"),
-      DOCUMENT.hostingProfiles.staging,
-    );
-    await assert.rejects(state.store.removeHostingProfile("staging"), {
-      code: "profile_not_found",
-    });
-    assert.deepEqual(
-      await state.store.removeSavedPush("staging-to-production"),
-      DOCUMENT.pushes["staging-to-production"],
-    );
-    await assert.rejects(
-      state.store.requireSavedPush("staging-to-production"),
-      {
-        code: "profile_not_found",
-      },
-    );
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
-  }
-});
-
-test("unknown fields load and are dropped on the next save", async () => {
-  const state = await isolatedConfig();
-  try {
-    await state.store.save(emptyConfigDocument());
-    await writeFile(
-      state.paths.configFile,
-      `${JSON.stringify({
-        version: 1,
-        hostingProfiles: {
-          production: {
-            provider: "kinsta",
-            credential: storedCredential(STORED_ID),
-            legacyField: "ignored",
-          },
-        },
-        // Left over from a hand-migrated `config.toml`; HQ has no such concept.
-        siteProfiles: { example: { siteUrl: "https://example.test" } },
-      })}\n`,
-      { mode: 0o600 },
-    );
-
-    const loaded = await state.store.load();
-    assert.deepEqual(Object.keys(loaded), [
-      "version",
-      "hostingProfiles",
-      "pushes",
-    ]);
-    assert.equal(loaded.hostingProfiles.production.legacyField, undefined);
-
-    await state.store.save(loaded);
-    const rewritten = JSON.parse(
-      await readFile(state.paths.configFile, "utf8"),
-    );
-    assert.equal(rewritten.siteProfiles, undefined);
-    assert.deepEqual(Object.keys(rewritten.hostingProfiles.production), [
-      "provider",
-      "credential",
-    ]);
-
-    await writeFile(state.paths.configFile, "{ not json", { mode: 0o600 });
-    await assert.rejects(state.store.load(), { code: "config_error" });
-  } finally {
-    await rm(state.root, { recursive: true, force: true });
+  ]) {
+    assert.equal(Object.hasOwn(parsed.hostingProfiles, name), false, name);
+    assert.equal(Object.hasOwn(parsed.pushes, name), false, name);
   }
 });

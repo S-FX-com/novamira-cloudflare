@@ -78,13 +78,6 @@ export type JsonValue =
  */
 export const DASHBOARD_TOKEN_HEADER = "X-Novamira-Dashboard-Token";
 
-/** Clipboard payload is always a literal, never executable source. */
-export function copyText(value: string): Expr {
-  return makeExpr(
-    `window.novamiraUi.copy(${jsString(value).source}, document.activeElement)`,
-  );
-}
-
 /** Copy an already-rendered report; feedback stays beside its button. */
 export function copyReport(reportId: string, feedbackId: string): Expr {
   return makeExpr(`(() => {

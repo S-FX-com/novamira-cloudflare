@@ -3,19 +3,12 @@
 
 /**
  * Provider-profile mutation for the dashboard: upsert, remove, validate, and the
- * process-lifetime "last checked" map.
+ * per-instance "last checked" map.
  *
- * **What the Go did.** `upsertProvider` (`server.go:1334-1386`) took the
- * server's one `sync.Mutex`, loaded the config, wrote the profile — with the
- * credential **value in plaintext, inside `config.toml`**, via
- * `config.StoredCredential(req.CredentialValue)` — saved, and cleared the sites
- * cache. `removeProvider` (`:1388-1404`) did the same in reverse. There was no
- * credential store, no rollback, and no locking beyond that one process mutex.
- *
- * **What HQ does instead.** The secret never touches `config.json`. It goes to
- * `src/credentials/`, which fronts the OS keychain with an owner-only file
- * fallback, and the configuration records a `stored:<id>` *reference*. The
- * ordering is not negotiable:
+ * **The credential path.** The secret never touches the configuration. It goes
+ * to the credential store (an AES-GCM record in the Workspace Durable Object's
+ * SQLite, `src/cloudflare/do/stores/credentials.ts`), and the configuration
+ * records a `stored:<id>` *reference*. The ordering is not negotiable:
  *
  * > write the secret first, save the config last, so a failed save rolls the
  * > credential write back.
@@ -25,25 +18,26 @@
  * config write are one critical section and two dashboard requests for the same
  * profile queue instead of interleaving.
  *
- * **The `forgetSecret` behaviour is part of the ordering rule above:** an orphaned `stored`
- * record is deleted best-effort, and a failure to delete it becomes a warning
- * the caller can show, never a failed save. The configuration is already correct
- * at that point; an unreachable keychain must not undo it, but it must not pass
- * in silence either.
+ * **The `forgetSecret` behaviour is part of the ordering rule above:** an
+ * orphaned `stored` record is deleted best-effort, and a failure to delete it
+ * becomes a warning the caller can show, never a failed save. The configuration
+ * is already correct at that point; a failing credential store must not undo it,
+ * but it must not pass in silence either.
  *
- * **`lastChecked` is deliberately not persisted.** It is a plain `Map`, exactly
- * Go's `s.lastChecked` (`server.go:44-46`). An operator who restarts the
- * dashboard has not verified anything, and a stamp restored from disk would make
+ * **`lastChecked` is deliberately not persisted.** It is a plain `Map` that
+ * lives as long as the Durable Object instance that holds it, so it is empty
+ * again after an eviction. A member who has not verified anything in this
+ * instance's lifetime has not verified anything, and a restored stamp would make
  * the connection cell claim a success that no longer means anything. See
  * `views/types.ts` for why a stamp implies success and the failure path
- * deliberately does not record one.
+ * deliberately does not record one. Create the service once per instance.
  *
  * **`onMutated` flushes the sites cache.** It is called after every successful
- * upsert and remove, and `server.ts` wires it to `services/sites.ts`'s
- * `invalidate()` — Go's `clearSitesCacheLocked` (`server.go:1384`), on the same
- * two events. Without it a removed profile would keep answering the Sites page
- * from a warm cache for up to five minutes. It stays optional so this service
- * can be constructed in a test with no sites service in the graph.
+ * upsert and remove, and the composition root wires it to
+ * `services/sites.ts`'s `invalidate()`. Without it a removed profile would keep
+ * answering the Sites page from a warm cache for up to five minutes. It stays
+ * optional so this service can be constructed in a test with no sites service
+ * in the graph.
  */
 
 import {
@@ -113,9 +107,9 @@ export interface ProviderService {
 export interface ProviderServiceOptions {
   readonly store: ConfigRepository;
   readonly hosting: HostingClientFactory;
-  /** Lazy: building the credential store probes the OS keychain. */
+  /** Lazy, so a test that never saves a secret never builds the store. */
   readonly credentials: () => Promise<CredentialStore>;
-  /** Called after a successful upsert or remove; 6b-2 passes the cache flush. */
+  /** Called after a successful upsert or remove; the root passes the sites-cache flush. */
   readonly onMutated?: () => void;
 }
 
@@ -151,7 +145,7 @@ function samePanelAddress(stored: string, next: URL): boolean {
 
 /** The `stored` id a credential reference points at, or `undefined`. */
 function storedIdOf(credential: CredentialRef | undefined): string | undefined {
-  return credential?.type === "stored" ? credential.id : undefined;
+  return credential?.id;
 }
 
 export function createProviderService(
@@ -198,17 +192,11 @@ export function createProviderService(
         }
 
         // Hosted credential policy (DESIGN section 5): a credential is a typed
-        // secret held in the credential store, and nothing else. A named
-        // environment variable (the retired `credentialEnv` field) is refused,
-        // never honoured: it would let a member send any Worker secret to a
-        // provider address of their choosing. A submission that leaves the
-        // credential field empty keeps an existing profile's credential and is
-        // an error for a new one.
-        if (input.credentialEnv !== "")
-          throw new CliError(
-            "usage_error",
-            "Environment-variable credentials are not supported. Enter the provider credential so Novamira HQ can store it.",
-          );
+        // secret held in the credential store, and nothing else. There is no
+        // way to name an environment variable: the form has no such field and
+        // the parser reads none, so a posted `credentialEnv` is never seen. A
+        // submission that leaves the credential field empty keeps an existing
+        // profile's credential and is an error for a new one.
         let credential: CredentialRef;
         let secret: string | undefined;
         if (input.credentialValue !== "") {
@@ -220,11 +208,6 @@ export function createProviderService(
           throw new CliError(
             "usage_error",
             "Enter the provider credential before connecting.",
-          );
-        } else if (existing.credential.type !== "stored") {
-          throw new CliError(
-            "usage_error",
-            "This account has no stored credential. Enter the provider credential to replace it.",
           );
         } else if (
           existing.provider !== provider ||
@@ -350,9 +333,8 @@ export function createProviderService(
         };
 
         if (secret === undefined || nextStoredId === undefined) {
-          // No secret travelled: nothing to roll back, so no transaction. The
-          // credential store is not even constructed, which keeps a profile
-          // pointing at an environment variable from touching the keychain.
+          // No secret travelled: nothing to roll back, so no transaction, and
+          // the credential store is not even constructed.
           await saveConfig();
         } else {
           const id = nextStoredId;

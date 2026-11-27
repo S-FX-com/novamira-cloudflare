@@ -120,8 +120,8 @@ function scriptedFetch(script) {
   return impl;
 }
 
-function siteOf(raw, environment = {}) {
-  return normalizeSiteUrl(raw, environment, "--url");
+function siteOf(raw) {
+  return normalizeSiteUrl(raw, "--url");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -419,60 +419,183 @@ test("normalizeSiteUrl collapses and strips the path", () => {
   const blog = siteOf("https://example.com/blog/");
   assert.equal(blog.siteUrl, "https://example.com/blog");
   assert.equal(blog.origin, "https://example.com");
+  assert.equal(
+    siteOf("https://example.com//a//b/").siteUrl,
+    "https://example.com/a/b",
+  );
 
-  // 25: the port stays in the URL and never reaches the domain option.
-  const ported = siteOf("https://example.com:8443/x");
-  assert.equal(ported.siteUrl, "https://example.com:8443/x");
-  assert.equal(ported.host, "example.com");
+  // 25: the default port is not spelled out, and never reaches the domain option.
+  const explicit = siteOf("https://example.com:443/x");
+  assert.equal(explicit.siteUrl, "https://example.com/x");
+  assert.equal(explicit.host, "example.com");
+
+  // The host is lower-cased and a trailing dot is the same host.
+  assert.equal(
+    siteOf("https://Example.COM./Blog").siteUrl,
+    "https://example.com/Blog",
+  );
 });
 
-test("plain HTTP is loopback-only unless HQ's own opt-in is set", async () => {
-  // 26: loopback needs no opt-in and is not "insecure".
-  const local = siteOf("http://localhost:8080");
-  assert.equal(local.siteUrl, "http://localhost:8080");
-  assert.equal(local.insecure, false);
-  assert.equal(siteOf("http://127.0.0.1:8080").insecure, false);
-  // RFC 6761 loopback subdomains, as the bundled site CLI accepts them.
-  const sub = siteOf("http://mysite.localhost");
-  assert.equal(sub.siteUrl, "http://mysite.localhost");
-  assert.equal(sub.insecure, false);
-  assert.equal(siteOf("http://MySite.Localhost.").insecure, false);
-  await raised(
-    () => siteOf("http://localhost.example.com"),
-    "a public host that merely starts with localhost",
-  );
-  // .local is mDNS, not loopback: HTTPS only, with guidance for Local users.
-  const mdns = await raised(
-    () => siteOf("http://mysite.local"),
-    "a .local host over HTTP",
-  );
-  assert.equal(mdns.code, "usage_error");
-  assert.match(mdns.message, /need HTTPS/);
-  assert.match(mdns.message, /https:\/\/mysite\.local\./);
-  assert.equal(siteOf("https://mysite.local").siteUrl, "https://mysite.local");
+/**
+ * Hosted HQ contacts the address a member types from a shared service, so the
+ * site URL policy is the egress policy applied at input time (DESIGN section 8).
+ * What the desktop build accepted and the hosted one refuses, each pinned.
+ */
+const REFUSED_SITE_URLS = {
+  "plain HTTP, whatever the host": [
+    "http://example.com",
+    "http://staging.example.com",
+    "http://site.example.test:8080",
+    "HTTP://EXAMPLE.COM",
+  ],
+  "loopback over plain HTTP, the desktop exception": [
+    "http://localhost",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+    "http://mysite.localhost",
+    "http://[::1]:8080",
+  ],
+  "localhost and its subdomains over HTTPS": [
+    "https://localhost",
+    "https://LOCALHOST",
+    "https://localhost.",
+    "https://mysite.localhost",
+    "https://a.b.localhost",
+  ],
+  "IPv4 literals in every encoding": [
+    "https://127.0.0.1",
+    "https://127.1",
+    "https://0x7f.0.0.1",
+    "https://0x7f000001",
+    "https://2130706433",
+    "https://017700000001",
+    "https://0177.0.0.1",
+    "https://0.0.0.0",
+    "https://10.0.0.5",
+    "https://172.16.0.1",
+    "https://192.168.1.10",
+    "https://169.254.169.254",
+    "https://100.64.0.1",
+    "https://8.8.8.8",
+    "https://1.1.1.1.",
+  ],
+  "IPv6 literals in every form": [
+    "https://[::1]",
+    "https://[0:0:0:0:0:0:0:1]",
+    "https://[::ffff:127.0.0.1]",
+    "https://[::ffff:7f00:1]",
+    "https://[fe80::1]",
+    "https://[fd00::1]",
+    "https://[2001:4860:4860::8888]",
+  ],
+  "mDNS, internal and reserved names": [
+    "https://mysite.local",
+    "https://MySite.LOCAL.",
+    "https://printer.internal",
+    "https://metadata.google.internal",
+    "https://thing.localdomain",
+    "https://intranet",
+  ],
+  "wildcard DNS that resolves to an address chosen by the typist": [
+    "https://127.0.0.1.nip.io",
+    "https://anything.sslip.io",
+    "https://anything.localtest.me",
+  ],
+  "a port other than 443": [
+    "https://example.com:8443",
+    "https://example.com:8443/x",
+    "https://example.com:2083",
+    "https://example.com:8080/blog",
+    "https://example.com:80",
+  ],
+  userinfo: [
+    "https://admin:hunter2@example.com",
+    "https://admin@example.com",
+    "https://:hunter2@example.com",
+  ],
+  "a bare host that is one of the above": [
+    "localhost",
+    "localhost:8080",
+    "127.0.0.1",
+    "127.0.0.1:8080",
+    "mysite.local",
+    "example.com:8443",
+    "intranet",
+  ],
+};
 
-  // 27: a public host over HTTP needs the opt-in, and is flagged when accepted.
-  const refused = await raised(
+test("normalizeSiteUrl refuses every destination the hosted service cannot or must not reach", async () => {
+  let checked = 0;
+  for (const [reason, urls] of Object.entries(REFUSED_SITE_URLS)) {
+    for (const raw of urls) {
+      for (const source of ["--url", "wp option get home"]) {
+        const error = await raised(
+          () => normalizeSiteUrl(raw, source),
+          `${reason}: ${raw}`,
+        );
+        assert.equal(error.code, "usage_error", `${reason}: ${raw}`);
+        assert.equal(error.retryable, false);
+        assert.equal(error.details.source, source);
+        // A rejected URL never carries its credential into the diagnostic.
+        assert.doesNotMatch(
+          JSON.stringify({ message: error.message, details: error.details }),
+          /hunter2|admin@/,
+          `${reason}: ${raw}`,
+        );
+        checked += 1;
+      }
+    }
+  }
+  assert.ok(checked > 100, `the table drove ${String(checked)} refusals`);
+});
+
+test("plain HTTP is never accepted, and the old opt-in changes nothing", async () => {
+  // `NOVAMIRA_HQ_ALLOW_INSECURE_HTTP` let the desktop build talk to a staging
+  // site over http. Nothing a caller passes can relax the policy now: not that
+  // variable, not the site CLI's own, not an environment that names a host.
+  const plain = await raised(
     () => siteOf("http://staging.example.com"),
     "http without opt-in",
   );
-  assert.equal(refused.code, "usage_error");
-  assert.match(refused.message, /NOVAMIRA_HQ_ALLOW_INSECURE_HTTP=1/);
+  assert.equal(plain.code, "usage_error");
+  assert.match(plain.message, /must use https/);
+  for (const environment of [
+    { NOVAMIRA_HQ_ALLOW_INSECURE_HTTP: "1" },
+    { NOVAMIRA_ALLOW_INSECURE_HTTP: "1" },
+    { NOVAMIRA_HQ_ALLOW_INSECURE_HTTP: "true", NOVAMIRA_HOME: "/tmp" },
+  ]) {
+    // The legacy three-argument form is still accepted, and still ignores it.
+    for (const raw of [
+      "http://staging.example.com",
+      "http://localhost:8080",
+      "http://127.0.0.1",
+    ]) {
+      const error = await raised(
+        () => normalizeSiteUrl(raw, environment, "--url"),
+        `${raw} with ${JSON.stringify(environment)}`,
+      );
+      assert.equal(error.code, "usage_error");
+    }
+    assert.deepEqual(
+      normalizeSiteUrl("https://example.com", environment, "--url"),
+      siteOf("https://example.com"),
+      "the ignored argument does not change an accepted URL either",
+    );
+  }
+  // And an accepted site is never flagged insecure.
+  assert.equal(siteOf("https://staging.example.com").insecure, false);
+});
 
-  const allowed = siteOf("http://staging.example.com", {
-    NOVAMIRA_HQ_ALLOW_INSECURE_HTTP: "1",
-  });
-  assert.equal(allowed.siteUrl, "http://staging.example.com");
-  assert.equal(allowed.insecure, true);
-
-  // The site CLI's own variable is never consulted.
-  await raised(
-    () =>
-      siteOf("http://staging.example.com", {
-        NOVAMIRA_ALLOW_INSECURE_HTTP: "1",
-      }),
-    "site CLI opt-in must not be read",
-  );
+test("the refusal messages say what to do instead", async () => {
+  const ip = await raised(() => siteOf("https://203.0.113.7"), "ip");
+  assert.match(ip.message, /IP address/);
+  assert.match(ip.message, /host name/);
+  const local = await raised(() => siteOf("https://mysite.local"), "local");
+  assert.match(local.message, /public host name/);
+  const port = await raised(() => siteOf("https://example.com:8443"), "port");
+  assert.match(port.message, /default HTTPS port/);
+  const http = await raised(() => siteOf("http://example.com"), "http");
+  assert.match(http.message, /must use https/);
 });
 
 test("every rejected site URL is a usage_error naming its source", async () => {
@@ -490,7 +613,7 @@ test("every rejected site URL is a usage_error naming its source", async () => {
   for (const [raw, url] of rejected) {
     for (const source of ["--url", "wp option get home"]) {
       const error = await raised(
-        () => normalizeSiteUrl(raw, {}, source),
+        () => normalizeSiteUrl(raw, source),
         `${source} ${JSON.stringify(raw)}`,
       );
       assert.equal(error.code, "usage_error");
@@ -512,7 +635,7 @@ test("a rejected site URL never echoes the credential it carried", async () => {
   ];
   for (const raw of carriers) {
     const error = await raised(
-      () => normalizeSiteUrl(raw, {}, "--url"),
+      () => normalizeSiteUrl(raw, "--url"),
       JSON.stringify(raw),
     );
     const serialized = JSON.stringify({
@@ -667,17 +790,39 @@ test("a newer plugin on a newer WordPress passes", async () => {
   assert.equal(block.wordpress_version, "6.10");
 });
 
-test("a loopback site is read over plain HTTP", async () => {
-  // 38.
-  const site = siteOf("http://127.0.0.1:8080");
-  const expected = `http://127.0.0.1:8080${PROTECTED_RESOURCE_PATH}`;
+test("the readiness check reads the site's own HTTPS origin, once", async () => {
+  // 38: a scripted fetch against a public https host; nothing else is asked.
+  const origin = "https://site.example.test";
+  const site = siteOf(origin);
+  const expected = `${origin}${PROTECTED_RESOURCE_PATH}`;
   const http = scriptedFetch((url) =>
     url === expected
-      ? response({ body: protectedResourceDocument("http://127.0.0.1:8080") })
+      ? response({ body: protectedResourceDocument(origin) })
       : response({ status: 404 }),
   );
   assert.deepEqual(await check(http, site), compatibilityBlock());
+  assert.equal(http.calls.length, 1);
   assert.equal(http.calls[0].url, expected);
+  // Unauthenticated: the one site request HQ may make carries no credential.
+  assert.equal(
+    new Headers(http.calls[0].init.headers).get("authorization"),
+    null,
+  );
+});
+
+test("a loopback or plain-HTTP site never reaches the readiness check", async () => {
+  // The desktop build read `http://127.0.0.1:<port>` directly. The address is
+  // refused when it is normalized, so the fetch is never asked.
+  const http = scriptedFetch(() => assert.fail("nothing may be requested"));
+  for (const raw of [
+    "http://127.0.0.1:8080",
+    "http://localhost",
+    "https://localhost",
+    "https://127.0.0.1",
+    "https://[::1]",
+  ])
+    await raised(() => check(http, siteOf(raw)), raw);
+  assert.equal(http.calls.length, 0);
 });
 
 test("a same-origin redirect is refused without a follow-up request", async () => {

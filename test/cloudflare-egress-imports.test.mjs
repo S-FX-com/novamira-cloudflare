@@ -11,7 +11,8 @@
  */
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -113,39 +114,31 @@ test("the provider layer's import closure reaches no forbidden built-in", () => 
   assert.deepEqual(unlisted, [], "every built-in is on the workerd-safe list");
 });
 
-test("the walk is able to see a leak: the file-backed stores are not in the closure", () => {
-  const { seen } = walk(ROOTS);
-  for (const leaky of [
-    "credentials/store.js",
-    "credentials/keychain-backends.js",
-    "config/profiles.js",
-    "config/lock.js",
-    "config/file-security.js",
-    "history/index.js",
-  ])
-    assert.ok(!seen.has(join(DIST, leaky)), `${leaky} must not be reachable`);
-  // And the scan does see them when asked.
-  const { violations } = walk([
-    join(DIST, "credentials", "store.js"),
-    join(DIST, "config", "profiles.js"),
-  ]);
-  assert.ok(violations.length > 0, "the scan can detect a forbidden built-in");
+test("the walk is able to see a leak", () => {
+  // A throwaway pair of modules, one reaching node:fs through the other.
+  const directory = mkdtempSync(join(tmpdir(), "hq-closure-walk-"));
+  try {
+    writeFileSync(join(directory, "root.js"), 'import "./leaf.js";\n');
+    writeFileSync(
+      join(directory, "leaf.js"),
+      'import { readFileSync } from "node:fs";\nexport { readFileSync };\n',
+    );
+    const { violations } = walk([join(directory, "root.js")]);
+    assert.equal(violations.length, 1);
+    assert.match(violations[0], /root\.js -> .*leaf\.js => node:fs$/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
-test("the resolver and the schema no longer import the file-backed credential store", () => {
-  assert.ok(
-    !importsOf(join(DIST, "config", "schema.js")).includes(
-      "../credentials/store.js",
-    ),
-  );
+test("the schema takes its credential id grammar from the neutral module, and the resolver imports no Node built-in", () => {
   assert.ok(
     importsOf(join(DIST, "config", "schema.js")).includes(
       "../credentials/neutral.js",
     ),
   );
-  assert.ok(
-    !importsOf(join(DIST, "credentials", "resolve.js")).some((s) =>
-      /store\.js|file-security|^node:fs/.test(s),
-    ),
+  assert.deepEqual(
+    importsOf(join(DIST, "credentials", "resolve.js")).filter(isBuiltin),
+    [],
   );
 });

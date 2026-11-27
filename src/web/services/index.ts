@@ -31,6 +31,18 @@ export {
 } from "./providers.js";
 
 export {
+  createMemoryRemovalPlans,
+  createStoredRemovalPlans,
+  MAX_PENDING_PER_ACTOR,
+  PROVIDER_REMOVAL_KIND,
+  REMOVAL_PLAN_TTL_MS,
+  type MemoryRemovalPlansOptions,
+  type ProviderRemovalPlan,
+  type ProviderRemovalPlans,
+  type RemovalConfirmationStore,
+} from "./removal-plans.js";
+
+export {
   acknowledgementFor,
   type AcknowledgementPort,
   type AppAcknowledgement,
@@ -63,8 +75,6 @@ export {
 
 export {
   createSetupJobService,
-  MAX_EVENTS,
-  MAX_JOBS,
   type SetupJobEvent,
   type SetupJobEventLevel,
   type SetupJobFailure,

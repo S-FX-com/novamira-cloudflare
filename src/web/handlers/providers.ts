@@ -37,9 +37,7 @@
  */
 
 import { PROVIDER_KINDS } from "../../config/schema.js";
-import { asCliError, CliError } from "../../errors.js";
-import { randomUUID } from "node:crypto";
-import type { ProviderRemovalView } from "../views/provider-removal.js";
+import { asCliError } from "../../errors.js";
 import type { JsonValue } from "../expr.js";
 import { patchPage, patchToast } from "../patch.js";
 import { readSignals, type DashboardRequest } from "../request.js";
@@ -192,7 +190,9 @@ export function createProviderSaveHandler(context: RouteContext): RouteHandler {
 export function createProviderRemoveHandler(
   context: RouteContext,
 ): RouteHandler {
-  const plans = new Map<string, ProviderRemovalView & { expiresAt: number }>();
+  // No state lives in this closure: the route table, and so this factory, is
+  // rebuilt for every request. The review's one-use confirmation is in
+  // `context.removalPlans`, which one Durable Object instance builds once.
   return (request): DashboardResponse => ({
     kind: "sse",
     run: async (stream) => {
@@ -205,19 +205,7 @@ export function createProviderRemoveHandler(
         const profile = profileParameter(request);
         const confirmation = request.query.get("confirmation");
         if (!confirmation) {
-          for (const [id, plan] of plans)
-            if (plan.expiresAt <= Date.now()) plans.delete(id);
-          if (plans.size >= 64)
-            throw new CliError(
-              "conflict",
-              "Too many pending removal requests. Try again later.",
-            );
-          const plan = {
-            profile,
-            confirmation: randomUUID(),
-            expiresAt: Date.now() + 300_000,
-          };
-          plans.set(plan.confirmation, plan);
+          const plan = await context.removalPlans.plan(context.actor, profile);
           patchPage(stream, {
             page: "providers",
             notice: { level: "neutral", message: "" },
@@ -225,22 +213,23 @@ export function createProviderRemoveHandler(
               view: await context.loadConfigView(),
               notice: { level: "neutral", message: "" },
               signals: defaultDashboardSignals(context.token),
-              providerRemoval: plan,
+              providerRemoval: {
+                profile: plan.profile,
+                confirmation: plan.confirmation,
+              },
             },
           });
           stream.close();
           return;
         }
-        const plan = plans.get(confirmation);
-        plans.delete(confirmation);
-        if (plan?.profile !== profile || plan.expiresAt <= Date.now())
-          throw new CliError(
-            "conflict",
-            "This removal confirmation expired or was already used. Review the account again.",
-          );
-        const removed = await context.providers.remove(
-          profileParameter(request),
+        // Burned here, before the removal runs and whatever it does: a failed
+        // removal is reviewed again, never retried with the same handle.
+        await context.removalPlans.consume(
+          context.actor,
+          confirmation,
+          profile,
         );
+        const removed = await context.providers.remove(profile);
         await patchProvidersPage(
           context,
           stream,

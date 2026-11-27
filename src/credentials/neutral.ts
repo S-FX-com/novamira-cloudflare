@@ -30,7 +30,12 @@ export const SECRET_PLACEHOLDER = "[REDACTED]";
 
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
-export type SecretSource = "env" | "file" | "stored" | "stdin";
+/**
+ * Where a secret came from. There is one place: the credential store. (The
+ * desktop build also read environment variables, files and standard input; the
+ * hosted service reads none of them.)
+ */
+export type SecretSource = "stored";
 
 /**
  * An opaque carrier for a provider secret. `toString`, template interpolation,
@@ -39,7 +44,7 @@ export type SecretSource = "env" | "file" | "stored" | "stdin";
  */
 export class SecretValue {
   readonly source: SecretSource;
-  /** Non-secret description of where the value came from, e.g. `env:KINSTA_API_KEY`. */
+  /** Non-secret description of where the value came from, e.g. `stored:<id>`. */
   readonly description: string;
   readonly length: number;
   #value: string;
@@ -84,20 +89,20 @@ export class SecretValue {
 }
 
 /**
- * Identifies the keychain record for one credential field of one hosting
- * profile. The account is derived from these three parts, so replacing or
- * deleting a profile deterministically replaces or deletes its secret.
+ * Identifies the credential record for one credential field of one hosting
+ * profile. The id is derived from these three parts, so replacing or deleting a
+ * profile deterministically replaces or deletes its secret.
  */
 export interface CredentialTarget {
   /** Provider kind, e.g. `kinsta`. */
   readonly provider: ProviderKind;
-  /** Hosting-profile name as it appears in `config.json`. */
+  /** Hosting-profile name as it appears in the configuration. */
   readonly profile: string;
   /** Credential field; defaults to {@link DEFAULT_CREDENTIAL_FIELD}. */
   readonly field?: string;
 }
 
-/** Opaque, deterministic credential identifier stored in `config.json`. */
+/** Opaque, deterministic credential identifier stored in the configuration. */
 export type CredentialId = string;
 
 export function credentialId(target: CredentialTarget): CredentialId {
@@ -191,18 +196,8 @@ export interface CredentialSnapshot {
   readonly previous: CredentialPriorState;
 }
 
-/**
- * Where a credential backend keeps its records. Declared here, not imported
- * from `keychain-backends.ts`, so this module stays free of every child-process
- * and file-system import. The desktop union is a subset of this one, which keeps
- * the desktop backends assignable to {@link CredentialBackend}.
- */
-export type CredentialBackendKind =
-  | "macos-keychain"
-  | "linux-secret-service"
-  | "windows-credential-manager"
-  | "file"
-  | "cloudflare-do-aes-gcm";
+/** Where a credential backend keeps its records. */
+export type CredentialBackendKind = "cloudflare-do-aes-gcm";
 
 export interface CredentialDiagnostic {
   readonly backend: CredentialBackendKind;

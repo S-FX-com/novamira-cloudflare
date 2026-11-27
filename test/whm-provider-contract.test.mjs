@@ -6,6 +6,7 @@ import test from "node:test";
 import { CPANEL_CAPABILITIES } from "../dist/hosting/providers/cpanel.js";
 import { renderHtml } from "../dist/web/html.js";
 import { renderBackupCreate } from "../dist/web/views/backup-create.js";
+import { renderRestore } from "../dist/web/views/restore.js";
 import {
   createAccountApi,
   createWhmApi,
@@ -1735,11 +1736,18 @@ test("the dashboard backup page names the WHM account backup and its disk-quota 
   );
   assert.doesNotMatch(page, /files and database/);
   assert.doesNotMatch(page, /Backup label/);
+  // A job page is `renderRestore`'s.
   const done = renderHtml(
-    renderBackupCreate({
+    renderRestore({
       create: true,
       target,
-      job: { review, status: "completed" },
+      job: {
+        review,
+        status: "succeeded",
+        message: "",
+        startedAt: 1,
+        finishedAt: 2,
+      },
     }),
   );
   assert.match(done, /href="\/hosting-tools\?[^"]*"[^>]*>View backups</);

@@ -16,29 +16,23 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 
-import { defaultFileSecurity } from "../dist/config/file-security.js";
-import { atomicWriteFile } from "../dist/config/atomic-write.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
+import { storedCredential } from "../dist/config/schema.js";
 import { createHostingClientFactory } from "../dist/hosting/factory.js";
-import { createDashboardServer } from "../dist/web/index.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
+import {
+  fixture as appFixture,
+  request as appRequest,
+} from "./web-app-support.mjs";
 
 const TOKEN = "b".repeat(64);
 const TOKEN_HEADER = "x-novamira-dashboard-token";
-const NOW = 1_700_000_000_000;
 
-const roots = [];
-const servers = [];
+const cleanups = [];
 
 test.after(async () => {
-  for (const server of servers) await server.close();
-  for (const root of roots) await rm(root, { recursive: true, force: true });
+  for (const cleanup of cleanups) await cleanup();
 });
 
 /* -------------------------------------------------------------------------- */
@@ -78,15 +72,12 @@ const KINSTA_SITES = [
   },
 ];
 
+/** Hosted HQ holds stored credential references and nothing else. */
+const STORED = storedCredential("a".repeat(64));
+
 const PROFILES = {
-  prod: {
-    provider: "kinsta",
-    credential: { type: "env", name: "KINSTA_API_KEY" },
-  },
-  plain: {
-    provider: "pantheon",
-    credential: { type: "env", name: "PANTHEON_MACHINE_TOKEN" },
-  },
+  prod: { provider: "kinsta", credential: STORED },
+  plain: { provider: "pantheon", credential: STORED },
 };
 
 const PUSHES = {
@@ -118,32 +109,12 @@ const PUSHES = {
   },
 };
 
+/**
+ * The dashboard app over the real stores, with a hosting factory whose provider
+ * constructors are local fakes. `listCalls` records every site listing a fake
+ * served, so a test can prove a page render asked for none.
+ */
 async function fixture(options = {}) {
-  const home = await mkdtemp(join(tmpdir(), "novamira-hq-push-"));
-  roots.push(home);
-  const environment = {
-    NOVAMIRA_HQ_HOME: home,
-    KINSTA_API_KEY: "kinsta-fake",
-    PANTHEON_MACHINE_TOKEN: "pantheon-fake",
-    PLESK_API_KEY: "plesk-fake",
-  };
-  const paths = platformPaths(environment, process.platform, home);
-  const security = defaultFileSecurity();
-  await atomicWriteFile(
-    paths.configFile,
-    JSON.stringify({
-      version: 1,
-      hostingProfiles: options.hostingProfiles ?? PROFILES,
-      pushes: options.pushes ?? {},
-    }),
-    security,
-  );
-  const store = new ConfigStore(
-    paths.configFile,
-    new ProfileLockManager(paths.stateDir, security),
-    security,
-  );
-
   const listCalls = [];
   const client = (provider, sites) => ({
     provider,
@@ -151,7 +122,7 @@ async function fixture(options = {}) {
       provider,
       status: "ok",
       companyId: null,
-      credential: "env:X",
+      credential: "stored:fixture",
     }),
     listSites: async () => {
       listCalls.push(provider);
@@ -164,53 +135,45 @@ async function fixture(options = {}) {
     operationStatus: async () => ({}),
   });
 
-  const hosting = createHostingClientFactory({
-    store,
-    registry: {
-      kinsta: (context) =>
-        client(
-          "kinsta",
-          options.sitesByProfile?.[context.profileName] ??
-            options.kinstaSites ??
-            KINSTA_SITES,
-        ),
-      pantheon: (context) =>
-        client("pantheon", options.sitesByProfile?.[context.profileName] ?? []),
-      plesk: (context) =>
-        client("plesk", options.sitesByProfile?.[context.profileName] ?? []),
-    },
-    env: environment,
+  const f = await appFixture({
+    token: TOKEN,
+    acknowledged: true,
+    profiles: options.hostingProfiles ?? PROFILES,
+    pushes: options.pushes ?? {},
+    hosting: ({ core }) =>
+      createHostingClientFactory({
+        store: core.config,
+        registry: {
+          kinsta: (context) =>
+            client(
+              "kinsta",
+              options.sitesByProfile?.[context.profileName] ??
+                options.kinstaSites ??
+                KINSTA_SITES,
+            ),
+          pantheon: (context) =>
+            client(
+              "pantheon",
+              options.sitesByProfile?.[context.profileName] ?? [],
+            ),
+          plesk: (context) =>
+            client(
+              "plesk",
+              options.sitesByProfile?.[context.profileName] ?? [],
+            ),
+        },
+        resolver: {
+          resolve: async () =>
+            new SecretValue("fixture-secret", "stored", "stored:fixture"),
+        },
+      }),
   });
-
-  const server = createDashboardServer({
-    version: "0.1.0-test",
-    paths,
-    store,
-    hosting,
-    credentials: async () => {
-      throw new Error("this suite must not build a credential store");
-    },
-    environment,
-    fetch: async () => {
-      throw new Error("this suite must not make an outbound request");
-    },
-    now: () => NOW,
-    randomToken: () => TOKEN,
-  });
-  servers.push(server);
-  return { server, store, listCalls };
+  cleanups.push(f.cleanup);
+  return { server: f.app, store: f.core.config, listCalls };
 }
 
 function request(path, options = {}) {
-  const target = new URL(path, "http://127.0.0.1:8787");
-  return {
-    method: options.method ?? "GET",
-    path: decodeURIComponent(target.pathname),
-    query: target.searchParams,
-    headers: { host: "127.0.0.1:8787", ...options.headers },
-    signal: new AbortController().signal,
-    body: async () => options.body ?? "",
-  };
+  return appRequest(path, options);
 }
 
 function authorized(path, options = {}) {
@@ -635,7 +598,7 @@ test("Plesk offers cross-domain WordPress copy without calling the provider from
     hostingProfiles: {
       panel: {
         provider: "plesk",
-        credential: { type: "env", name: "PLESK_API_KEY" },
+        credential: STORED,
         apiBaseUrl: "https://panel.example.test:8443",
       },
     },

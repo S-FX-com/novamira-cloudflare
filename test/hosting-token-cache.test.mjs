@@ -15,7 +15,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { storedCredential } from "../dist/config/schema.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 import { createHostingClientFactory } from "../dist/hosting/factory.js";
 import { PROVIDER_REGISTRY } from "../dist/hosting/providers/index.js";
 import {

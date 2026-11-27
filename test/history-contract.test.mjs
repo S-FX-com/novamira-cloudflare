@@ -1,78 +1,34 @@
 // SPDX-FileCopyrightText: 2026 Ovation S.r.l. <dev@novamira.ai>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+/**
+ * The journal's two consumers, dashboard and MCP, over one persisted history.
+ *
+ * The journal's own state machine (begin before dispatch, retention, sweeping,
+ * redaction, the workflow outcomes) is pinned against the SQL store in
+ * `cloudflare-core-history.test.mjs`. What is left here is what the two
+ * surfaces do with it: both write through `historyClient` with their own
+ * channel, the MCP handler reads the same rows back without constructing a
+ * provider client, and the history page renders a row it cannot confirm with its
+ * words escaped.
+ */
+
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, symlink, chmod } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
-import { atomicWriteFile } from "../dist/config/atomic-write.js";
-import { defaultFileSecurity } from "../dist/config/file-security.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths, historyFilePath } from "../dist/config/paths.js";
-import {
-  HistoryStore,
-  HISTORY_LIMIT,
-  needsAttention,
-} from "../dist/history/index.js";
+
 import { historyClient } from "../dist/history/client.js";
-import { ACTION_REQUEST_KINDS } from "../dist/hosting/client.js";
-import { CliError } from "../dist/errors.js";
-import { createMcpServer } from "../dist/mcp/server.js";
 import { renderHistoryPage } from "../dist/web/views/history.js";
-import { runHostingWorkflow } from "../dist/operation-context.js";
-
-test("a workflow failure records its fixed code without persisting its message", async (t) => {
-  const f = await fixture(t);
-  const client = historyClient(
-    provider(),
-    "production",
-    f.history,
-    () => "cli",
-  );
-  await assert.rejects(
-    runHostingWorkflow("novamira-setup", async () => {
-      await client.action({ kind: "run-wp-cli", envId: "env-1" });
-      throw new CliError("server_unsupported", "private failure detail");
-    }),
-    { code: "server_unsupported" },
-  );
-  const [entry] = await f.history.list();
-  assert.equal(entry.workflowErrorCode, "server_unsupported");
-  assert.equal(entry.workflowStatus, "failed");
-  assert.doesNotMatch(
-    await readFile(f.history.file, "utf8"),
-    /private failure detail/,
-  );
-});
-
-async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), "novamira-hq-history-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const env = {
-    NOVAMIRA_HQ_HOME: root,
-    NOVAMIRA_HQ_UPDATE_CHECK: "0",
-    KINSTA_API_KEY: "fixture-provider-secret",
-  };
-  const paths = platformPaths(env);
-  const security = defaultFileSecurity();
-  const fresh = () =>
-    new HistoryStore(
-      paths,
-      new ProfileLockManager(paths.stateDir, security),
-      security,
-    );
-  const history = fresh();
-  return { root, env, paths, security, fresh, history };
-}
+import { coreFixture } from "./cloudflare-core-support.mjs";
+import { makeHandler, modernRequest, send } from "./mcp-support.mjs";
 
 const intent = {
   profile: "production",
   provider: "kinsta",
-  channel: "cli",
+  channel: "dashboard",
   action: "create-backup",
   environmentId: "env-1",
 };
+
 const result = {
   provider: "kinsta",
   action: "backups.create",
@@ -80,6 +36,7 @@ const result = {
   operationId: "op-1",
   raw: { accepted: true },
 };
+
 function provider(overrides = {}) {
   return {
     provider: "kinsta",
@@ -101,352 +58,53 @@ function provider(overrides = {}) {
   };
 }
 
-test("history is lazy, durable, private, and never replays interrupted requests", async (t) => {
-  const f = await fixture(t);
-  assert.deepEqual(await f.history.list(), []);
-  await assert.rejects(stat(f.history.file), { code: "ENOENT" });
-  const id = await f.history.begin(intent);
-  const [row] = await f.fresh().list();
-  assert.equal(row.id, id);
-  assert.equal(row.status, "needs_verification");
-  assert.ok(needsAttention(row));
-  assert.equal(f.history.file, historyFilePath(f.paths));
-  if (process.platform !== "win32")
-    assert.equal((await stat(f.history.file)).mode & 0o777, 0o600);
-  await f.fresh().finish(id, "accepted", { operationId: "operation-1" });
-  assert.equal((await f.history.list())[0].operationId, "operation-1");
-});
+const call = (handler, name, args = {}) =>
+  send(handler, modernRequest("tools/call", { name, arguments: args }));
 
-test("same-process and independent writers preserve concurrent entries", async (t) => {
-  const f = await fixture(t);
-  const other = f.fresh();
-  const ids = await Promise.all(
-    Array.from({ length: 12 }, (_, i) =>
-      (i % 2 ? f.history : other).begin({ ...intent, profile: `profile-${i}` }),
-    ),
-  );
-  assert.deepEqual(
-    new Set((await f.history.list()).map((row) => row.id)),
-    new Set(ids),
-  );
-  assert.equal((await f.history.list("profile-2")).length, 1);
-});
-
-test("retention bounds the journal to the newest 500 requests", async (t) => {
-  const f = await fixture(t);
-  await f.history.begin(intent);
-  const [template] = await f.history.list();
-  await atomicWriteFile(
-    f.history.file,
-    JSON.stringify({
-      version: 1,
-      entries: Array.from({ length: HISTORY_LIMIT }, (_, i) => ({
-        ...template,
-        status: "succeeded",
-        id: `retained-${i}`,
-      })),
-    }),
-    f.security,
-  );
-  const latest = await f.history.begin(intent);
-  const rows = await f.history.list();
-  assert.equal(rows.length, HISTORY_LIMIT);
-  assert.equal(rows[0].id, latest);
-  assert.equal(
-    rows.some((row) => row.id === "retained-0"),
-    false,
-  );
-});
-
-test("retention never discards unresolved requests", async (t) => {
-  const f = await fixture(t);
-  await f.history.begin(intent);
-  const [template] = await f.history.list();
-  await atomicWriteFile(
-    f.history.file,
-    JSON.stringify({
-      version: 1,
-      entries: Array.from({ length: HISTORY_LIMIT }, (_, i) => ({
-        ...template,
-        id: `pending-${i}`,
-      })),
-    }),
-    f.security,
-  );
-  await assert.rejects(f.history.begin(intent), { code: "conflict" });
-  assert.equal((await f.history.list()).length, HISTORY_LIMIT);
-  assert.ok((await f.history.list()).some((entry) => entry.id === "pending-0"));
-});
-
-test("workflow outcomes correlate child requests without claiming their HTTP acceptance is completion", async (t) => {
-  const f = await fixture(t);
-  const client = historyClient(
-    provider(),
-    "production",
-    f.history,
-    () => "dashboard",
-  );
-  await runHostingWorkflow("novamira-setup", async () => {
-    await client.action({
-      kind: "run-wp-cli",
-      envId: "env-1",
-      body: { wp_command: "private-command" },
-    });
-    await client.action({
-      kind: "run-wp-cli",
-      envId: "env-1",
-      body: { wp_command: "private-command-2" },
-    });
-  });
-  const entries = await f.fresh().list();
-  assert.equal(new Set(entries.map((entry) => entry.workflowId)).size, 1);
-  assert.ok(
-    entries.every(
-      (entry) =>
-        entry.workflowStatus === "succeeded" && entry.status === "accepted",
-    ),
-  );
-  assert.doesNotMatch(
-    await readFile(f.history.file, "utf8"),
-    /private-command/,
-  );
-});
-
-test("every action is recorded before dispatch without command bodies, messages or secrets", async (t) => {
-  const f = await fixture(t);
-  let calls = 0;
-  const client = historyClient(
-    provider({
-      action: async (request) => {
-        calls++;
-        const [before] = await f.history.list();
-        assert.equal(before.action, request.kind);
-        assert.equal(before.status, "needs_verification");
-        return {
-          ...result,
-          message: "private-output",
-          raw: { command: "private-php-code" },
-        };
-      },
-    }),
-    "production",
-    f.history,
-    () => "dashboard",
-  );
-  for (const kind of ACTION_REQUEST_KINDS)
-    await client.action({
-      kind,
-      envId: "env-1",
-      siteId: "site-1",
-      body: { password: "private-password", command: "private-php-code" },
-    });
-  const rows = await f.fresh().list();
-  assert.equal(calls, ACTION_REQUEST_KINDS.length);
-  assert.ok(
-    rows.every(
-      (row) => row.channel === "dashboard" && row.status === "accepted",
-    ),
-  );
-  const raw = await readFile(f.history.file, "utf8");
-  assert.doesNotMatch(
-    raw,
-    /private-password|private-php-code|private-output|command|raw|password/,
-  );
-});
-
-test("acceptance is not completion, synthetic status is not proof, real polling updates history", async (t) => {
-  const f = await fixture(t);
-  const client = historyClient(
-    provider(),
-    "production",
-    f.history,
-    () => "cli",
-  );
-  await client.action({ kind: "create-backup", envId: "env-1" });
-  assert.equal((await f.history.list())[0].status, "accepted");
-  const synthetic = historyClient(
-    provider({
-      operationStatus: async () => ({
-        provider: "kinsta",
-        operationId: "op-1",
-        status: 200,
-        done: true,
-        failed: false,
-        raw: null,
-      }),
-    }),
-    "production",
-    f.fresh(),
-    () => "mcp",
-  );
-  await synthetic.operationStatus("op-1");
-  assert.equal((await f.history.list())[0].status, "needs_verification");
-  await client.operationStatus("op-1");
-  const [row] = await f.history.list();
-  assert.equal(row.status, "succeeded");
-  assert.equal(row.channel, "cli");
-  assert.equal(needsAttention(row), false);
-  await synthetic.operationStatus("op-1");
-  assert.equal((await f.history.list())[0].status, "succeeded");
-});
-
-test("timeouts remain uncertain and errors never persist provider output", async (t) => {
-  const f = await fixture(t);
-  const client = historyClient(
-    provider({
-      action: async () => {
-        throw new CliError("timeout", "private-error-output");
-      },
-    }),
-    "production",
-    f.history,
-    () => "mcp",
-  );
-  await assert.rejects(client.action({ kind: "restart-php", envId: "env-1" }), {
-    code: "timeout",
-  });
-  const [row] = await f.history.list();
-  assert.equal(row.status, "needs_verification");
-  assert.equal(row.errorCode, "timeout");
-  assert.doesNotMatch(
-    await readFile(f.history.file, "utf8"),
-    /private-error-output/,
-  );
-});
-
-test("broken storage prevents dispatch; post-dispatch storage errors forbid blind retry", async (t) => {
-  const f = await fixture(t);
-  await atomicWriteFile(f.history.file, "broken", f.security);
-  let calls = 0;
-  const client = historyClient(
-    provider({
-      action: async () => {
-        calls++;
-        return result;
-      },
-    }),
-    "production",
-    f.history,
-    () => "cli",
-  );
-  await assert.rejects(
-    client.action({ kind: "create-backup", envId: "env-1" }),
-    { code: "config_error" },
-  );
-  assert.equal(calls, 0);
-  assert.equal(await readFile(f.history.file, "utf8"), "broken");
-  const failing = historyClient(
-    provider(),
-    "production",
-    {
-      begin: async () => "id",
-      finish: async () => {
-        throw new Error("private-error");
-      },
-    },
-    () => "cli",
-  );
-  await assert.rejects(
-    failing.action({ kind: "create-backup", envId: "env-1" }),
-    (error) =>
-      error.code === "config_error" &&
-      !error.retryable &&
-      /Verify at the provider before repeating/.test(error.message) &&
-      !error.message.includes("private-error"),
-  );
-});
-
-test("unsafe files and malformed schema fail closed without overwriting history", async (t) => {
-  const f = await fixture(t);
-  await f.history.begin(intent);
-  const [row] = await f.history.list();
-  for (const bad of [
-    { ...row, raw: "private-raw" },
-    { ...row, channel: ["cli"] },
-    { ...row, status: "invented" },
-  ]) {
-    const content = JSON.stringify({ version: 1, entries: [bad] });
-    await atomicWriteFile(f.history.file, content, f.security);
-    await assert.rejects(f.history.list(), { code: "config_error" });
-    assert.equal(await readFile(f.history.file, "utf8"), content);
-  }
-  if (process.platform !== "win32") {
-    await atomicWriteFile(
-      f.history.file,
-      JSON.stringify({ version: 1, entries: [row] }),
-      f.security,
-    );
-    await chmod(f.history.file, 0o644);
-    await assert.rejects(f.history.list(), { code: "config_error" });
-    const target = join(f.root, "other-history.json");
-    await atomicWriteFile(target, "{}", f.security);
-    await rm(f.history.file);
-    await symlink(target, f.history.file);
-    await assert.rejects(f.history.begin(intent), { code: "config_error" });
-    assert.equal(await readFile(target, "utf8"), "{}");
-  }
-});
-
-test("dashboard and MCP writers share persisted history, with attribution and no provider calls for listing", async (t) => {
-  const f = await fixture(t);
+test("dashboard and MCP writers share persisted history, with attribution and no provider calls for listing", async () => {
+  const { history } = await coreFixture();
   let constructions = 0;
   const clientFor = (channel) => {
-    constructions++;
-    return historyClient(provider(), "production", f.history, () => channel);
+    constructions += 1;
+    return historyClient(provider(), "production", history, () => channel);
   };
   await clientFor("dashboard").action({
     kind: "create-backup",
     envId: "env-1",
   });
-  assert.equal((await f.history.list())[0].channel, "dashboard");
+  assert.equal((await history.list())[0].channel, "dashboard");
 
-  const server = createMcpServer({
-    version: "1.2.3",
-    store: {},
-    hosting: { clientFromProfile: async () => clientFor("mcp") },
-    history: f.history,
-  });
-  const frame = (row) => server.handle(JSON.stringify(row));
-  await frame({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "initialize",
-    params: {
-      protocolVersion: "2025-11-25",
-      capabilities: {},
-      clientInfo: { name: "test", version: "1" },
+  // The MCP handler, over the very same journal.
+  const { handler } = makeHandler({
+    dependencies: {
+      history,
+      hosting: { clientFromProfile: async () => clientFor("mcp") },
     },
   });
-  await frame({ jsonrpc: "2.0", method: "notifications/initialized" });
-  const created = await frame({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "tools/call",
-    params: {
-      name: "hosting_backup_create",
-      arguments: { profile: "production", environmentId: "env-2" },
-    },
+  const created = await call(handler, "hosting_backup_create", {
+    profile: "production",
+    environmentId: "env-2",
   });
-  assert.equal(created.result.isError, undefined, JSON.stringify(created));
+  assert.equal(created.status, 200, created.text);
+  assert.notEqual(created.json.result.isError, true, created.text);
+
   const before = constructions;
-  const listed = await frame({
-    jsonrpc: "2.0",
-    id: 3,
-    method: "tools/call",
-    params: {
-      name: "hosting_history_list",
-      arguments: { profile: "production" },
-    },
+  const listed = await call(handler, "hosting_history_list", {
+    profile: "production",
   });
-  assert.match(JSON.stringify(listed), /env-2/);
+  assert.match(listed.text, /env-2/);
   assert.deepEqual(
-    (await f.history.list()).map((row) => row.channel),
+    (await history.list()).map((row) => row.channel),
     ["mcp", "dashboard"],
   );
-  assert.equal(constructions, before);
+  assert.equal(
+    constructions,
+    before,
+    "listing history built no provider client",
+  );
 });
 
-test("history view explains uncertainty and escapes targets", async () => {
+test("history view explains uncertainty and escapes targets", () => {
   const markup = renderHistoryPage([
     {
       ...intent,

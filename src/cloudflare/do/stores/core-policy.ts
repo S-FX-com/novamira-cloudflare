@@ -29,17 +29,35 @@ export class CredentialPolicyError extends CliError {
 }
 
 /**
- * Narrow `credential` to the stored variant or throw a
+ * Accept `credential` only as a well-formed stored reference, or throw a
  * {@link CredentialPolicyError}. The reference type is reported; nothing else
  * from the rejected reference (an env name or file path) is echoed back.
+ *
+ * The parameter is `unknown` on purpose. `CredentialRef` has one member, so a
+ * typed caller can only pass a stored reference, but this is the last check
+ * before a row is written and the value may have come from JSON or from a
+ * JavaScript caller. Reading the shape through `in` narrows it without a cast.
  */
 export function requireStoredReference(
-  credential: CredentialRef,
+  credential: unknown,
   path: string,
-): Extract<CredentialRef, { type: "stored" }> {
-  if (credential.type !== "stored")
-    throw new CredentialPolicyError(path, credential.type);
-  if (!isCredentialId(credential.id))
+): CredentialRef {
+  const type =
+    typeof credential === "object" &&
+    credential !== null &&
+    "type" in credential
+      ? credential.type
+      : undefined;
+  if (type !== "stored")
+    throw new CredentialPolicyError(
+      path,
+      typeof type === "string" ? type.slice(0, 32) : "(unknown)",
+    );
+  const id =
+    typeof credential === "object" && credential !== null && "id" in credential
+      ? credential.id
+      : undefined;
+  if (typeof id !== "string" || !isCredentialId(id))
     throw new CredentialPolicyError(path, "stored (malformed id)");
-  return credential;
+  return { type: "stored", id };
 }

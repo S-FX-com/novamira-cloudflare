@@ -12,16 +12,10 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
-import { UnixFileSecurity } from "../dist/config/file-security.js";
-import { ProfileLockManager } from "../dist/config/lock.js";
-import { platformPaths } from "../dist/config/paths.js";
-import { ConfigStore } from "../dist/config/profiles.js";
 import { PROVIDER_KINDS, storedCredential } from "../dist/config/schema.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
+import { coreFixture } from "./cloudflare-core-support.mjs";
 import {
   createHostingClientFactory,
   registeredProviders,
@@ -60,15 +54,8 @@ const absentExtensionsFetch = async () =>
   new Response("[]", { headers: { "content-type": "application/json" } });
 
 async function isolatedStore() {
-  const root = await mkdtemp(join(tmpdir(), "novamira-hq-registry-"));
-  const paths = platformPaths({ NOVAMIRA_HQ_HOME: root });
-  const security = new UnixFileSecurity();
-  const locks = new ProfileLockManager(paths.stateDir, security);
-  return {
-    root,
-    paths,
-    store: new ConfigStore(paths.configFile, locks, security),
-  };
+  const { config, sql } = await coreFixture();
+  return { sql, store: config };
 }
 
 test("the registry covers every provider kind exactly once", () => {
@@ -140,7 +127,7 @@ test("every registered factory builds a working client from a profile", async ()
       );
     }
   } finally {
-    await rm(state.root, { recursive: true, force: true });
+    state.sql.close();
   }
 });
 
@@ -195,7 +182,7 @@ async function actionSupport(kind, request) {
     }
     return { supported: true, client };
   } finally {
-    await rm(state.root, { recursive: true, force: true });
+    state.sql.close();
   }
 }
 
@@ -232,7 +219,7 @@ test("ENVIRONMENT_PUSH_PROVIDERS is exactly the clients advertising safe envs.pu
         (entry) => entry.name === "envs.push" && entry.supported,
       );
     } finally {
-      await rm(state.root, { recursive: true, force: true });
+      state.sql.close();
     }
     assert.equal(
       ENVIRONMENT_PUSH_PROVIDERS.has(kind),

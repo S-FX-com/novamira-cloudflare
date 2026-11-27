@@ -20,6 +20,7 @@
 
 import { randomBytes } from "node:crypto";
 
+import { actorKey } from "../dist/cloudflare/actor.js";
 import { loadKeyRing } from "../dist/cloudflare/do/crypto/key-ring.js";
 import { MIGRATIONS } from "../dist/cloudflare/do/migrations/index.js";
 import { createNodeSqliteStore } from "../dist/cloudflare/do/node-sqlite.js";
@@ -95,20 +96,21 @@ export function fakeServices(overrides = {}) {
       lastChecked: () => null,
       ...overrides.providers,
     },
+    // The job services take the signed-in actor first; these fakes know of no
+    // job at all.
     setupJobs: {
-      snapshot: () => undefined,
-      latestForTarget: () => undefined,
+      getFor: async () => undefined,
+      latestFor: async () => undefined,
       ...overrides.setupJobs,
     },
     pushExecution: {
-      snapshot: () => undefined,
-      list: () => [],
-      refresh: async () => undefined,
+      getJob: async () => undefined,
+      listJobs: async () => [],
       ...overrides.pushExecution,
     },
     restore: {
-      snapshot: () => undefined,
-      list: () => [],
+      getJob: async () => undefined,
+      listJobs: async () => [],
       ...overrides.restore,
     },
   };
@@ -149,14 +151,27 @@ export const DEFAULT_PROFILES = {
   },
 };
 
+/** An option that may be a value, or a function of what the fixture has built. */
+function resolveOption(option, context) {
+  return typeof option === "function" ? option(context) : option;
+}
+
 /**
  * Build the app over real stores.
  *
  * options: `profiles` (name → profile, default one account; `{}` for none),
- * `pushes` (saved pushes to seed), `hosting`, `services` (overrides for the four
- * injected fakes), `now`, `sourceUrl`, `publicOrigin`, `extraRoutes`,
- * `setupPollMs`, `sseMaxDurationMs`, `onDiagnostic`, `sites` (a prebuilt sites
- * service), `token`, `actor`.
+ * `pushes` (saved pushes to seed: an array, or an object of name → push),
+ * `hosting`, `services` (overrides for the four injected fakes), `now`,
+ * `sourceUrl`, `publicOrigin`, `extraRoutes`, `setupPollMs`, `sseMaxDurationMs`,
+ * `onDiagnostic`, `sites` (a prebuilt sites service), `removalPlans` (replaces
+ * the app's own in-isolate one), `token`, `actor`, `acknowledged` (record the
+ * default actor's first-run acknowledgement, so pages render instead of the
+ * warning).
+ *
+ * `hosting`, `sites`, `services` and `removalPlans` may each be a function of
+ * `{ sql, now, core, runtime, hosting, sites }`: what the fixture has built so
+ * far, in that order. That is how a test wires a hosting factory or a providers
+ * service to the same config repository and credential store the app uses.
  */
 export async function fixture(options = {}) {
   const sql = createNodeSqliteStore();
@@ -177,15 +192,20 @@ export async function fixture(options = {}) {
     options.profiles ?? DEFAULT_PROFILES,
   ))
     await core.config.upsertHostingProfile(name, profile);
-  for (const push of options.pushes ?? [])
+  const seeded = options.pushes ?? [];
+  for (const push of Array.isArray(seeded) ? seeded : Object.values(seeded))
     await core.config.upsertSavedPush(push);
 
-  const services = fakeServices(options.services);
+  const built = { sql, now, core, runtime };
+  built.hosting = resolveOption(options.hosting, built) ?? {};
+  built.sites = resolveOption(options.sites, built);
+  const services = fakeServices(resolveOption(options.services, built));
+  const removalPlans = resolveOption(options.removalPlans, built);
   const diagnostics = [];
   const dependencies = {
     config: core.config,
     history: core.history,
-    hosting: options.hosting ?? {},
+    hosting: built.hosting,
     inventory: runtime.inventory,
     acknowledgements: runtime.acknowledgements,
     version: "0.1.0-test",
@@ -195,7 +215,8 @@ export async function fixture(options = {}) {
       : { publicOrigin: options.publicOrigin }),
     now,
     ...services,
-    ...(options.sites === undefined ? {} : { sites: options.sites }),
+    ...(removalPlans === undefined ? {} : { removalPlans }),
+    ...(built.sites === undefined ? {} : { sites: built.sites }),
     ...(options.setupPollMs === undefined
       ? {}
       : { setupPollMs: options.setupPollMs }),
@@ -217,6 +238,8 @@ export async function fixture(options = {}) {
   const real = createDashboardApp(dependencies);
   const token = options.token ?? TOKEN;
   const defaultActor = options.actor ?? actor();
+  if (options.acknowledged === true)
+    runtime.acknowledgements.record(actorKey(defaultActor));
   const context = (overrides = {}) => ({
     actor: defaultActor,
     csrfToken: token,
@@ -246,6 +269,33 @@ export async function fixture(options = {}) {
       sql.close();
     },
   };
+}
+
+/**
+ * Every row of every table of the database as one string, BLOBs read as raw
+ * bytes. A test that must prove a secret is stored nowhere in the clear scans
+ * this; it replaces "config.json does not hold the secret".
+ */
+export function databaseText(sql) {
+  const tables = sql
+    .exec(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .toArray();
+  const parts = [];
+  for (const { name } of tables) {
+    for (const row of sql.exec(`SELECT * FROM "${name}"`).toArray()) {
+      parts.push(
+        name,
+        ...Object.values(row).map((value) =>
+          value instanceof Uint8Array || value instanceof ArrayBuffer
+            ? Buffer.from(value).toString("latin1")
+            : String(value),
+        ),
+      );
+    }
+  }
+  return parts.join("\n");
 }
 
 /** Un-escape an HTML attribute value. */

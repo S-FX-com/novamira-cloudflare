@@ -4,15 +4,14 @@
 /**
  * Type-only storage ports.
  *
- * `ConfigStore`, `HistoryStore` and `ProfileLockManager` all carry `private`
- * members, which makes them nominal types: nothing else can satisfy them
- * structurally. These interfaces are the public method contracts of those
- * classes, extracted without change, so that a second implementation (the
- * Workspace Durable Object's SQL stores) can stand in wherever a consumer only
- * needs the contract.
+ * The method contracts of the stores the rest of HQ depends on: the
+ * configuration repository, the history journal and the named-lock manager. The
+ * Workspace Durable Object's SQL stores implement them (`src/cloudflare/do/
+ * stores/`), and a consumer takes the interface so a test can pass a double.
+ * (The desktop's file-backed `ConfigStore`, `HistoryStore` and
+ * `ProfileLockManager` that these were extracted from no longer exist.)
  *
- * Nothing here is a value and nothing here imports a Node built-in. The file
- * classes `implements` these interfaces; they remain exported unchanged.
+ * Nothing here is a value and nothing here imports a Node built-in.
  */
 
 import type { HostingProfileLock } from "../credentials/neutral.js";
@@ -37,9 +36,9 @@ import type { WorkflowStatus } from "../operation-context.js";
 export interface LockOptions {
   /** Longest a caller waits for the lock before failing with a retryable error. */
   readonly timeoutMs?: number;
-  /** Cross-process stale-lock age. Meaningless for an in-isolate mutex. */
+  /** Accepted for compatibility with the old cross-process lock; an in-isolate mutex ignores it. */
   readonly staleMs?: number;
-  /** Cross-process polling interval. Meaningless for an in-isolate mutex. */
+  /** Accepted for compatibility with the old cross-process lock; an in-isolate mutex ignores it. */
   readonly pollMs?: number;
 }
 
@@ -68,7 +67,7 @@ export interface HostingProfileEntry {
 
 /** The read half of the configuration store. */
 export interface ConfigReader {
-  /** Display label: a file path on desktop, `workspace:<id>` in the cloud. */
+  /** Display label of the store: `workspace:<id>`. */
   readonly configFile: string;
   load(): Promise<ConfigDocument>;
   listHostingProfiles(): Promise<HostingProfileEntry[]>;
@@ -97,7 +96,7 @@ export interface ConfigRepository extends ConfigReader, HostingProfileLock {
     name: string,
     operation: () => Promise<T>,
   ): Promise<T>;
-  /** Alias kept for symmetry with the site CLI's `withProfileLock` naming. */
+  /** Alias, named as the site CLI names it. */
   withProfileLock<T>(name: string, operation: () => Promise<T>): Promise<T>;
   withSavedPushLock<T>(name: string, operation: () => Promise<T>): Promise<T>;
 

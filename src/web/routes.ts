@@ -74,6 +74,7 @@ import type { Actor } from "../cloudflare/actor.js";
 import { PROVIDER_KINDS, isProviderKind } from "../config/schema.js";
 import type { HistoryReader } from "../storage/ports.js";
 import { createHostingToolsHandler } from "./handlers/hosting-tools.js";
+import { createJobResolveHandler } from "./handlers/job-resolve.js";
 import { createRestoreHandler } from "./handlers/restore.js";
 import { CliError } from "../errors.js";
 import { createAcknowledgementHandler } from "./handlers/acknowledgement.js";
@@ -102,11 +103,13 @@ import { acknowledgementFor } from "./services/acknowledgements.js";
 import type { AcknowledgementPort } from "./services/acknowledgements.js";
 import type { PushService } from "./services/pushes.js";
 import type { ProviderService } from "./services/providers.js";
+import type { ProviderRemovalPlans } from "./services/removal-plans.js";
 import type { SetupJobService } from "./services/setup-jobs.js";
 import { restrictToProfiles, type SitesService } from "./services/sites.js";
 import { defaultDashboardSignals, ALL_PROFILES_SENTINEL } from "./signals.js";
 import { renderDocument } from "./views/layout.js";
 import { renderPageBody, type PageModel } from "./views/pages.js";
+import { JOB_RESOLVE_PATH } from "./views/job-progress.js";
 import { setupViewForJob } from "./views/setup.js";
 import {
   EMPTY_NOTICE,
@@ -166,6 +169,12 @@ export interface RouteContext {
   readonly now: () => number;
   /** Provider-profile mutation and the `lastChecked` map. */
   readonly providers: ProviderService;
+  /**
+   * The one-use confirmations of "Remove hosting account" reviews. State that
+   * must outlive one request lives in a service like this one, never in a
+   * handler factory's closure (the table is rebuilt per request).
+   */
+  readonly removalPlans: ProviderRemovalPlans;
   /** Provider site inventory and its five-minute cache. */
   readonly sites: SitesService;
   /** Saved-push validation and persistence. */
@@ -254,26 +263,49 @@ export const PAGE_ROUTE_PATHS: readonly string[] = Object.freeze(
 );
 
 /**
+ * A list the page shows for orientation only. A failure to read it must not
+ * hide the page, so it is an empty list rather than an error.
+ */
+async function listBestEffort<T>(
+  read: (() => Promise<readonly T[]>) | undefined,
+): Promise<readonly T[]> {
+  if (read === undefined) return [];
+  try {
+    return await read();
+  } catch {
+    return [];
+  }
+}
+
+/**
  * The per-page extras, read from stored state only.
  *
  * Neither push page may trigger a provider call — Go's did not either
- * (`server.go:782`, `:931`) — so both of those are warm-inventory lookups that
- * return "we have not looked yet" rather than going and looking, and the setup
- * page is a lookup in the job registry. An absent value is a state each renderer
- * has words for, not a hole to fill with invented data.
+ * (`server.go:782`, `:931`) — so both of those are warm-inventory lookups plus
+ * reads of the durable job rows, and the setup page is a lookup of one job. An
+ * absent value is a state each renderer has words for, not a hole to fill with
+ * invented data.
+ *
+ * Every job read names the signed-in member explicitly (`context.actor`): the
+ * services keep no "current user".
  *
  * A returned `notice` is the page-load notice — currently only "Setup job not
  * found." — and reaches both the toast and the model. Everything else is a
  * `PageModel` field.
  */
-function pageExtras(
+async function pageExtras(
   context: RouteContext,
   page: DashboardPage,
   request: DashboardRequest,
-): Partial<PageModel> {
+): Promise<Partial<PageModel>> {
+  const actor = context.actor;
   if (request.path === "/backup-restore" || request.path === "/backup-create") {
     const id = request.query.get("job");
-    const job = id ? context.restore?.snapshot(id) : undefined;
+    const job =
+      id && context.restore
+        ? await context.restore.getJob(actor, id)
+        : undefined;
+    const restore = context.restore;
     return {
       restore: {
         create:
@@ -291,14 +323,18 @@ function pageExtras(
                 "This job is no longer available. Check Hosting history and the hosting provider before retrying.",
             }
           : {}),
-        jobs: context.restore?.list() ?? [],
+        jobs: await listBestEffort(
+          restore ? () => restore.listJobs(actor) : undefined,
+        ),
       },
     };
   }
   if (page === "pushes") {
     const warm = context.sites.warm(ALL_PROFILES_SENTINEL, true);
     const jobId = request.query.get("job");
-    const job = jobId ? context.pushExecution?.snapshot(jobId) : undefined;
+    const execution = context.pushExecution;
+    const job =
+      jobId && execution ? await execution.getJob(actor, jobId) : undefined;
     return {
       ...(job ? { pushJob: job } : {}),
       ...(jobId && !job
@@ -310,7 +346,9 @@ function pageExtras(
             },
           }
         : {}),
-      pushJobs: context.pushExecution?.list() ?? [],
+      pushJobs: await listBestEffort(
+        execution ? () => execution.listJobs(actor) : undefined,
+      ),
       pushHistory: request.query.get("view") === "history",
       pushes: {
         groups: warm?.groups ?? [],
@@ -378,10 +416,10 @@ function pageExtras(
  * The precedence is Go's: an explicit `?job=` wins, then the latest job for
  * `(profile, env)`, then a fresh view built from the link's four values.
  */
-function setupExtras(
+async function setupExtras(
   context: RouteContext,
   request: DashboardRequest,
-): Partial<PageModel> {
+): Promise<Partial<PageModel>> {
   const query = (name: string): string =>
     (request.query.get(name) ?? "").trim();
   const profile = query("profile");
@@ -390,7 +428,7 @@ function setupExtras(
 
   const jobId = query("job");
   if (jobId !== "") {
-    const job = context.setupJobs.snapshot(jobId);
+    const job = await context.setupJobs.getFor(context.actor, jobId);
     if (job === undefined) {
       const notice: DashboardNotice = {
         level: "danger",
@@ -405,7 +443,11 @@ function setupExtras(
   }
 
   if (profile !== "" && envId !== "") {
-    const job = context.setupJobs.latestForTarget(profile, envId);
+    const job = await context.setupJobs.latestFor(
+      context.actor,
+      profile,
+      envId,
+    );
     if (job !== undefined) return { setup: setupViewForJob(job, labels) };
   }
   return { setup: { profile, envId, ...labels, jobId: "", job: null } };
@@ -441,7 +483,6 @@ function pageHandler(context: RouteContext, page: DashboardPage): RouteHandler {
       );
     }
     let renderedPage = page;
-    if (page === "pushes") await context.pushExecution?.refresh(false);
     let providerOnboarding = false;
     if (request.path === "/") {
       // First run: no hosting account is configured, so the landing page is
@@ -460,7 +501,7 @@ function pageHandler(context: RouteContext, page: DashboardPage): RouteHandler {
       // expression all start on the same kind.
       firstProviderKind: PROVIDER_KINDS[0],
     });
-    const extras = pageExtras(context, renderedPage, request);
+    const extras = await pageExtras(context, renderedPage, request);
     if (request.path === "/hosting-tools") {
       const profile = request.query.get("profile") ?? "";
       const provider = view.profiles.find(
@@ -645,6 +686,15 @@ export function createRouteTable(context: RouteContext): readonly Route[] {
       path: "/_dashboard/setup/start",
       auth: "token",
       handler: createSetupStartHandler(context),
+    },
+    // The operator's verdict for a job stuck in `needs_verification` ("It
+    // completed" / "It did not happen"). It sends nothing to a provider: it only
+    // settles the record. The needs-verification pages post to it.
+    {
+      method: "POST",
+      path: JOB_RESOLVE_PATH,
+      auth: "token",
+      handler: createJobResolveHandler(context),
     },
     // The only prefix row. The job id is part of the path,
     // and so is the optional `/stream` suffix; `parseSetupJobPath` refuses

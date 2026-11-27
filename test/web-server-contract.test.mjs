@@ -113,7 +113,10 @@ function routeContext(overrides = {}) {
       resolveSite: () => undefined,
     },
     pushes: { upsert: async () => "x", remove: async () => "x" },
-    setupJobs: { snapshot: () => undefined, latestForTarget: () => undefined },
+    setupJobs: {
+      getFor: async () => undefined,
+      latestFor: async () => undefined,
+    },
     acknowledgements: {
       forUser: () => ({ accepted: async () => true, accept: async () => {} }),
     },
@@ -533,6 +536,7 @@ const SHIPPED_ROUTES = [
   "GET /backup-create",
   "GET /hosting-tools",
   "GET /_dashboard/hosting-tools/run",
+  "GET /_dashboard/jobs/resolve",
   "GET /_dashboard/backups/create-plan",
   "GET /_dashboard/backups/catalog",
   "GET /_dashboard/backups/plan",

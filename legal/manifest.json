@@ -5,8 +5,7 @@
   "assetDigests": {
     "src/web/static/datastar.js": "2837d87acf6ee0ba8e4e63765926c25a98d63883b02f88be194a86b81d3fd24a",
     "src/web/static/fonts/montserrat-var.woff2": "06b16db7a969135d48d38c49183be7fb88d4452e2a3011957c7851941f4e4879",
-    "src/web/static/fonts/jetbrains-mono-var.woff2": "18be452724bfdc236c074ca94a249a7f41a86752c7d04ab258ce9ed5651f6a7e",
-    "src/web/views/ai-logos.ts": "a9ad58e13549cd8676fdd2c26ad3a8bffe83246aa07a8c75431ce9944d6fa141"
+    "src/web/static/fonts/jetbrains-mono-var.woff2": "18be452724bfdc236c074ca94a249a7f41a86752c7d04ab258ce9ed5651f6a7e"
   },
   "components": [
     {
@@ -57,36 +56,6 @@
       "source": "https://github.com/JetBrains/JetBrainsMono",
       "licenseFiles": ["licenses/jetbrains-mono.txt"],
       "notes": "The upstream version was not recorded when vendored. This digest identifies the exact distributed font; no upstream release is asserted."
-    },
-    {
-      "id": "simple-icons",
-      "name": "Simple Icons: OpenAI and Claude",
-      "version": "14.3.0",
-      "license": "CC0-1.0",
-      "scope": "dashboard icons",
-      "source": "https://github.com/simple-icons/simple-icons/tree/14.3.0",
-      "licenseFiles": ["licenses/simple-icons.txt"],
-      "notes": "The CC0 dedication for the SVG artwork does not grant trademark rights or imply endorsement."
-    },
-    {
-      "id": "simple-icons-cursor-opencode",
-      "name": "Simple Icons: Cursor and OpenCode",
-      "version": "4ba19240849175ab4b855a732ab98c0f87cfb714",
-      "license": "CC0-1.0",
-      "scope": "dashboard icons",
-      "source": "https://github.com/simple-icons/simple-icons/tree/4ba19240849175ab4b855a732ab98c0f87cfb714",
-      "licenseFiles": ["licenses/simple-icons.txt"],
-      "notes": "Existing path data was matched to this upstream revision. Brand names and marks remain the property of their owners."
-    },
-    {
-      "id": "vscode",
-      "name": "Visual Studio Code icon",
-      "version": "official stable SVG; bundled artwork identified in asset digests",
-      "license": "Microsoft brand terms",
-      "scope": "dashboard icon",
-      "source": "https://code.visualstudio.com/brand",
-      "licenseFiles": [],
-      "notes": "Visual Studio Code, VS Code, and the Visual Studio Code icon are trademarks of Microsoft Corporation. All rights reserved. Used to identify a supported AI client, not to imply endorsement. This artwork is not classified as MIT solely because VS Code source code is MIT."
     }
   ]
 }

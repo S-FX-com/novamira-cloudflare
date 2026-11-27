@@ -24,13 +24,6 @@
  * **Display data** (what the review and job pages print) is derived once, at
  * plan time, by the operations layer and stored with the job; this adapter only
  * reshapes it. Nothing here renders markup.
- *
- * ### Legacy members
- *
- * `snapshot`, `list`, `refresh`, `startMonitoring` and `shutdown` are still read
- * by `routes.ts` and `server.ts` (outside this slice). They hold no state and
- * answer "nothing"; the page loaders must move to `getJob` / `listJobs` (see the
- * hand-off notes), after which they go.
  */
 
 import { CliError } from "../../errors.js";
@@ -104,17 +97,6 @@ export interface PushExecutionService {
     id: string,
     outcome: "succeeded" | "failed",
   ): Promise<PushJob>;
-
-  /** Legacy: holds no state; still read by `routes.ts`. Always `undefined`. */
-  snapshot(id: string): PushJob | undefined;
-  /** Legacy: holds no state; still read by `routes.ts`. Always empty. */
-  list(): readonly PushJob[];
-  /** Legacy: no provider call is made from the web layer. */
-  refresh(checkProvider?: boolean): Promise<void>;
-  /** Legacy: the alarm observes pushes; nothing to start. */
-  startMonitoring(): void;
-  /** Legacy: nothing to stop. */
-  shutdown(): Promise<void>;
 }
 
 const UNWIRED = (): CliError =>
@@ -180,33 +162,8 @@ export function pushJobOf(job: JobDetail): PushJob {
 }
 
 export function createPushExecutionService(
-  options: PushExecutionServiceOptions,
-): PushExecutionService;
-/**
- * Legacy positional wiring, still used by `src/web/server.ts`. It yields a
- * service that is not connected to the job engine.
- */
-export function createPushExecutionService(
-  store: unknown,
-  hosting: unknown,
-  now?: unknown,
-  history?: unknown,
-  endpointLabel?: (
-    profile: string,
-    environment: string,
-    site: string,
-  ) => string | undefined,
-): PushExecutionService;
-export function createPushExecutionService(
-  ...args: unknown[]
+  options: PushExecutionServiceOptions = {},
 ): PushExecutionService {
-  const first = args[0];
-  const options: PushExecutionServiceOptions =
-    typeof first === "object" &&
-    first !== null &&
-    ("operations" in first || "config" in first)
-      ? (first as PushExecutionServiceOptions)
-      : {};
   const operations = (): DashboardHostingOperations => {
     if (options.operations === undefined) throw UNWIRED();
     return options.operations;
@@ -270,11 +227,5 @@ export function createPushExecutionService(
       if (job === undefined) throw new CliError("not_found", "Not found.");
       return job;
     },
-
-    snapshot: () => undefined,
-    list: () => [],
-    refresh: () => Promise.resolve(),
-    startMonitoring: () => undefined,
-    shutdown: () => Promise.resolve(),
   };
 }

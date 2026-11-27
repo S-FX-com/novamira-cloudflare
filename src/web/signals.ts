@@ -65,7 +65,6 @@ export interface ProviderFormSignals {
   readonly detailsOpen: boolean;
   readonly profile: string;
   readonly provider: string;
-  readonly credentialEnv: string;
   /**
    * The only signal that ever holds a secret. It is typed into the page,
    * posted in the request body, and handed straight to the credential store; it
@@ -229,7 +228,6 @@ export function defaultProviderFormSignals(
     detailsOpen: false,
     profile: "",
     provider: firstProviderKind ?? "",
-    credentialEnv: "",
     credentialValue: "",
     companyId: "",
     apiBaseUrl: "",

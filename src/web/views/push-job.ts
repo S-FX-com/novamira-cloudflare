@@ -52,7 +52,7 @@ function elapsed(job: PushJob): Html {
 function progressNote(job: PushJob): Html | false {
   switch (job.status) {
     case "queued":
-      return html`<p class="field-help">The push is queued and starts within a few seconds. You can close Novamira HQ: it keeps running and its result is saved.</p>`;
+      return html`<p class="field-help">The push is queued and starts within a few seconds. You can close this page: the job keeps running and its result is saved.</p>`;
     case "running":
       return html`<p class="field-help">Novamira HQ is sending the push to the hosting provider. You can close this page: the job keeps running.</p>`;
     case "observing":

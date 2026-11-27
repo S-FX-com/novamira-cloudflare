@@ -29,8 +29,8 @@ import {
   serializeProviderValidation,
 } from "../dist/hosting/types.js";
 import { createPressableClient } from "../dist/hosting/providers/pressable.js";
-import { envCredential } from "../dist/config/schema.js";
-import { SecretValue } from "../dist/credentials/store.js";
+import { storedCredential } from "../dist/config/schema.js";
+import { SecretValue } from "../dist/credentials/neutral.js";
 
 const CLIENT_ID = "test-client-id";
 const CLIENT_SECRET = "test-client-secret";
@@ -121,7 +121,7 @@ function pressableContext(server, overrides = {}) {
     profileName: "pressable-test",
     profile: {
       provider: "pressable",
-      credential: envCredential("PRESSABLE_CLIENT_SECRET"),
+      credential: storedCredential("a".repeat(64)),
       companyId: CLIENT_ID,
     },
     baseUrl,

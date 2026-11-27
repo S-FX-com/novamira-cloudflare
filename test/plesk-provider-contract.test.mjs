@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { envCredential } from "../dist/config/schema.js";
+import { storedCredential } from "../dist/config/schema.js";
 import { SecretValue } from "../dist/credentials/resolve.js";
 import { createHttpClient } from "../dist/hosting/http-client.js";
 import {
@@ -137,7 +137,7 @@ function fixture(options = {}) {
     profileName: "test",
     profile: {
       provider: "plesk",
-      credential: envCredential("PLESK_API_KEY"),
+      credential: storedCredential("a".repeat(64)),
       ...(options.missingUrl ? {} : { apiBaseUrl: baseUrl }),
     },
     baseUrl,

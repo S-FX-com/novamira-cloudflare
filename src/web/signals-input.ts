@@ -93,7 +93,6 @@ function boolean(
 export interface ProviderFormInput {
   readonly profile: string;
   readonly provider: string;
-  readonly credentialEnv: string;
   /**
    * The provider secret, byte for byte as it was typed. Never trimmed, never
    * logged, never rendered back, never placed in a URL — it goes to
@@ -112,7 +111,6 @@ export function parseProviderForm(
   return {
     profile: trimmedString(form, "profile"),
     provider: trimmedString(form, "provider"),
-    credentialEnv: trimmedString(form, "credentialEnv"),
     credentialValue: rawString(form, "credentialValue"),
     companyId: trimmedString(form, "companyId"),
     apiBaseUrl: trimmedString(form, "apiBaseUrl"),
