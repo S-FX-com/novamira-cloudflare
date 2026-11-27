@@ -134,7 +134,7 @@ function unreachable(error: unknown): boolean {
 function unreachableError(cpanelOrigin: string): CliError {
   return new CliError(
     "network_error",
-    `Novamira HQ could not reach cPanel at ${cpanelOrigin} to upload the installer. Port 2083 must be reachable from this computer with a valid certificate. Nothing was uploaded.`,
+    `Novamira HQ could not reach cPanel at ${cpanelOrigin} to upload the installer. Port 2083 must be reachable from Novamira HQ with a valid certificate. Nothing was uploaded.`,
   );
 }
 

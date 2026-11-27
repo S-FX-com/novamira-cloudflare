@@ -4,12 +4,12 @@
 /**
  * The provisioning service's public surface.
  *
- * `src/cli/hosting/novamira.ts` and Phase 6's dashboard import from here and
- * from nowhere else inside `src/provisioning/`. The direction is one-way:
- * `src/cli/` and `src/web/` import from provisioning, and provisioning imports
- * from `src/errors.ts`, `src/json.ts`, `src/version.ts` and `src/hosting/*` —
- * never the reverse. That is what lets the dashboard run the whole setup
- * sequence with no commander, no `Renderer` and no `CommandIo` in the graph.
+ * The dashboard imports from here and from nowhere else inside
+ * `src/provisioning/`. The direction is one-way: `src/web/` imports from
+ * provisioning, and provisioning imports from `src/errors.ts`, `src/json.ts`,
+ * `src/version.ts` and `src/hosting/*` — never the reverse. That is what lets
+ * the dashboard run the whole setup sequence with no `Renderer` and no
+ * `CommandIo` in the graph.
  */
 
 export {

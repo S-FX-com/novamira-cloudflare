@@ -427,9 +427,9 @@ export function renderProvidersPage(model: ProvidersPageModel): Html {
 }
 
 /**
- * Go's `renderOnboarding` (`views.go:228-264`), with two safe starting paths:
- * discover environments through a hosting provider, or ask the site CLI to
- * authorize a site by URL. Neither path gives HQ a WordPress credential.
+ * Go's `renderOnboarding` (`views.go:228-264`), with one starting path:
+ * discover environments through a hosting provider. It gives HQ no WordPress
+ * credential; connecting a site to an AI client is the site CLI's job.
  */
 function renderOnboarding(model: ProvidersPageModel): Html {
   const openForm = seq(
@@ -437,11 +437,9 @@ function renderOnboarding(model: ProvidersPageModel): Html {
     set("providerForm.detailsOpen", jsBoolean(false)),
     focusElementById("provider-choice-heading"),
   );
-  return html`<section class="page onboarding"><header class="page-head"><div><h1>Add site</h1><p class="lede">Add a site manually or from a hosting account. Then configure your AI client to manage your sites.</p></div></header>${renderProviderFlash(
+  return html`<section class="page onboarding"><header class="page-head"><div><h1>Add hosting account</h1><p class="lede">Connect a hosting account to discover its sites. Then set up Novamira on a site and use your AI client to manage it.</p></div></header>${renderProviderFlash(
     model.notice,
-  )}<div class="onboard-cards"><a class="onboard-card feat"${hrefAttr(
-    url("/sites", { new: "cli" }),
-  )}><h2>Manually</h2><p>Connect a site directly when Novamira is already installed and you know its URL.</p><span class="button primary">Add site manually</span></a><button class="onboard-card" type="button"${ds.on(
+  )}<div class="onboard-cards"><button class="onboard-card feat" type="button"${ds.on(
     "click",
     openForm,
   )}><h2>From a hosting account</h2><p>Discover sites and environments from an existing account with a provider supported by Novamira HQ.</p><span class="button primary">Connect a hosting account</span></button></div>${renderProviderForm(
@@ -517,7 +515,7 @@ export function renderProviderForm(open: boolean): Html {
     "providerForm.credentialValue",
   )} autocomplete="new-password" required><small class="field-help"${ds.text(
     meta("credentialHelp"),
-  )}></small><small class="field-help">Your hosting credentials are stored only on this computer.</small></label><label${ds.classes(
+  )}></small><small class="field-help">Your hosting credentials are stored securely by Novamira HQ and are never shown again.</small></label><label${ds.classes(
     {
       hidden: or(
         equal(signal("providerForm.provider"), jsString("cloudways")),

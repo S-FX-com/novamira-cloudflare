@@ -4,11 +4,9 @@
 /**
  * The web layer's public surface.
  *
- * `src/web/` is a peer of `src/cli/`, not a consumer of it: the dashboard runs
- * the same services the commands do — `ConfigStore`, `HostingClientFactory`,
- * `src/provisioning/` — with no commander, no `Renderer` and no `CommandIo` in
- * the graph. Nothing under `src/web/` may import `src/cli/`; `src/cli/` imports
- * this module, and only this module.
+ * `src/web/` runs the hosting services — `ConfigStore`,
+ * `HostingClientFactory`, `src/provisioning/` — with no command framework in
+ * the graph and no child process: it makes provider requests and nothing else.
  *
  * Deliberately not re-exported: `unsafeRawHtml` (it has zero call sites outside
  * `html.ts` and should keep them), and every `@starfederation/datastar-sdk`
@@ -22,9 +20,6 @@ export {
   parseListenAddress,
   requireLoopbackHost,
   type BoundAddress,
-  type DashboardDoctor,
-  type DashboardIntegration,
-  type DashboardUpdates,
   type DashboardServer,
   type DashboardServerDependencies,
   type ListenAddress,
@@ -68,14 +63,12 @@ export {
 
 export {
   parsePushForm,
-  parseDiagnostics,
   parseProviderForm,
   parseSetup,
   parseSiteBrowser,
   readQuerySignals,
   MAX_QUERY_SIGNAL_BYTES,
   type PushFormInput,
-  type DiagnosticsInput,
   type ProviderFormInput,
   type SetupInput,
   type SiteBrowserInput,
@@ -88,8 +81,6 @@ export {
   createProviderService,
   createSetupJobService,
   createSitesService,
-  connectionFor,
-  connectionKey,
   MAX_EVENTS,
   MAX_JOBS,
   SITES_CACHE_TTL_MS,
@@ -182,12 +173,6 @@ export {
 } from "./views/sites.js";
 
 export {
-  renderConnectForm,
-  renderSiteProfileActions,
-  renderSiteProfileRow,
-} from "./views/site-profiles.js";
-
-export {
   pushesStatusLine,
   pushScopeSummary,
   renderPushNewPage,
@@ -195,31 +180,6 @@ export {
   type PushNewView,
   type WarmSitesView,
 } from "./views/pushes.js";
-
-export {
-  renderDiagnosticsOutput,
-  renderDiagnosticsPage,
-} from "./views/diagnostics.js";
-
-export {
-  createDiagnosticsCapabilitiesHandler,
-  createDiagnosticsDoctorHandler,
-  patchDiagnosticsOutput,
-} from "./handlers/diagnostics.js";
-
-export { renderSettingsPage } from "./views/settings.js";
-export {
-  initialUpdateCardView,
-  renderUpdateCard,
-  renderUpdatesPage,
-  type UpdateCardView,
-} from "./views/updates.js";
-
-export {
-  createUpdateCheckHandler,
-  createUpdateInstallHandler,
-  patchUpdateCard,
-} from "./handlers/updates.js";
 
 export {
   humanizeSetupError,
@@ -237,7 +197,6 @@ export {
 } from "./handlers/setup.js";
 
 export {
-  connectionView,
   pushView,
   environmentPushSupported,
   hostingProfileView,
@@ -246,17 +205,11 @@ export {
   DASHBOARD_PAGES,
   EMPTY_NOTICE,
   type ConfigView,
-  type ConnectionQuery,
-  type ConnectionResult,
-  type ConnectionSnapshot,
-  type ConnectionState,
-  type ConnectionView,
   type DashboardNotice,
   type DashboardPage,
   type PushView,
   type HostingProfileView,
   type NoticeLevel,
-  type UnavailableReason,
 } from "./views/types.js";
 
 export { renderHtml, type Html } from "./html.js";

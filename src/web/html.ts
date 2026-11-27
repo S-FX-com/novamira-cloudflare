@@ -501,31 +501,7 @@ export function hrefAttr(target: Url): Attr {
   return attr("href", renderUrl(target));
 }
 
-/** Fixed app-install destination, never an arbitrary external URL or SSE target. */
-export function cursorInstallHref(configuration: string): Attr {
-  const query = new URLSearchParams({
-    name: "novamira-hq",
-    config: Buffer.from(configuration, "utf8").toString("base64"),
-  });
-  return attr(
-    "href",
-    `cursor://anysphere.cursor-deeplink/mcp/install?${query.toString()}`,
-  );
-}
-
 const SAFE_PATH = /^\/[A-Za-z0-9\-._~!$&'()*+,;=:@%/]*$/;
-
-/** Only this product's HTTPS release pages and artifacts may be update links. */
-export function desktopReleaseHref(target: string): Attr {
-  if (
-    !/^https:\/\/github\.com\/use-novamira\/novamira-hq\/releases\/(?:tag|download)\/[A-Za-z0-9._%+/-]+$/.test(
-      target,
-    )
-  ) {
-    throw internalError("Invalid desktop release link.");
-  }
-  return attr("href", target);
-}
 
 /** Fixed product links; no caller-supplied external URLs. */
 export function aboutHref(link: "website" | "source" | "license"): Attr {

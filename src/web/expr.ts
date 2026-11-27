@@ -299,14 +299,10 @@ export function confirmThen(message: string, action: Expr): Expr {
   );
 }
 
-/** Browser-local hiding with optional, explicitly named authorization removal. */
-export function hideSite(
-  key: string,
-  label: string,
-  names: readonly string[],
-): Expr {
+/** Browser-local hiding: a preference kept in this browser, never a server call. */
+export function hideSite(key: string, label: string): Expr {
   return makeExpr(
-    `window.novamiraSites.hideSite(${renderExpr(jsString(key))}, ${renderExpr(jsString(label))}, ${JSON.stringify(names)}, $token)`,
+    `window.novamiraSites.hideSite(${renderExpr(jsString(key))}, ${renderExpr(jsString(label))})`,
   );
 }
 

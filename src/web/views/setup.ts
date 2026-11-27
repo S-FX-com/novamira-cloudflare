@@ -22,14 +22,16 @@
  *    token and connects nothing. The sentence now describes what
  *    `provisionNovamira` actually does — PHP gate, install, activate, AI
  *    Abilities, compatibility check — and says out loud that connecting the
- *    agent is a **separate** step run with the site CLI.
+ *    agent is a **separate** step the developer runs with their own Novamira
+ *    CLI.
  * 2. *The result block.* Go's `renderSetupResult` rendered "Saved Site Profile"
  *    with the site's URL, REST URL, **username**, **credential** and the config
  *    path it had just been written to. Deleted whole. The replacement renders
  *    `NovamiraSetupResult` (`src/provisioning/setup.ts:163-188`) — what landed on
  *    the site and whether it verified — and then the handoff command, taken from
  *    `result.handoff` (`src/provisioning/handoff.ts`) rather than concatenated
- *    here, so the dashboard and the CLI print the same line.
+ *    here, so every surface prints the same line. HQ runs nothing: the
+ *    command is text for the developer to run on their own computer.
  *
  * **`humanizeSetupError` is rewritten over `ErrorCode`, not over English.** Go
  * lower-cased the error text and searched it for `"json"`, `"timeout"`, `"401"`,
@@ -66,7 +68,6 @@ import {
   post,
   seq,
   set,
-  jsString,
   jsBoolean,
   signal,
   not,
@@ -246,7 +247,7 @@ function renderTargetPanel(view: SetupView, status: SetupDisplayStatus): Html {
  * command that connects the agent.
  */
 const SETUP_DESCRIPTION =
-  "This checks compatibility before changing the plugin. An outdated installation requires an explicit update. On Cloudways, you may need to enable AI Abilities in WordPress after installation. After setup, choose Authorize access to finish adding this site.";
+  "This checks compatibility before changing the plugin. An outdated installation requires an explicit update. On Cloudways, you may need to enable AI Abilities in WordPress after installation. Setup does not authorize your AI client: when it finishes, follow the Novamira CLI step shown with the result.";
 
 const AI_ABILITIES_WARNING =
   "When enabled, AI agents can execute PHP code and perform filesystem operations on this site. Use AI Abilities only on development or staging sites with a current backup.";
@@ -353,8 +354,7 @@ function yesNo(value: boolean): string {
  * Every field here comes off `NovamiraSetupResult`; none of them is a
  * credential, a username, a REST URL or a config path, because HQ produces none
  * of those. The `<pre>` renders `result.handoff.commandLine` — the copyable
- * one-liner, not `handoff.command`, which is the argv array the Connect action
- * spawns — so it cannot drift from what `hosting novamira setup` prints.
+ * one-liner for the developer's own Novamira CLI. HQ never runs it.
  */
 function renderSetupResult(result: NovamiraSetupResult): Html {
   const compatibility =
@@ -390,7 +390,7 @@ function renderSetupResult(result: NovamiraSetupResult): Html {
         : "not checked",
   )}</dl></details>${result.warnings.map(
     (warning) => html`<div class="notice warn">${warning.message}</div>`,
-  )}<div class="setup-connect"><h3>Finish adding this site</h3><p>Authorize access to finish adding this site.</p><button class="button primary" type="button"${ds.on("click", seq(set("cliSites.url", jsString(result.siteUrl)), set("cliSites.name", jsString("")), post(url("/_dashboard/site-profiles/connect", { unified: true }), { include: ["cliSites"] })))}${ds.indicator("cliSites.loading")}${ds.attrs({ disabled: signal("cliSites.loading") })}>Authorize access</button><p class="field-help" hidden${ds.attrs({ hidden: not(signal("cliSites.loading")) })}>Complete authorization in your browser if prompted. Finishing and saving the connection may take a moment.</p></div></section>`;
+  )}<div class="setup-connect"><h3>Connect your AI client</h3><p>Setup does not authorize your AI client. To finish adding this site, run this with the Novamira CLI on your own computer:</p><pre>${result.handoff.commandLine}</pre></div></section>`;
 }
 
 /** `prefix + value`, or nothing when the value is absent. */

@@ -36,13 +36,6 @@
 import { CliError } from "../errors.js";
 import { asRecord } from "../json.js";
 import type { DashboardRequest } from "./request.js";
-import { siteProfileRenameSignal } from "./signals.js";
-
-export function parseProLicense(
-  signals: Readonly<Record<string, unknown>>,
-): string {
-  return rawString(subtree(signals, "proForm"), "license");
-}
 
 export function parseRestoreForm(signals: Readonly<Record<string, unknown>>) {
   const source = subtree(signals, "restoreForm");
@@ -183,70 +176,6 @@ export function parseSiteBrowser(
     includeEnvs: boolean(browser, "includeEnvs"),
     search: trimmedString(browser, "search"),
   };
-}
-
-/* -------------------------------------------------------------------------- */
-/* cliSites                                                                   */
-/* -------------------------------------------------------------------------- */
-
-export interface CliSitesInput {
-  /** A site URL typed into the panel's "connect another site" box; `""` for none. */
-  readonly url: string;
-  /** Optional custom profile name; empty lets the site CLI derive one. */
-  readonly name: string;
-}
-
-/**
- * The site-profile panel's one posted signal.
- *
- * Trimmed, like every field but the provider credential: a pasted URL routinely
- * carries a leading or trailing space, and it is about to be validated by
- * `normalizeSiteUrl` on its way to an argv array. `loading` is not parsed
- * because it is the indicator Datastar writes, never something a client sends
- * HQ an opinion about.
- */
-export function parseCliSites(
-  signals: Readonly<Record<string, unknown>>,
-): CliSitesInput {
-  const sites = subtree(signals, "cliSites");
-  return {
-    url: trimmedString(sites, "url"),
-    name: trimmedString(sites, "name"),
-  };
-}
-
-/** The trimmed new name from one profile row's dynamic rename signal. */
-export function parseSiteProfileRename(
-  signals: Readonly<Record<string, unknown>>,
-  name: string,
-): string {
-  const path = siteProfileRenameSignal(name);
-  const value: unknown = signals[path];
-  return typeof value === "string" ? value.trim() : "";
-}
-
-/* -------------------------------------------------------------------------- */
-/* diagnostics                                                                */
-/* -------------------------------------------------------------------------- */
-
-export interface DiagnosticsInput {
-  /** The provider profile the capabilities action was fired for; `""` for none. */
-  readonly profile: string;
-}
-
-/**
- * The one signal the Diagnostics page binds.
- *
- * Go read it by re-unmarshalling the whole `dashboardSignals` struct when the
- * request carried `?datastar=` (`server.go:510-516`); here it is the same
- * defaulting parse every other subtree gets, so a client that sends no
- * `diagnostics` subtree at all lands on `""` — which the handler reports as
- * "select one provider profile first" rather than guessing a profile.
- */
-export function parseDiagnostics(
-  signals: Readonly<Record<string, unknown>>,
-): DiagnosticsInput {
-  return { profile: trimmedString(subtree(signals, "diagnostics"), "profile") };
 }
 
 /* -------------------------------------------------------------------------- */

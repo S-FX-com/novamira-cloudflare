@@ -14,11 +14,8 @@
  * **Why this file exists at all.** Phase 5 already wrote a correct comparison —
  * including the rule that a prerelease sorts *below* the matching final release
  * — inside `src/provisioning/compatibility.ts`, because the compatibility
- * preflight needs it. Phase 7-2's `src/update/` needs the same thing, and
- * `src/update/` importing `src/provisioning/` would be a layering smell: the
- * update checker has nothing to do with provisioning a WordPress site. So the
- * comparison moved down here, to a leaf both layers may import, and
- * `compatibility.ts` re-exports it so every existing caller — including
+ * preflight needs it. The comparison lives here, in a leaf any layer may
+ * import, and `compatibility.ts` re-exports it so every existing caller — including
  * `test/provisioning-contract.test.mjs`, which imports `parseSemver` and
  * `compareSemver` from `dist/provisioning/compatibility.js` — keeps resolving
  * unchanged.
@@ -27,10 +24,8 @@
  * already-parsed {@link Semver} records, which is what the compatibility
  * preflight wants: it parses once, decides which check id an unparseable
  * version belongs to, and then compares. {@link compareSemverStrings} takes two
- * strings and throws {@link InvalidSemverError} on either, which is what
- * `src/update/` wants: a registry that advertises a non-SemVer `latest` is a
- * `network_error` raised by the caller, and a parse that silently returned
- * `undefined` would let it become a silent "no update available".
+ * strings and throws {@link InvalidSemverError} on either, for a caller that
+ * must not let a parse that silently returned `undefined` pass as an answer.
  *
  * **Components stay as digit strings.** `1.0.99999999999999999999` is a legal
  * version and `Number` would round it; every comparison here is length-then-
@@ -39,7 +34,7 @@
  * **This module is a leaf and must stay one.** It imports nothing — not even
  * `../errors.js`, which is why {@link InvalidSemverError} is a plain `Error`
  * subclass rather than a `CliError`. A caller that needs a taxonomy code wraps
- * it; `src/update/registry.ts` does exactly that.
+ * it.
  */
 
 const SEMVER_IDENTIFIER = "(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)";
@@ -153,9 +148,8 @@ export function compareSemver(left: Semver, right: Semver): number {
 /**
  * {@link compareSemver} over two strings, refusing either that is not a SemVer.
  *
- * The site CLI's `compareSemver` has this signature, and `src/update/` is a
- * mirror of the site CLI's update modules, so keeping the spelling means the
- * two products' update code can be diffed line for line.
+ * The site CLI's `compareSemver` has this signature; keeping the spelling means
+ * the two products' comparison code can be diffed line for line.
  */
 export function compareSemverStrings(left: string, right: string): number {
   const parsedLeft = parseSemver(left);

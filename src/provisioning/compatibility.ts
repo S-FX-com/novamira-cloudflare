@@ -12,9 +12,8 @@
  * gap by checking the same matrix, from the same public document, before it
  * claims the site is ready.
  *
- * **This module must never import `@novamira/cli`.** The site CLI runs only in
- * a dedicated child process (AGENTS.md), so this is a
- * deliberate, reviewable copy of two of its files:
+ * **This module must never import the public Novamira CLI package.** HQ runs
+ * no site CLI, so this is a deliberate, reviewable copy of two of its files:
  *
  * - `novamira-cli/src/auth/metadata.ts` — the matrix and the document checks.
  * - `novamira-cli/src/semver.ts` — the SemVer comparison, including the rule
@@ -155,17 +154,14 @@ function unsupported(
 /* -------------------------------------------------------------------------- */
 
 /**
- * SemVer moved down to the leaf `src/semver.ts` in batch 7-2.
+ * SemVer lives in the leaf `src/semver.ts`.
  *
- * It used to live here, because this was the first module in HQ that needed the
- * rule that a prerelease sorts below the matching final release. `src/update/`
- * then needed the same comparison, and `src/update/` importing
- * `src/provisioning/` would be a layering smell — the update checker has
- * nothing to do with provisioning a WordPress site. The code is unchanged; only
- * its address moved, and it is re-exported here so every existing caller,
- * including `test/provisioning-contract.test.mjs`, keeps importing it from this
- * module. Diff `src/semver.ts` against `novamira-cli/src/semver.ts` when the
- * site CLI's matrix moves.
+ * This was the first module in HQ that needed the rule that a prerelease sorts
+ * below the matching final release. The code moved to a leaf so any layer may
+ * use it, and it is re-exported here so every existing caller, including
+ * `test/provisioning-contract.test.mjs`, keeps importing it from this module.
+ * Diff `src/semver.ts` against `novamira-cli/src/semver.ts` when the site CLI's
+ * matrix moves.
  */
 export {
   compareSemver,

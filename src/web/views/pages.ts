@@ -43,12 +43,6 @@ import { renderHostingTools, type HostingToolsView } from "./hosting-tools.js";
 import { renderRestore, type RestoreView } from "./restore.js";
 import { renderAboutPage } from "./about.js";
 import type { ProviderReadyView } from "./provider-ready.js";
-import type { McpConfiguration, McpRelocation } from "../../mcp-connection.js";
-import {
-  renderMcpPage,
-  type McpPageClient,
-  type McpSetupState,
-} from "./mcp.js";
 import { renderPushConfirmation } from "./push-confirmation.js";
 import { renderPushJob } from "./push-job.js";
 import type { PushJob } from "../services/push-execution.js";
@@ -61,47 +55,25 @@ import {
   type PushNewView,
   type WarmSitesView,
 } from "./pushes.js";
-import { renderDiagnosticsPage } from "./diagnostics.js";
 import { renderHistoryPage, type HistoryView } from "./history.js";
 import { renderHowToUsePage } from "./how-to-use.js";
 import { renderProvidersPage } from "./providers.js";
-import { renderSettingsPage, type SettingsTab } from "./settings.js";
-import { renderProPage } from "./pro.js";
-import { renderReadModePage } from "./read-mode.js";
-import { renderUpdatesPage } from "./updates.js";
 import { renderSetupPage, type SetupView } from "./setup.js";
 import type { SitesResult } from "../services/sites.js";
 import { renderSitesPage } from "./sites.js";
-import {
-  renderSiteConnectSuccess,
-  type SiteConnectSuccessView,
-} from "./site-profiles.js";
 import { isProviderKind } from "../../config/schema.js";
 import type { ConfigView, DashboardNotice, DashboardPage } from "./types.js";
 
 export interface PageModel {
-  readonly agentSetup?: import("../../agent-connection.js").AgentSetupView;
-  readonly agentSetupError?: string;
-  readonly pro?: import("../../pro/service.js").ProView;
-  readonly readMode?: import("../../pro/read-mode.js").ReadModeView;
-  readonly updatesAvailable?: boolean;
-  readonly desktopUpdates?: boolean;
   readonly hostingTools?: HostingToolsView;
   readonly restore?: RestoreView;
   readonly providerReady?: ProviderReadyView;
   readonly providerRemoval?: ProviderRemovalView;
-  readonly settingsTab?: SettingsTab;
   readonly sitesSnapshot?: SitesResult;
-  readonly siteConnectSuccess?: SiteConnectSuccessView;
   readonly pushConfirmation?: PushConfirmation;
   readonly pushJob?: PushJob;
   readonly pushJobs?: readonly PushJob[];
   readonly pushHistory?: boolean;
-  readonly mcp?: McpConfiguration;
-  readonly mcpClient?: McpPageClient;
-  readonly mcpSetup?: McpSetupState;
-  readonly mcpRelocation?: McpRelocation;
-  readonly mcpOutsideApplications?: boolean;
   readonly history?: HistoryView;
   readonly historyProfile?: string;
   readonly view: ConfigView;
@@ -153,19 +125,6 @@ export function renderPageBody(page: DashboardPage, model: PageModel): Html {
   switch (page) {
     case "about":
       return renderAboutPage(model.view);
-    case "mcp":
-      return renderMcpPage(
-        model.view,
-        model.mcp,
-        model.mcpClient,
-        model.mcpSetup,
-        {
-          ...(model.mcpRelocation ? { relocation: model.mcpRelocation } : {}),
-          ...(model.mcpOutsideApplications
-            ? { outsideApplications: true }
-            : {}),
-        },
-      );
     case "history":
       return renderHistoryPage(
         model.history ?? [],
@@ -185,13 +144,7 @@ export function renderPageBody(page: DashboardPage, model: PageModel): Html {
     case "sites":
       if (model.hostingTools) return renderHostingTools(model.hostingTools);
       if (model.restore) return renderRestore(model.restore);
-      return model.siteConnectSuccess
-        ? renderSiteConnectSuccess(model.siteConnectSuccess)
-        : renderSitesPage(
-            model.view,
-            model.signals.cliSites.open,
-            model.sitesSnapshot,
-          );
+      return renderSitesPage(model.view, model.sitesSnapshot);
     case "how-to-use":
       return renderHowToUsePage();
     case "pushes":
@@ -210,26 +163,6 @@ export function renderPageBody(page: DashboardPage, model: PageModel): Html {
       return renderPushNewPage(model.pushNew, model.view, model.pushes);
     case "novamira-setup":
       return renderSetupPage(setupWithProvider(model));
-    case "diagnostics":
-      return renderDiagnosticsPage();
-    case "settings":
-      return renderSettingsPage(
-        model.view,
-        model.settingsTab,
-        model.pro,
-        model.agentSetup,
-        model.agentSetupError,
-      );
-    case "novamira-pro":
-      return renderProPage(model.pro ?? {});
-    case "read-mode":
-      return renderReadModePage(model.readMode ?? {});
-    case "updates":
-      return renderUpdatesPage(
-        model.view.version,
-        model.updatesAvailable,
-        model.desktopUpdates,
-      );
     default: {
       const unexpected: never = page;
       throw new CliError(

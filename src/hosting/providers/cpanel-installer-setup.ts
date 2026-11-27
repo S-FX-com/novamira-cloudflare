@@ -57,7 +57,7 @@ const RETRIGGER_AT = 15;
 const DENY_ALL =
   "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n";
 const CONSENT_MESSAGE =
-  "This cPanel account has no WP Toolkit. Novamira HQ can upload Novamira and a temporary installer that removes itself after one run. Ask the user to approve the temporary installer: in the dashboard tick the approval on the setup page; from the CLI add --temporary-installer; through MCP pass allowTemporaryInstaller only after the user approves. Or install Novamira from WordPress → Plugins.";
+  "This cPanel account has no WP Toolkit. Novamira HQ can upload Novamira and a temporary installer that removes itself after one run. Ask the user to approve the temporary installer: in the dashboard tick the approval on the setup page; through MCP pass allowTemporaryInstaller only after the user approves. Or install Novamira from WordPress → Plugins.";
 const NO_REPORT_MESSAGE =
   "The temporary installer did not report a result. It may have partly run; check Plugins in WordPress before retrying.";
 const CONFLICT_MESSAGE =

@@ -17,8 +17,8 @@
  *
  * **What HQ does instead, and what it deletes.** The sequence is not
  * reimplemented at all: this service calls `provisionNovamira` from
- * `src/provisioning/` — the same function `hosting novamira setup` calls, with no
- * commander, no `Renderer` and no `CommandIo` in the graph — and wires its
+ * `src/provisioning/`, which has no command framework, no `Renderer` and no
+ * `CommandIo` in its graph — and wires its
  * `report` channel to {@link SetupJobService}'s event log. That channel exists
  * for exactly this caller; `src/provisioning/setup.ts:147` says so. The two
  * deleted steps are simply absent: HQ creates no WordPress user, holds no site
@@ -58,8 +58,6 @@ import { asCliError, CliError, type ErrorCode } from "../../errors.js";
 import type { HostingClientFactory } from "../../hosting/factory.js";
 import {
   provisionNovamira,
-  checkSiteCompatibility,
-  normalizeSiteUrl,
   type HttpFetch,
   type NovamiraSetupResult,
   type ProgressLevel,
@@ -109,12 +107,6 @@ export interface SetupJobStartInput {
 }
 
 export interface SetupJobService {
-  readyForConnection(
-    profile: string,
-    envId: string,
-    signal: AbortSignal,
-    siteUrl: string,
-  ): Promise<boolean>;
   /**
    * Start a run, or return the id of the one already running against this
    * target. Rejects when the hosting profile cannot be resolved.
@@ -297,29 +289,6 @@ export function createSetupJobService(
   };
 
   return {
-    readyForConnection: async (profile, envId, signal, siteUrl) => {
-      if (shuttingDown) throw unavailable();
-      // This is the Connect preflight, not provisioning: do not queue several
-      // remote WP-CLI calls before opening the authorization browser. A valid
-      // protected-resource document is sufficient to proceed; otherwise show
-      // Setup, whose explicit job performs the full provider-side inspection
-      // before making any change.
-      await options.hosting.clientFromProfile(profile);
-      signal.throwIfAborted();
-      if (!envId) return false;
-      const site = normalizeSiteUrl(siteUrl, options.environment, "--url");
-      try {
-        await checkSiteCompatibility(site, {
-          fetch: options.fetch,
-          signal,
-          timeoutMs: 3_000,
-        });
-        return true;
-      } catch {
-        signal.throwIfAborted();
-        return false;
-      }
-    },
     start: (input) => {
       const profile = input.profile.trim();
       const envId = input.envId.trim();

@@ -4,31 +4,21 @@
 import { asCliError } from "../errors.js";
 import type { McpServerDependencies } from "./server.js";
 
-/** Preserve source identity; never invent a cross-provider/WordPress match. */
+/**
+ * Every configured hosting account's sites and environments.
+ *
+ * Source identity is preserved: an entry is never merged with one from another
+ * account, and a failure is data, not an exception, so one unreachable account
+ * cannot hide the others or make a partial listing look complete.
+ */
 export async function listAllSites(
-  deps: McpServerDependencies,
+  deps: Pick<McpServerDependencies, "store" | "hosting">,
 ): Promise<unknown> {
   const sources: Record<string, unknown>[] = [];
   let complete = true;
   try {
-    if (!deps.siteOperations) throw new Error("Unavailable integration");
-    sources.push({
-      source: "wordpress",
-      status: "ok",
-      data: await deps.siteOperations.execute({ kind: "list" }),
-    });
-  } catch {
-    complete = false;
-    sources.push({
-      source: "wordpress",
-      status: "unavailable",
-      message:
-        "Connected WordPress sites could not be listed. Check the Novamira CLI integration in HQ Diagnostics.",
-    });
-  }
-  try {
     const profiles = await deps.store.listHostingProfiles();
-    // Sequential to avoid competing credential prompts and unbounded provider calls.
+    // Sequential to avoid competing credential reads and unbounded provider calls.
     for (const entry of profiles) {
       const identity = {
         source: "hosting",

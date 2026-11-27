@@ -9,12 +9,12 @@
  * name and config path. Under the boundary rule none of that exists: HQ never
  * holds a WordPress site token, never calls a REST route on a configured site's
  * behalf, and never proxies an Ability. What it emits instead is the one
- * command the operator runs next, through `novamira-hq site-cli`, which is the
- * tool that does hold the credential.
+ * command the developer runs next on their own computer, with the public
+ * Novamira CLI, which is the tool that does hold the credential.
  *
  * Both renderings come from one {@link Handoff} so the human line and the JSON
- * `next_step` cannot drift. `command` is the public forwarding argv;
- * dashboard actions use the integration resolver. `commandLine` is copyable.
+ * `next_step` cannot drift. `command` is the argv; `commandLine` is copyable.
+ * HQ itself never runs it.
  *
  * `novamira auth login <url>` carries NO `--name` and NO `--no-open`. Profile
  * naming belongs to the site CLI (it is the tool that owns the profile), and
@@ -24,8 +24,8 @@
 import type { NovamiraSetupResult } from "./setup.js";
 import { redactText } from "../output/redact.js";
 
-/** Public HQ command forwarding to the child that owns site credentials. */
-export const SITE_CLI_EXECUTABLE = "novamira-hq";
+/** The public Novamira CLI, which owns site credentials. HQ never runs it. */
+export const SITE_CLI_EXECUTABLE = "novamira";
 
 export interface Handoff {
   /** Public terminal argv, no shell. */
@@ -36,7 +36,7 @@ export interface Handoff {
 
 /** `novamira auth login <url>`. */
 export function connectHandoff(siteUrl: string): Handoff {
-  const command = [SITE_CLI_EXECUTABLE, "site-cli", "auth", "login", siteUrl];
+  const command = [SITE_CLI_EXECUTABLE, "auth", "login", siteUrl];
   return { command, commandLine: command.join(" ") };
 }
 
@@ -91,10 +91,10 @@ export function handoffData(
  * The human-mode stdout block.
  *
  * The migration plan illustrates the first line with a leading `✓`. The glyph
- * is deliberately dropped: nothing else in HQ's human output uses one
- * (`src/cli/print.ts` is entirely unstyled ASCII), the renderer has no
- * success-styling helper, and a non-ASCII glyph on a Windows console is a
- * needless failure mode. The two-line shape and the two-space indent are kept.
+ * is deliberately dropped: nothing else in HQ's human output uses one, the
+ * renderer has no success-styling helper, and a non-ASCII glyph on a Windows
+ * console is a needless failure mode. The two-line shape and the two-space
+ * indent are kept.
  */
 export function handoffHuman(result: NovamiraSetupResult): string {
   const state = result.plugin.activated

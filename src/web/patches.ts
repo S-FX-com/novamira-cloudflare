@@ -27,24 +27,18 @@
  * **A row lands with its renderer, never before it.** 6a shipped the three
  * fragments the app shell renders. 6b-1 added `provider-flash` with
  * `views/providers.ts`; 6b-2 added `sites-status` (inner) and `sites-result`
- * (outer) with `views/sites.ts`; 6b-3 closed the catalog with `setup-work` in
- * **both** modes — Go's did the same, because the page-level handler replaces
- * the element and the stream handler replaces only its body — plus
- * `diagnostics-output`, whose element `views/diagnostics.ts` renders and whose
- * two handlers landed in batch 7-1 with `src/doctor/`. Batch 7-2 added the last
- * row, `updates-card`, together with `src/update/`, the Settings page's card and
- * its two routes — in one diff, because adding a row here without a renderer
+ * (outer) with `views/sites.ts`; 6b-3 added `setup-work` in **both** modes —
+ * Go's did the same, because the page-level handler replaces the element and
+ * the stream handler replaces only its body. The Diagnostics and update-card
+ * rows left the catalog with those pages: adding a row here without a renderer
  * breaks conventions rule 28, which is the point: the catalog and the DOM cannot
- * drift. **The catalog is now closed**: every id it names is rendered and
- * patched by shipped code, and there is no phase left holding a row back.
+ * drift. Every id the catalog names is rendered and patched by shipped code.
  *
- * **`connCellId` is the *provider table's* cell**, and it is easy to confuse
- * with the other thing called "connection". This id names the cell that shows
- * whether a hosting profile's **API credential** works (`ProviderClient.validate`,
- * patched by `/_dashboard/providers/validate`). The sites page's per-environment
- * cell answers a completely different question — whether a **WordPress site** is
- * connected to Novamira, from `src/connection-state.ts`'s four-state union — and
- * has no fragment id at all, because the whole `#sites-result` is replaced.
+ * **`connCellId` is the *provider table's* cell.** This id names the cell that
+ * shows whether a hosting profile's **API credential** works
+ * (`ProviderClient.validate`, patched by `/_dashboard/providers/validate`). The
+ * sites page has no per-environment connection cell at all: HQ reports what the
+ * hosting providers say and nothing about a WordPress site's own authorization.
  *
  * **Per-row signals live in `signals.ts`, not here.** Go's `connSignal`/
  * `rowSignal` built `"checking" + alnum(profile)`, which is not injective: the
@@ -71,9 +65,7 @@ export type StaticPatchSelectorId =
   | "provider-flash"
   | "sites-status"
   | "sites-result"
-  | "setup-work"
-  | "diagnostics-output"
-  | "updates-card";
+  | "setup-work";
 
 /**
  * The catalog. Conventions rule 27 asserts it is non-empty and that every
@@ -91,14 +83,6 @@ export const SSE_PATCH_FRAGMENTS: readonly PatchFragment[] = Object.freeze([
   // load, while the status line — which changes on every spinner — must not.
   { selectorId: "sites-status", mode: "inner" },
   { selectorId: "sites-result", mode: "outer" },
-  // The site-profile panel on the same page, and a *different* subject: this
-  // one is what `novamira sites list` holds, where `sites-result` is what the
-  // hosting providers report. Outer, because the panel's root carries the
-  // `data-init` that loads it and an inner patch would leave the pre-load root
-  // in place, re-firing the listing on every repaint — the same reason
-  // `updates-card` is outer. It is a sibling of `#sites-result`, never inside
-  // it: `sites-filter.js` observes that element for mutations and buckets
-  // `.site-row` children, and neither concerns this panel.
   // The one id that appears twice, because two handlers replace two different
   // things about the same element. `/_dashboard/setup/jobs/<id>` replaces the
   // element **outer**, wrapper included, because the wrapper carries the
@@ -108,17 +92,6 @@ export const SSE_PATCH_FRAGMENTS: readonly PatchFragment[] = Object.freeze([
   // catalog carried both rows for the same reason.
   { selectorId: "setup-work", mode: "outer" },
   { selectorId: "setup-work", mode: "inner" },
-  // Rendered by `views/diagnostics.ts` since 6b-1, and patched by
-  // `handlers/diagnostics.ts`'s two routes since 7-1. It is the only fragment
-  // outside `#toast` that both diagnostics routes touch, and neither of them
-  // patches `#main`: repainting would reset the provider `<select>`.
-  { selectorId: "diagnostics-output", mode: "outer" },
-  // The last row, and the one that closes the catalog. `views/updates.ts`
-  // renders the element and `handlers/updates.ts`'s two routes replace it whole
-  // — outer, because the card's `data-init` self-check attribute lives on the
-  // root and an inner patch would leave the pre-check version of it in place,
-  // re-firing the silent check on every repaint.
-  { selectorId: "updates-card", mode: "outer" },
 ] as const satisfies readonly PatchFragment[]);
 
 declare const ConnCellBrand: unique symbol;

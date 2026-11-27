@@ -23,12 +23,10 @@
  * discovery document, evaluated against HQ's own copy of the site CLI's
  * matrix, and emits the handoff only when the site provably is ready.
  *
- * **The signature has no commander in it.** No `Renderer`, no `CommandIo`, no
- * `Command`. Phase 6's dashboard calls `provisionNovamira` directly, so
- * `src/provisioning/` must never import `src/cli/`; the CLI handler is a thin
- * adapter over this function. Progress is an optional `(level, message)`
- * callback that the CLI wires to `renderer.note` and the dashboard wires to a
- * job log, and the environment is an injected record rather than
+ * **The signature has no command framework in it.** No `Renderer`, no
+ * `CommandIo`, no `Command`: the dashboard calls `provisionNovamira` directly.
+ * Progress is an optional `(level, message)` callback that the dashboard wires
+ * to a job log, and the environment is an injected record rather than
  * `process.env`.
  *
  * **The fatal asymmetry is deliberate.** The PHP gate is fatal and runs first,
@@ -94,10 +92,7 @@ import { provisionProviderApi } from "./provider-api.js";
 /* -------------------------------------------------------------------------- */
 
 /**
- * The polling defaults, duplicated from `src/cli/flags.ts`'s
- * `DEFAULT_POLL_INTERVAL_SECONDS` / `DEFAULT_POLL_TIMEOUT_SECONDS` rather than
- * imported: those constants belong to the CLI's option grammar, which this
- * layer may not depend on. The two must stay in step.
+ * The polling defaults: five seconds between polls, a five-minute budget.
  */
 const DEFAULT_INTERVAL_SECONDS = 5;
 const DEFAULT_TIMEOUT_SECONDS = 300;
@@ -214,9 +209,8 @@ const SKIPPED_COMPATIBILITY: CompatibilityReport = {
 /* -------------------------------------------------------------------------- */
 
 /**
- * The `--env` gate. `src/cli/inputs.ts`'s `requireOption` says "unless
- * --from-json is used", which is false here: setup has no `--from-json`, so it
- * would send an operator looking for a flag that does not exist.
+ * The environment gate: setup needs an explicit environment, and the message
+ * names the Sites page rather than a flag.
  */
 function requireEnvId(value: string): string {
   if (value === "")

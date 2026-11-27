@@ -16,9 +16,9 @@
  * is not. It is a `GET`, but it reaches live provider APIs and its answer is
  * patched straight into the DOM, so a cross-origin `<img src>` against an
  * unauthenticated version would burn an operator's provider rate limit from any
- * page they happened to have open. The cache, the profile walk and the
- * connected-state round all live in `services/sites.ts`; what is left here is
- * the option precedence and the patch set.
+ * page they happened to have open. The cache and the profile walk live in
+ * `services/sites.ts`; what is left here is the option precedence and the
+ * patch set.
  *
  * **The option precedence is Go's, in Go's order** (`siteRequestOptions`,
  * `server.go:849-863`): the `sites` signal subtree first, then `?profile=`,
@@ -103,11 +103,8 @@ export function siteRequestOptions(
 }
 
 /**
- * The three fragments, always in this order.
- *
- * Exported because `/_dashboard/connect` sends exactly the same set after a
- * successful login — one sequence, one place, so the two routes cannot drift
- * into patching the same elements in different modes.
+ * The three fragments, always in this order — one sequence, one place, so the
+ * route cannot drift into patching the same elements in different modes.
  */
 export function patchSites(
   stream: SseStream,
@@ -127,11 +124,7 @@ export function patchSites(
   });
   stream.patchElements(
     renderSitesResult({
-      profile: options.profile,
-      includeEnvs: options.includeEnvs,
       groups: result?.groups ?? [],
-      connections: result?.connections ?? null,
-      siteProfiles: result?.siteProfiles ?? null,
       notice: inlineNotice,
     }),
     { selectorId: "sites-result", mode: "outer" },
@@ -154,12 +147,7 @@ export function createSitesHandler(context: RouteContext): RouteHandler {
         options = siteRequestOptions(request);
         const result = parseBoolean(request.query.get("cached"))
           ? context.sites.snapshot(options.profile, options.includeEnvs)
-          : parseBoolean(request.query.get("connections_only"))
-            ? await context.sites.verifyConnections(
-                options.profile,
-                options.includeEnvs,
-              )
-            : await context.sites.list(options);
+          : await context.sites.list(options);
         patchSites(stream, options, result, EMPTY_NOTICE);
       } catch (error) {
         const cliError = asCliError(error);

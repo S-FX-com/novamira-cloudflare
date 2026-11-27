@@ -12,10 +12,8 @@
  * backtick — is *refused* rather than escaped. There is no escaping scheme that
  * is correct for every provider's shell, so HQ does not attempt one.
  *
- * They lived in `src/cli/payloads.ts` because the CLI was the only caller. They
- * are provider machinery, not CLI grammar, and Phase 5's provisioning service
- * builds WP-CLI lines with no commander in the graph, so they move down here.
- * `src/cli/payloads.ts` re-exports all three unchanged.
+ * They are provider machinery, shared by the provisioning service and the
+ * provider adapters that build WP-CLI lines.
  */
 
 import { CliError } from "../errors.js";

@@ -140,29 +140,16 @@
     refilter();
   }
 
-  window.novamiraSites = Object.freeze({ hideSite: function (key, label, names, token) {
+  window.novamiraSites = Object.freeze({ hideSite: function (key, label) {
     if (hiddenSites.has(key)) {
       try { saveVisibility(key, false); }
       catch (_) { window.novamiraUi.notice("Could not save the visibility preference."); }
       return;
     }
     var message = 'Hide “' + label + '” and all its environments from this list? This does not delete the website. Use “Show hidden sites” to show it again.';
-    if (names.length) message += " Access is kept unless you select a connection below. Disconnecting removes this device’s authorization; you will need to authorize access again. Other saved connections to this site are affected too.";
-    window.novamiraUi.confirmAction(message, async function (selected) {
-      // Check storage before removing any authorization; never hide after a failed request.
-      localStorage.setItem(HIDDEN_KEY, JSON.stringify(Array.from(hiddenSites)));
-      for (var name of selected) {
-        var response = await fetch("/_dashboard/site-profiles/logout?response=json&name=" + encodeURIComponent(name), {
-          method: "POST", headers: { "X-Novamira-Dashboard-Token": token, "Content-Type": "application/json" }, body: "{}"
-        });
-        var result = await response.json();
-        if (!response.ok || !result.ok || !result.data || result.data.disconnected !== true) throw new Error("Disconnect not confirmed");
-      }
+    window.novamiraUi.confirmAction(message, async function () {
       saveVisibility(key, true);
-      if (selected.length) window.location.reload();
-    }, "Hide site", names.map(function (name) {
-      return { value: name, label: names.length === 1 ? "Also disconnect this site (" + name + ")" : "Also disconnect: " + name };
-    }));
+    }, "Hide site", []);
   } });
 
   // User typing: delegated so it survives toolbar re-renders.

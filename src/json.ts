@@ -5,15 +5,10 @@
  * RFC 6901 lookups and JSON-object narrowing, with no dependency on anything
  * else in the tree.
  *
- * Go kept `jsonPointerLookupString` and `decodeJSONPointerToken` in
- * `internal/cli/helpers.go`, next to the flag parsing, because the only callers
- * were command handlers. HQ started the same way — they lived in
- * `src/cli/inputs.ts`, and `asRecord` was a private copy inside
- * `src/cli/hosting/wp.ts`. Phase 5 needs both from `src/provisioning/`, which
- * must never import `src/cli/` (the web dashboard calls the provisioning
- * service directly, with no commander anywhere in the graph), so they move down
- * here. `src/cli/inputs.ts` re-exports `jsonPointerLookupString` so no existing
- * import or contract test has to change.
+ * Go kept `jsonPointerLookupString` and `decodeJSONPointerToken` next to its
+ * flag parsing. They live here, as a leaf, because `src/provisioning/` and the
+ * provider adapters both need them and neither may depend on the other's
+ * internals.
  *
  * Nothing in this module throws: a malformed pointer, a wrong-typed node and a
  * missing key are all `undefined`, exactly as Go's `(string, bool)` reported

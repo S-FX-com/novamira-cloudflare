@@ -13,11 +13,9 @@ import { redact, redactText, registeredSensitiveValues } from "./redact.js";
 export interface OutputStreams {
   readonly stdout: { write(chunk: string): unknown; isTTY?: boolean };
   /**
-   * `isTTY` is declared because `src/main.ts` reads it: the 24-hour background
-   * release notice is for a human at a terminal, and a pipe, a log, a CI job or
-   * a test's injected sink turns it off — which means turning off the registry
-   * request and the state write behind it, not just the line. It is optional so
-   * an injected sink stays two properties, and absent means "not a terminal".
+   * `isTTY` is declared so a caller can tell a human at a terminal from a pipe,
+   * a log or a test's injected sink. It is optional so an injected sink stays
+   * two properties, and absent means "not a terminal".
    */
   readonly stderr: { write(chunk: string): unknown; isTTY?: boolean };
 }

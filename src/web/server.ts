@@ -110,136 +110,13 @@ import {
   hostingProfileView,
   type ConfigView,
 } from "./views/types.js";
-import type {
-  ConnectionQuery,
-  ConnectionSnapshot,
-  ConnectOutcome,
-} from "../connection-state.js";
-import type {
-  SiteInventorySnapshot,
-  SiteProfileListing,
-  SiteProfileOutcome,
-} from "../site-profiles.js";
 
 /* -------------------------------------------------------------------------- */
 /* Dependencies                                                               */
 /* -------------------------------------------------------------------------- */
 
-/**
- * Connected-state detection, as the dashboard needs it.
- *
- * Declared structurally rather than imported because `src/web/` and
- * `src/integration/` are peer layers and neither may depend on the other;
- * `SiteCliIntegration` satisfies this interface member for member.
- *
- * It is a **required** dependency, and that is the point. The service is what
- * degrades when `@novamira/cli` is absent — `connectionStates` answers
- * `unavailable` with an install hint and never throws — so a server built
- * without one would not be degraded, it would have the feature switched off with
- * nothing to say about it. Making the field non-optional is what stops the
- * composition root quietly shipping that: `src/cli/dashboard.ts` cannot compile
- * unless it builds the real service from the real seams.
- */
-export interface DashboardIntegration {
-  connectionStates(
-    queries: readonly ConnectionQuery[],
-  ): Promise<ConnectionSnapshot>;
-  /**
-   * The Connect action: spawns `novamira auth login <url>`. Resolves for every
-   * failure and never throws — see `src/integration/connect.ts`, which is the
-   * only place HQ runs the site CLI.
-   */
-  connect(siteUrl: string, name?: string): Promise<ConnectOutcome>;
-  siteInventory(
-    queries: readonly ConnectionQuery[],
-  ): Promise<SiteInventorySnapshot>;
-  /**
-   * The Sites page's site-profile panel: what `novamira sites list` holds, with
-   * one `auth status` per entry. Resolves for every failure and never throws —
-   * an absent CLI is `cliAvailable: false` plus a reason, never an empty list,
-   * because "you have no sites" and "HQ cannot tell" are different answers.
-   */
-  listProfiles(): Promise<SiteProfileListing>;
-  /**
-   * `novamira auth logout --site <name>` and `novamira sites rename/remove`.
-   *
-   * Both are performed by the site CLI in its own process under its own
-   * credentials; HQ passes a profile name and reads the envelope's `ok`. Both
-   * resolve for every integration failure; both throw `usage_error` for a name
-   * the site CLI's grammar cannot represent, before anything is spawned.
-   */
-  logoutProfile(name: string): Promise<SiteProfileOutcome>;
-  renameProfile(name: string, newName: string): Promise<SiteProfileOutcome>;
-  removeProfile(name: string): Promise<SiteProfileOutcome>;
-}
-
-/**
- * The doctor report the Diagnostics page renders.
- *
- * Declared structurally, like {@link DashboardIntegration} and for the same
- * reason: `src/web/` may not import `src/doctor/`. `src/cli/dashboard.ts` builds
- * the real runner and binds it to `{ offline: true, fix: false }` — the
- * dashboard is a view, so a GET that patches a panel must neither repair the
- * operator's filesystem permissions nor make a network request.
- *
- * It is **required**, not optional. A server constructed without one would not
- * be degraded, it would have the Health check button quietly wired to nothing,
- * and making the field non-optional is what stops a composition root shipping
- * that by omission.
- */
-export type DashboardDoctor = () => Promise<unknown>;
-
-/**
- * The Settings page's update card: check the registry, install what it found.
- *
- * Declared structurally for the third time and for the third identical reason:
- * `src/web/` may not import `src/update/`. `src/cli/dashboard.ts` builds both
- * operations over the same {@link UpdateChecker} the `update` command uses, so
- * the dashboard and the CLI share one cached record, one lock key and one
- * registry — a check in the browser is a check the next `novamira-hq update`
- * does not have to repeat.
- *
- * **`install` returns `updated: false` rather than throwing** when the checker
- * finds nothing newer, because "already up to date" is an outcome and not a
- * failure. `command` is the exact package-manager command line that ran, which
- * the card renders so a failed install can be repeated by hand. The installer's
- * own stdout and stderr never cross this interface: the implementation consumes
- * them into a bounded sink and drops them.
- *
- * It is **required**, like the other two. A server built without it would have
- * the update card's buttons wired to nothing.
- */
-export interface DashboardUpdates {
-  readonly desktop?: boolean;
-  readonly automatic?: boolean;
-  refresh?(): Promise<
-    Awaited<ReturnType<DashboardUpdates["check"]>> | undefined
-  >;
-  /** False until this distribution has a configured update backend. */
-  readonly available?: boolean;
-  check(): Promise<{
-    readonly current: string;
-    readonly latest: string;
-    readonly updateAvailable: boolean;
-    readonly checkedAt: string;
-    /** Origin and path only; never a URL carrying credentials. */
-    readonly registry?: string;
-    readonly releaseUrl?: string;
-    readonly downloadUrl?: string;
-  }>;
-  install(): Promise<{
-    readonly updated: boolean;
-    readonly from: string;
-    readonly to: string;
-    readonly command: string;
-  }>;
-}
-
 export interface DashboardServerDependencies {
-  readonly pro?: import("../pro/service.js").ProService;
   readonly appAcknowledgement?: import("../config/app-acknowledgement.js").AppAcknowledgement;
-  readonly agentSetup?: import("../agent-connection.js").AgentSetupService;
-  readonly mcpConnection?: import("../mcp-connection.js").McpConnectionService;
   readonly history: Pick<HistoryStore, "list">;
   readonly version: string;
   readonly paths: PlatformPaths;
@@ -251,12 +128,6 @@ export interface DashboardServerDependencies {
   readonly environment: NodeJS.ProcessEnv;
   /** The one outbound-HTTP seam; it reaches `provisionNovamira` and stops there. */
   readonly fetch: HttpFetch;
-  /** Connected-state detection. Required; see {@link DashboardIntegration}. */
-  readonly integration: DashboardIntegration;
-  /** The Diagnostics page's report. Required; see {@link DashboardDoctor}. */
-  readonly doctor: DashboardDoctor;
-  /** The Settings page's update card. Required; see {@link DashboardUpdates}. */
-  readonly updates: DashboardUpdates;
   /** Clock for cache TTLs and job timestamps. */
   readonly now: () => number;
   /** Token generator. A test injects a fixed value. */
@@ -512,7 +383,6 @@ export function createDashboardServer(
   const sites = createSitesService({
     store: dependencies.store,
     hosting: dependencies.hosting,
-    integration: dependencies.integration,
     now: dependencies.now,
   });
 
@@ -558,8 +428,7 @@ export function createDashboardServer(
   // sites cache: an operator who restarts the dashboard has run nothing. It
   // holds the one seam that reaches the public internet (`fetch`, for the
   // plugin release and the site's discovery document) and the one that reaches
-  // a provider (`hosting`), and it calls `provisionNovamira` — the same
-  // function `hosting novamira setup` calls, with no commander in the graph.
+  // a provider (`hosting`), and it calls `provisionNovamira` directly.
   const setupJobs = createSetupJobService({
     hosting: dependencies.hosting,
     environment: dependencies.environment,
@@ -594,34 +463,25 @@ export function createDashboardServer(
       profiles,
       pushes: pushViews,
       version: dependencies.version,
-      configFile: dependencies.store.configFile,
     };
   };
 
   const table = createRouteTable({
-    ...(dependencies.pro ? { pro: dependencies.pro } : {}),
     hostingTools: createHostingToolsService(dependencies.hosting),
     restore,
     history: dependencies.history,
-    ...(dependencies.agentSetup ? { agentSetup: dependencies.agentSetup } : {}),
     ...(dependencies.appAcknowledgement
       ? { appAcknowledgement: dependencies.appAcknowledgement }
       : {}),
     pushExecution,
-    ...(dependencies.mcpConnection
-      ? { mcpConnection: dependencies.mcpConnection }
-      : {}),
     loadConfigView,
     version: dependencies.version,
-    doctor: dependencies.doctor,
-    updates: dependencies.updates,
     token,
     now: dependencies.now,
     providers,
     sites,
     pushes,
     setupJobs,
-    integration: dependencies.integration,
     environment: dependencies.environment,
     ...(dependencies.setupPollMs === undefined
       ? {}

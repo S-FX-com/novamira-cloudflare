@@ -12,10 +12,9 @@
  * in scope of every handler.
  *
  * **The layering rule.** A service may import `src/config/`,
- * `src/credentials/`, `src/hosting/`, `src/provisioning/`,
- * `src/connection-state.ts`, and `src/integration/`'s public surface. It may
- * **not** import `src/cli/` (nothing under `src/web/` may), nor anything under
- * `src/web/views/` or `src/web/handlers/` — the dependency runs handlers →
+ * `src/credentials/`, `src/hosting/` and `src/provisioning/`. It may
+ * **not** import anything under `src/web/views/` or `src/web/handlers/` — the
+ * dependency runs handlers →
  * services → domain, and a service reaching back up into a renderer is what
  * makes a page impossible to test.
  *
@@ -33,11 +32,8 @@ export {
 
 export {
   createSitesService,
-  connectionFor,
-  connectionKey,
   displayLabel,
   SITES_CACHE_TTL_MS,
-  type ConnectedStateSource,
   type EnvDisplay,
   type EnvResolution,
   type EnvResolver,

@@ -22,10 +22,8 @@
  * inside one provider operation is indistinguishable from success. Splitting
  * the two makes the failure observable, at the cost of one extra round trip.
  *
- * This was `src/cli/hosting/wp.ts`'s private machinery. It moves here because
- * the provisioning service — which Phase 6's dashboard calls directly, with no
- * commander in the graph — needs all of it, and `src/provisioning/` may not
- * import `src/cli/`. `wp.ts` and `payloads.ts` now import from here.
+ * It lives here because the provisioning service, which the dashboard calls
+ * directly, needs all of it.
  */
 
 import { posix } from "node:path";

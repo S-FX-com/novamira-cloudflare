@@ -21,10 +21,8 @@
  * echo: it stops at the first line that is not an echo, so a command name that
  * legitimately reappears later in the output survives.
  *
- * This module was `src/cli/hosting/wp.ts`'s private machinery, with a standing
- * comment promising the lift once provisioning landed. It has landed: the
- * provisioning service must be callable from Phase 6's dashboard with no
- * commander in the graph, so the extraction lives here and `wp.ts` imports it.
+ * It lives here so the provisioning service, which the dashboard calls
+ * directly, and the provider adapters share one implementation.
  */
 
 import { CliError, asCliError } from "../errors.js";

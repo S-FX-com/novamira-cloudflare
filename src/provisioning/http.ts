@@ -9,12 +9,11 @@
  * and `validateRemotePluginInstallSource`, which made both untestable without
  * network access. HQ declares the narrowest interface those calls need and
  * injects it, so every provisioning contract test runs offline against a
- * literal double or a loopback server. The type started life private inside
- * `src/cli/hosting/wp.ts` as `{ ok, status, json() }`; Phase 5's compatibility
- * preflight also needs response headers, manual redirects, a request abort
- * signal and the raw body, so the seam widens here. Widening is safe: the only
- * production implementation is the real `fetch`, and the existing WP contract
- * test drives a loopback server through the real `fetch` rather than a literal.
+ * literal double or a loopback server. The compatibility preflight needs
+ * response headers, manual redirects, a request abort signal and the raw body,
+ * so the seam carries them. The only production implementation is the real
+ * `fetch`, and the contract tests drive a loopback server through it rather than
+ * a literal.
  *
  * Deliberately NOT `src/hosting/http-client.ts`. That client is provider-shaped
  * — it demands a `baseUrl` and a `providerLabel`, injects provider credentials

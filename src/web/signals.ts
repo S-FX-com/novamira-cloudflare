@@ -57,7 +57,6 @@ import type { JsonValue } from "./expr.js";
 
 /** The "every configured provider profile" selection in the site browser. */
 export const ALL_PROFILES_SENTINEL = "__all__";
-export const MANUAL_PROFILES_SENTINEL = "__manual__";
 
 export interface ProviderFormSignals {
   readonly open: boolean;
@@ -99,34 +98,6 @@ export interface SiteBrowserSignals {
   readonly includeEnvs: boolean;
   readonly loading: boolean;
   readonly search: string;
-  readonly newMenuOpen: boolean;
-}
-
-/**
- * The Sites page's site-profile panel.
- *
- * `url` is the "connect a site the providers do not list" box. It holds a site
- * URL — a public address, never a credential — which is why it is a `@post`'s
- * include scope rather than a query parameter: it is typed, not rendered, and a
- * `@get` would put whatever the operator pasted into a URL.
- *
- * There is deliberately no `name` signal. Profile naming belongs to the site
- * CLI, and `auth login` is spawned with the URL as its only argument.
- */
-export interface CliSitesSignals {
-  readonly open: boolean;
-  readonly url: string;
-  readonly name: string;
-  readonly loading: boolean;
-}
-
-export interface DiagnosticsSignals {
-  readonly profile: string;
-}
-
-export interface UpdateSignals {
-  readonly loading: boolean;
-  readonly installing: boolean;
 }
 
 /**
@@ -142,7 +113,6 @@ export interface SetupSignals {
 }
 
 export interface DashboardSignals {
-  readonly proForm: { readonly license: string; readonly busy: boolean };
   readonly hostingTools: { readonly loading: boolean };
   readonly restoreForm: {
     readonly backupId: string;
@@ -155,9 +125,6 @@ export interface DashboardSignals {
   readonly providerForm: ProviderFormSignals;
   readonly pushForm: PushFormSignals;
   readonly sites: SiteBrowserSignals;
-  readonly cliSites: CliSitesSignals;
-  readonly diagnostics: DiagnosticsSignals;
-  readonly updates: UpdateSignals;
   readonly setup: SetupSignals;
 }
 
@@ -240,11 +207,6 @@ export function providerDetailsSignal(profile: string): SignalPath {
   return dynamicSignalPath("details", profile);
 }
 
-/** `rename_<hex>` — the inline rename field for one site-CLI profile. */
-export function siteProfileRenameSignal(profile: string): SignalPath {
-  return dynamicSignalPath("rename", profile);
-}
-
 /* -------------------------------------------------------------------------- */
 /* Defaults                                                                   */
 /* -------------------------------------------------------------------------- */
@@ -295,12 +257,8 @@ export function defaultPushFormSignals(): PushFormSignals {
 }
 
 export interface DefaultSignalOptions {
-  /** `?new=host` opens the provider form on load. `?new=site` is ignored. */
+  /** `?new=host` opens the provider form on load. Other values are ignored. */
   readonly openProviderForm?: boolean;
-  /** `?new=cli` opens the site-CLI connection form on the unified Sites page. */
-  readonly openCliSiteForm?: boolean;
-  /** Public URL only, validated by the page handler. Never an OAuth URL. */
-  readonly cliSiteUrl?: string;
   /** Preselects the provider `<select>`, as Go's `defaultProviderFormSignals` did. */
   readonly firstProviderKind?: string;
 }
@@ -313,7 +271,6 @@ export function defaultDashboardSignals(
   return {
     token,
     hostingTools: { loading: false },
-    proForm: { license: "", busy: false },
     providerForm: {
       ...defaultProviderFormSignals(options?.firstProviderKind),
       open: options?.openProviderForm ?? false,
@@ -330,16 +287,7 @@ export function defaultDashboardSignals(
       includeEnvs: true,
       loading: false,
       search: "",
-      newMenuOpen: false,
     },
-    cliSites: {
-      open: options?.openCliSiteForm ?? false,
-      url: options?.cliSiteUrl ?? "",
-      name: "",
-      loading: false,
-    },
-    diagnostics: { profile: "" },
-    updates: { loading: false, installing: false },
     setup: {
       enableAiAbilities: false,
       allowTemporaryInstaller: false,
@@ -367,14 +315,10 @@ export function toSignalRecord(
   return {
     token: signals.token,
     hostingTools: { ...signals.hostingTools },
-    proForm: { ...signals.proForm },
     providerForm: { ...signals.providerForm },
     pushForm: { ...signals.pushForm },
     restoreForm: { ...signals.restoreForm },
     sites: { ...signals.sites },
-    cliSites: { ...signals.cliSites },
-    diagnostics: { ...signals.diagnostics },
-    updates: { ...signals.updates },
     setup: { ...signals.setup },
   };
 }

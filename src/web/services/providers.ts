@@ -15,8 +15,7 @@
  * **What HQ does instead.** The secret never touches `config.json`. It goes to
  * `src/credentials/`, which fronts the OS keychain with an owner-only file
  * fallback, and the configuration records a `stored:<id>` *reference*. The
- * ordering is the one `src/cli/hosting/config.ts:296-300` documents and is not
- * negotiable:
+ * ordering is not negotiable:
  *
  * > write the secret first, save the config last, so a failed save rolls the
  * > credential write back.
@@ -26,9 +25,7 @@
  * config write are one critical section and two dashboard requests for the same
  * profile queue instead of interleaving.
  *
- * **It reimplements nothing from `src/cli/hosting/config.ts`, and must not
- * import it** — `src/web/` may not import `src/cli/`. What it shares is the
- * ordering rule above and the `forgetSecret` behaviour: an orphaned `stored`
+ * **The `forgetSecret` behaviour is part of the ordering rule above:** an orphaned `stored`
  * record is deleted best-effort, and a failure to delete it becomes a warning
  * the caller can show, never a failed save. The configuration is already correct
  * at that point; an unreachable keychain must not undo it, but it must not pass

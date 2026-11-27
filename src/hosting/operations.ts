@@ -5,13 +5,9 @@
  * Polling for long-running provider operations, ported from Go's
  * `waitForOperationStatus` in `internal/cli/wp_install.go`.
  *
- * Go put this next to the plugin-install command because that was its first
- * caller; HQ started the same way, in `src/cli/hosting-command.ts`. It is
- * provider machinery rather than CLI grammar — it takes a `ProviderClient` and
- * a budget and returns a provider status — and Phase 5's provisioning service
- * needs it without pulling `src/cli/` into its import graph, so it moves down
- * here. `src/cli/hosting-command.ts` re-exports both functions and the options
- * type, so no existing import or contract test changes.
+ * It is provider machinery — it takes a `ProviderClient` and a budget and
+ * returns a provider status — shared by the provisioning service and the
+ * dashboard's job runners.
  */
 
 import { CliError } from "../errors.js";
