@@ -102,7 +102,11 @@ export type AuthEvent =
       /** Set only for an unexpected (non-`AuthDenied`) failure: the error's class name. */
       readonly errorName?: string;
     }
-  | { readonly type: "silent_reauth_ended"; readonly oauthError: string }
+  | {
+      readonly type: "silent_reauth_ended";
+      /** An OAuth `error` literal from Entra, or the `AuthDenied` code. */
+      readonly cause: string;
+    }
   | { readonly type: "logout"; readonly hadSession: boolean }
   | { readonly type: "session_destroy_failed"; readonly errorName: string };
 
@@ -280,6 +284,9 @@ export async function completeLogin(
     return methodNotAllowed("GET");
   }
   const clearLogin = clearCookie(LOGIN_COOKIE);
+  // Set once the (authentic) login transaction is open: a silent re-validation
+  // that is *denied* must end the session it was meant to extend.
+  let silentRevalidation = false;
   try {
     const { config } = deps;
     const clock = deps.now ?? defaultClock;
@@ -295,6 +302,7 @@ export async function completeLogin(
       sealed,
       clock(),
     );
+    silentRevalidation = transaction.silent;
     const state = single(params, "state");
     if (state === null) {
       throw new AuthDenied("state_invalid", "state_missing");
@@ -362,8 +370,55 @@ export async function completeLogin(
   } catch (error) {
     const denied = toDenied(error);
     reportDenied(deps, denied, error);
-    return errorPage(denied, { setCookies: [clearLogin] });
+    const cookies = [clearLogin];
+    if (silentRevalidation && ENDS_SILENT_SESSION.has(denied.code)) {
+      // Positive evidence the account no longer qualifies (role removed, turned
+      // into a guest, wrong tenant): the session ends now. An outage or an
+      // unverifiable response (idp_unavailable, token_invalid, ...) does not.
+      await endPreviousSession(
+        deps,
+        request.headers.get("cookie"),
+        denied.code,
+      );
+      cookies.push(sessionClearCookie());
+    }
+    return errorPage(denied, { setCookies: cookies });
   }
+}
+
+/** Denials that are positive evidence a still-open session must end. */
+const ENDS_SILENT_SESSION: ReadonlySet<string> = new Set([
+  "not_a_member",
+  "domain_not_allowed",
+  "tenant_mismatch",
+  "role_required",
+]);
+
+/**
+ * End the session named by the request's (verified) cookie, if any. A store
+ * failure is reported but never blocks the response: the store refuses a stale
+ * session until it is re-validated anyway.
+ */
+async function endPreviousSession(
+  deps: AuthRouteDeps,
+  cookieHeader: string | null,
+  cause: string,
+): Promise<void> {
+  const previousSid = await sessionIdFromCookieHeader(
+    cookieHeader,
+    deps.config.sessionKey,
+  );
+  if (previousSid !== null) {
+    try {
+      await deps.destroySession(previousSid);
+    } catch (error) {
+      emit(deps, {
+        type: "session_destroy_failed",
+        errorName: error instanceof Error ? error.name : "unknown",
+      });
+    }
+  }
+  emit(deps, { type: "silent_reauth_ended", cause });
 }
 
 async function handleIdpError(
@@ -382,26 +437,10 @@ async function handleIdpError(
     // The silent re-validation found no usable Entra session (signed out,
     // disabled, unassigned): end the session and fall back to an interactive
     // sign-in, which shows Entra's own page if the account is no longer allowed.
-    const { config } = deps;
-    const previousSid = await sessionIdFromCookieHeader(
-      cookieHeader,
-      config.sessionKey,
-    );
-    if (previousSid !== null) {
-      try {
-        await deps.destroySession(previousSid);
-      } catch (error) {
-        // The store still refuses a stale session until it is re-validated.
-        emit(deps, {
-          type: "session_destroy_failed",
-          errorName: error instanceof Error ? error.name : "unknown",
-        });
-      }
-    }
-    emit(deps, { type: "silent_reauth_ended", oauthError });
+    await endPreviousSession(deps, cookieHeader, oauthError);
     return redirect(
       303,
-      `${config.origin}/auth/login?returnTo=${encodeURIComponent(transaction.returnTo)}`,
+      `${deps.config.origin}/auth/login?returnTo=${encodeURIComponent(transaction.returnTo)}`,
       [sessionClearCookie(), clearLogin],
     );
   }

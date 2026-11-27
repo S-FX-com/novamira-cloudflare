@@ -804,6 +804,100 @@ test("a silent failure ends the session and falls back to an interactive sign-in
   );
 });
 
+test("a silent re-validation whose token is denied ends the session it was extending", async () => {
+  // Positive evidence the account no longer qualifies: the session ends now.
+  const denials = [
+    ["role removed", { ENTRA_REQUIRED_ROLES: "HQ.Member" }, { roles: [] }, 403],
+    ["turned into a guest", {}, { acct: 1 }, 403],
+    ["guest UPN", {}, { preferred_username: "bob#EXT#@s-fx.com" }, 403],
+    ["domain changed", {}, { preferred_username: "alice@evil.com" }, 403],
+    ["another tenant", {}, { tid: OTHER_TENANT_ID }, 403],
+  ];
+  for (const [label, env, claims, status] of denials) {
+    const h = await createAuthHarness({ env });
+    h.mock.state.extraClaims = { roles: ["HQ.Member"] };
+    const first = await h.signIn();
+    assert.equal(first.callback.status, 303, `${label}: initial sign-in`);
+    const sid = [...h.sessions.keys()][0];
+
+    h.mock.state.extraClaims = claims;
+    const { callback } = await h.signIn({
+      path: "/auth/login?silent=1&returnTo=%2Fsites",
+      cookies: first.cookies,
+    });
+    assert.equal(callback.status, status, label);
+    assertClears(callback, SESSION);
+    assertClears(callback, LOGIN);
+    assert.deepEqual(
+      h.calls.destroySession,
+      [sid],
+      `${label}: the session is destroyed`,
+    );
+    assert.equal(h.sessions.size, 0, label);
+    assert.equal(h.calls.createSession.length, 1, `${label}: no new session`);
+    assert.ok(
+      h.events.some(
+        (event) =>
+          event.type === "silent_reauth_ended" &&
+          event.cause ===
+            h.events.findLast((e) => e.type === "login_denied").code,
+      ),
+      label,
+    );
+    await assertSafePage(callback, h);
+  }
+});
+
+test("only positive evidence ends a session: outages, unverifiable tokens and interactive denials do not", async () => {
+  const survives = [
+    ["Entra outage", { tokenMode: "unavailable" }, {}, 503],
+    ["network failure", { tokenMode: "network" }, {}, 503],
+    [
+      "unverifiable token (wrong audience)",
+      {},
+      { aud: "ffffffff-ffff-4fff-8fff-ffffffffffff" },
+      400,
+    ],
+    ["expired token", {}, { exp: 1, iat: 0, nbf: 0 }, 400],
+    ["misconfigured acct claim", {}, { acct: undefined }, 500],
+  ];
+  for (const [label, mode, claims, status] of survives) {
+    const h = await createAuthHarness();
+    const first = await h.signIn();
+    h.mock.state.extraClaims = claims;
+    Object.assign(h.mock.state, mode);
+    const { callback } = await h.signIn({
+      path: "/auth/login?silent=1",
+      cookies: first.cookies,
+    });
+    assert.equal(callback.status, status, label);
+    assert.equal(
+      h.calls.destroySession.length,
+      0,
+      `${label}: the session is kept`,
+    );
+    assert.equal(h.sessions.size, 1, label);
+    assert.equal(
+      setCookies(callback).has(SESSION),
+      false,
+      `${label}: the session cookie is untouched`,
+    );
+    assertClears(callback, LOGIN);
+  }
+
+  // An *interactive* sign-in that is denied (someone tries another account) does not touch an open session.
+  const h = await createAuthHarness();
+  const first = await h.signIn();
+  h.mock.state.extraClaims = { acct: 1 };
+  const { callback } = await h.signIn({
+    path: "/auth/login",
+    cookies: first.cookies,
+  });
+  assert.equal(callback.status, 403);
+  assert.equal(h.calls.destroySession.length, 0);
+  assert.equal(setCookies(callback).has(SESSION), false);
+});
+
 test("silent failure with no session cookie just redirects to interactive sign-in", async () => {
   const h = await createAuthHarness();
   h.mock.state.browserSession = null; // Entra has no SSO session: prompt=none cannot succeed
