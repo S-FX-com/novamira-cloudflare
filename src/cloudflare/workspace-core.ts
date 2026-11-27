@@ -319,6 +319,13 @@ function verdictResponse(
   });
 }
 
+/** The Worker's signed actor was not accepted: tagged so the Worker answers a generic 500. */
+function actorRejected(): Response {
+  return jsonError(401, "actor_rejected", "Request rejected.", {
+    headers: { [AUTH_VERDICT_HEADER]: "actor_rejected" },
+  });
+}
+
 /** The request the handlers see: no cookie, no credentials, no `x-hq-*`. */
 function cleanRequest(request: Request): Request {
   const headers = new Headers(request.headers);
@@ -594,7 +601,7 @@ class WorkspaceCore implements WorkspaceHandle {
           event: "workspace.actor_rejected",
           reason: verification.reason,
         });
-        return jsonError(401, "actor_rejected", "Request rejected.");
+        return actorRejected();
       }
       const wire: WireActorFields = verification.actor;
       const { pathname } = new URL(request.url);
@@ -628,7 +635,7 @@ class WorkspaceCore implements WorkspaceHandle {
   ): Promise<Response> {
     const sid = wire.sid;
     if (sid === undefined || !isSessionId(sid)) {
-      return jsonError(401, "actor_rejected", "Request rejected.");
+      return actorRejected();
     }
     const digest = await sessionIdDigest(sid);
     const now = this.#now();
@@ -685,7 +692,7 @@ class WorkspaceCore implements WorkspaceHandle {
       grantId === undefined ||
       scopes === undefined
     ) {
-      return jsonError(401, "actor_rejected", "Request rejected.");
+      return actorRejected();
     }
     const principalKey = actorKey({ tid, oid });
     const grant = this.#runtime.grants.get(grantId);

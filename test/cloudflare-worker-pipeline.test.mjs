@@ -859,19 +859,54 @@ test("an unexpected failure is a generic 500 with a correlation id and nothing f
   assert.ok(!JSON.stringify(world.logs).includes(SESSION_SIGNING_KEY));
 });
 
-test("a Workspace 401 the Worker did not cause is our bug: a generic 500, never the callee's answer", async () => {
+test("a Workspace that rejects the Worker's actor is our bug: a generic 500, never the callee's answer", async () => {
   const world = await createWorld();
   const cookies = await world.signedInCookies();
   world.stub.fetch = () =>
     Promise.resolve(
       new Response('{"code":"actor_rejected","secret":"leak"}', {
         status: 401,
-        headers: { "x-hq-note": "leak" },
+        headers: { "x-hq-auth-verdict": "actor_rejected", "x-hq-note": "leak" },
       }),
     );
-  const response = await world.pipeline(world.nav("/providers", { cookies }));
-  assert.equal(response.status, 500);
-  assert.ok(!(await response.text()).includes("leak"));
+  for (const request of [
+    world.nav("/providers", { cookies }),
+    world.xhr("/_dashboard/sites", { cookies }),
+  ]) {
+    const response = await world.pipeline(request);
+    assert.equal(response.status, 500);
+    const text = await response.text();
+    assert.ok(!text.includes("leak"));
+    assert.match(text, /[0-9a-f]{32}/u, "a correlation id");
+  }
+});
+
+test("a 401 the dashboard application itself decides is passed through (only verdicts are interpreted)", async () => {
+  const world = await createWorld();
+  const cookies = await world.signedInCookies();
+  world.app.dashboard = () =>
+    new Response('{"ok":false,"code":"app_says_no"}', {
+      status: 401,
+      headers: {
+        "content-type": "application/json",
+        "x-hq-auth-verdict": "principal_disabled",
+      },
+    });
+  const response = await world.pipeline(
+    world.xhr("/_dashboard/sites", { cookies }),
+  );
+  assert.equal(response.status, 401);
+  assert.equal((await response.json()).code, "app_says_no");
+  assert.equal(
+    response.headers.get("x-hq-auth-verdict"),
+    null,
+    "an application cannot forge a verdict",
+  );
+  assert.equal(
+    response.headers.get("set-cookie"),
+    null,
+    "and it did not clear the session",
+  );
 });
 
 /* -------------------------------------------------------------------------- */

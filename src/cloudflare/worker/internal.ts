@@ -27,12 +27,18 @@ export type AuthVerdict =
   /** Unknown, expired, idle or revoked: sign in again. */
   | "session_invalid"
   /** An administrator disabled the principal. */
-  | "principal_disabled";
+  | "principal_disabled"
+  /**
+   * The Workspace did not accept the Worker's signed actor (a bad secret, a
+   * clock far out of step): a deployment bug, never the user's doing.
+   */
+  | "actor_rejected";
 
 const VERDICTS: ReadonlySet<string> = new Set<AuthVerdict>([
   "reauthentication_required",
   "session_invalid",
   "principal_disabled",
+  "actor_rejected",
 ]);
 
 export function parseVerdict(value: string | null): AuthVerdict | null {

@@ -359,6 +359,10 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
           : jsonError(401, "unauthenticated", "Sign in required.", {
               headers: { "Set-Cookie": clear },
             });
+      case "actor_rejected":
+        // The Worker just signed this actor; a rejection is our bug, not the
+        // user's. Surfaces as the generic 500 with a correlation id.
+        throw new Error("workspace_rejected_actor");
       case "principal_disabled":
         return navigation
           ? errorPage(
@@ -391,11 +395,6 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     const refusal = sessionRefusal(request, url, upstream);
     if (refusal !== null) {
       return refusal;
-    }
-    if (upstream.status === 401) {
-      // The Worker just signed this actor; a rejection is our bug, not the user's.
-      void upstream.body?.cancel().catch(() => undefined);
-      throw new Error("workspace_rejected_actor");
     }
     // The Durable Object has no business setting cookies: the Worker owns them.
     const scrubbed = new Headers(upstream.headers);

@@ -335,8 +335,17 @@ test("the Durable Object rejects a missing, forged, stale, future or tampered ac
     const body = await response.json();
     assert.equal(body.code, "actor_rejected", label);
     assert.equal(JSON.stringify(body).includes(sid), false, label);
-    for (const [name] of response.headers)
-      assert.ok(!name.startsWith("x-hq-"), `${label}: ${name}`);
+    // The only internal header is the verdict tag the Worker consumes and strips.
+    assert.deepEqual(
+      [...response.headers.keys()].filter((name) => name.startsWith("x-hq-")),
+      ["x-hq-auth-verdict"],
+      label,
+    );
+    assert.equal(
+      response.headers.get("x-hq-auth-verdict"),
+      "actor_rejected",
+      label,
+    );
   };
 
   await attempt({}, "no headers");
