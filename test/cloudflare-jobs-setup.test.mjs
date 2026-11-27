@@ -596,6 +596,76 @@ test("a provider that places nothing records no obligation", async () => {
   assert.equal(world.runtime.jobs.get(jobId).status, "succeeded");
 });
 
+test("a crash in the middle of a cleanup attempt keeps the obligation; the next instance retries after the lease lapses", async () => {
+  const now = makeClock();
+  const dead = { value: false };
+  const base = fakeSleep(now);
+  const reached = deferred();
+  const world = await jobsWorld({
+    now,
+    fetch: siteFetch(),
+    sleep: async (ms, signal) => (dead.value ? forever() : base(ms, signal)),
+  });
+  const provider = placementProvider({
+    result: hostingerResult(["The temporary helper could not be removed."]),
+  });
+  const a = world.instance("instance-A", {
+    provider,
+    engine: {
+      sleep: async (ms, signal) => (dead.value ? forever() : base(ms, signal)),
+      executors: {
+        "hostinger-helper": async () => {
+          // The process dies while it is removing the helper.
+          dead.value = true;
+          reached.resolve();
+          await forever();
+        },
+      },
+    },
+  });
+  const jobId = (await a.engine.operations.startSetup(ALICE, INPUT)).jobId;
+  void a.engine.runAlarm();
+  await reached.promise;
+  await flush();
+  assert.equal(world.runtime.jobs.get(jobId).status, "succeeded");
+  assert.equal(
+    world.runtime.ledger.count(),
+    1,
+    "not cleared: removal was never verified",
+  );
+  // Leased to the dead worker: nothing else touches it yet.
+  assert.deepEqual(world.runtime.ledger.listDue(now() + 60_000), []);
+
+  const attempts = [];
+  const b = world.instance("instance-B", {
+    provider,
+    engine: {
+      sleep: fakeSleep(now),
+      executors: {
+        "hostinger-helper": ({ payload }) => {
+          attempts.push(payload.runId);
+        },
+      },
+    },
+  });
+  b.engine.interruptOrphans();
+  now.advance(5 * 60_000 + 1);
+  await b.engine.runAlarm();
+  assert.deepEqual(attempts, [jobId]);
+  assert.equal(world.runtime.ledger.count(), 0);
+});
+
+test("two simultaneous setup starts create one job", async () => {
+  const world = await jobsWorld({ fetch: siteFetch() });
+  const results = await Promise.all([
+    world.ops.startSetup(ALICE, INPUT),
+    world.ops.startSetup(human("bob"), INPUT),
+    world.ops.startSetup(ALICE, INPUT),
+  ]);
+  assert.equal(new Set(results.map((result) => result.jobId)).size, 1);
+  assert.equal(results.filter((result) => result.created).length, 1);
+});
+
 test("cancelJobsFor aborts the signal of a principal's running job, and only theirs", async () => {
   const world = await jobsWorld({ fetch: siteFetch() });
   const started = deferred();
