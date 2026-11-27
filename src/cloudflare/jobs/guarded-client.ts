@@ -1,0 +1,265 @@
+// SPDX-FileCopyrightText: 2026 Ovation S.r.l. <dev@novamira.ai>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * The at-most-once interposition (DESIGN section 6).
+ *
+ * A job runs inside a Durable Object that can be evicted, redeployed or killed
+ * at any `await`. The one rule that makes that safe is: **a mutating provider
+ * request is never sent twice.** So before every mutating subrequest the job
+ * writes an *intent* row (step id plus a digest of the request) and right after
+ * the provider answers it writes the *operation id*. A job found later with an
+ * intent and no operation id cannot know whether the provider applied the
+ * request, so it becomes `needs_verification` and is only ever resolved by a
+ * read (an operation-status poll) or by an operator.
+ *
+ * This module enforces that rule at the single place every mutation passes
+ * through: `ProviderClient.action`. Provisioning, the push runner and the
+ * restore runner never call the job store themselves; they are handed a client
+ * whose `action` already does. That covers `plugin.ts`, `existing.ts`,
+ * `wp-cli.ts` and the provider-API setups without threading a hook through each
+ * call site, and a request kind added later is guarded by default.
+ *
+ * **Fail closed.** Everything is a mutation except an exact allow-list of
+ * read-only WP-CLI lines (`wp cli info`, `wp plugin list`, `wp option get`, ...).
+ * An unknown command, or one carrying any shell metacharacter, is treated as a
+ * write. A mis-classified read only costs an intent row; a mis-classified write
+ * would cost the guarantee.
+ */
+
+import { createHash } from "node:crypto";
+
+import { CliError } from "../../errors.js";
+import type { ActionRequest, ProviderClient } from "../../hosting/client.js";
+import type { ActionResult, OperationStatus } from "../../hosting/types.js";
+import { asRecord } from "../../json.js";
+import type { IntentResult, JobStore } from "../do/stores/jobs.js";
+import { canonicalJson } from "../do/stores/runtime-util.js";
+
+/* -------------------------------------------------------------------------- */
+/* Classification                                                              */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The WP-CLI commands HQ issues that only read. Anchored, case-sensitive, and
+ * restricted to the characters `shellQuote` can ever produce, so a command that
+ * smuggles a second statement can never match.
+ */
+const READ_ONLY_WP_CLI =
+  /^wp (?:cli info|plugin (?:list|is-installed|is-active|status|get)|option (?:get|list)|config get|core version)(?: [A-Za-z0-9_./:='@ -]*)?$/u;
+
+/** Only the characters a quoted WP-CLI line can contain. */
+const PLAIN_COMMAND = /^[A-Za-z0-9 _./:='@-]+$/u;
+
+export interface ActionClass {
+  /** `false` only for an allow-listed read. */
+  readonly mutating: boolean;
+  /** A stable step id: `install`, `activate`, `ai_enabled`, `push-environment`, ... */
+  readonly step: string;
+}
+
+function wpCommand(request: ActionRequest): string | undefined {
+  if (request.kind !== "run-wp-cli") return undefined;
+  const body = asRecord(request.body);
+  const command = body?.wp_command;
+  return typeof command === "string" ? command.trim() : undefined;
+}
+
+/**
+ * Decide whether a provider action may change anything, and name its step.
+ * Exported for tests and for the setup runner's progress labels.
+ */
+export function classifyAction(request: ActionRequest): ActionClass {
+  if (request.kind === "run-wp-cli") {
+    const command = wpCommand(request);
+    if (
+      command !== undefined &&
+      PLAIN_COMMAND.test(command) &&
+      READ_ONLY_WP_CLI.test(command)
+    )
+      return { mutating: false, step: "wp-cli-read" };
+    if (command !== undefined) {
+      if (/^wp plugin install(?: |$)/u.test(command))
+        return { mutating: true, step: "install" };
+      if (/^wp plugin activate(?: |$)/u.test(command))
+        return { mutating: true, step: "activate" };
+      if (
+        /^wp option update novamira_ai_abilities_enabled(?: |$)/u.test(command)
+      )
+        return { mutating: true, step: "ai_enabled" };
+      if (
+        /^wp option update novamira_ai_abilities_domain(?: |$)/u.test(command)
+      )
+        return { mutating: true, step: "ai_domain" };
+    }
+    return { mutating: true, step: "wp-cli" };
+  }
+  return { mutating: true, step: request.kind };
+}
+
+/** A digest of what is about to be sent (never the abort signal). */
+export function requestDigest(request: ActionRequest): string {
+  const { kind } = request;
+  const view: Record<string, unknown> = { kind };
+  for (const key of [
+    "envId",
+    "siteId",
+    "targetEnvId",
+    "cache",
+    "mode",
+    "enableAiAbilities",
+    "allowTemporaryInstaller",
+    "wait",
+    "body",
+  ] as const) {
+    if (key in request)
+      view[key] = (request as unknown as Record<string, unknown>)[key];
+  }
+  return createHash("sha256").update(canonicalJson(view)).digest("hex");
+}
+
+/* -------------------------------------------------------------------------- */
+/* The guard                                                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Thrown when the job store refuses a dispatch (the job is no longer ours, or a
+ * step was re-entered). The store has already settled the job; nothing was sent.
+ */
+export class DispatchRefusedError extends CliError {
+  readonly intent: Exclude<IntentResult, { readonly state: "proceed" }>;
+
+  constructor(intent: Exclude<IntentResult, { readonly state: "proceed" }>) {
+    super(
+      "conflict",
+      intent.state === "refused"
+        ? "This job is no longer running, so nothing was sent."
+        : intent.state === "already_dispatched"
+          ? "This step was already sent. Its result must be read from the provider, not sent again."
+          : "This step may already have been sent. Its outcome must be verified at the provider; nothing was sent again.",
+      { retryable: false, details: { intent: intent.state } },
+    );
+    this.name = "DispatchRefusedError";
+    this.intent = intent;
+  }
+}
+
+export interface DispatchedStep {
+  readonly step: string;
+  readonly operationId: string | null;
+}
+
+export interface GuardedClient extends ProviderClient {
+  /** Mutating steps whose outcome is not yet known (sent, but not observed to finish). */
+  unresolvedSteps(): readonly string[];
+  /** Every mutating step this client sent, in order. */
+  dispatchedSteps(): readonly DispatchedStep[];
+}
+
+export interface GuardHooks {
+  /**
+   * Runs after the caller's history intent and before the job intent, for every
+   * mutating step. The setup runner records its cleanup obligation here, so
+   * the ledger row exists before anything is placed on the site.
+   */
+  readonly beforeMutation?: (
+    step: string,
+    request: ActionRequest,
+  ) => Promise<void> | void;
+  /**
+   * After the provider answered and the operation id (if any) was recorded.
+   * Runs only when the call returned; a rejected call skips it, because then the
+   * outcome is unknown and nothing may be treated as cleaned up.
+   */
+  readonly afterMutation?: (
+    step: string,
+    request: ActionRequest,
+    result: ActionResult,
+  ) => Promise<void> | void;
+}
+
+export type IntentStore = Pick<JobStore, "recordIntent" | "recordOperation">;
+
+export function guardProviderClient(
+  client: ProviderClient,
+  jobs: IntentStore,
+  jobId: string,
+  hooks: GuardHooks = {},
+): GuardedClient {
+  const used = new Map<string, number>();
+  const unresolved = new Set<string>();
+  const stepOfOperation = new Map<string, string>();
+  const dispatched: DispatchedStep[] = [];
+  const listPushTargets = client.listPushTargets?.bind(client);
+
+  return {
+    provider: client.provider,
+    validate: () => client.validate(),
+    listSites: (options) => client.listSites(options),
+    getSite: (id) => client.getSite(id),
+    listEnvironments: (id) => client.listEnvironments(id),
+    ...(listPushTargets === undefined ? {} : { listPushTargets }),
+    read: (request) => client.read(request),
+    ...(client.wpCliResultsObservable === undefined
+      ? {}
+      : {
+          wpCliResultsObservable: () =>
+            client.wpCliResultsObservable?.() ?? true,
+        }),
+    ...(client.wpCliOutputObservable === undefined
+      ? {}
+      : {
+          wpCliOutputObservable: () => client.wpCliOutputObservable?.() ?? true,
+        }),
+    unresolvedSteps: () => [...unresolved],
+    dispatchedSteps: () => dispatched.map((entry) => ({ ...entry })),
+
+    async action(request: ActionRequest): Promise<ActionResult> {
+      const kind = classifyAction(request);
+      if (!kind.mutating) return client.action(request);
+
+      const count = (used.get(kind.step) ?? 0) + 1;
+      used.set(kind.step, count);
+      const step = count === 1 ? kind.step : `${kind.step}#${String(count)}`;
+
+      await hooks.beforeMutation?.(step, request);
+      // Synchronous from here to the provider call: nothing can interleave
+      // between the intent and the dispatch.
+      const intent = jobs.recordIntent(jobId, step, requestDigest(request));
+      if (intent.state !== "proceed") throw new DispatchRefusedError(intent);
+      unresolved.add(step);
+      const record: { step: string; operationId: string | null } = {
+        step,
+        operationId: null,
+      };
+      dispatched.push(record);
+
+      // A rejection leaves the step unresolved: the provider may have applied it.
+      const result = await client.action(request);
+
+      const operationId = result.operationId;
+      if (operationId !== undefined && operationId !== "") {
+        try {
+          jobs.recordOperation(jobId, step, operationId);
+        } catch {
+          // An id the store refuses (too long) leaves "intent without
+          // operation": the job ends `needs_verification`, never replayed.
+        }
+        record.operationId = operationId;
+        stepOfOperation.set(operationId, step);
+      } else {
+        unresolved.delete(step);
+      }
+      await hooks.afterMutation?.(step, request, result);
+      return result;
+    },
+
+    async operationStatus(operationId: string): Promise<OperationStatus> {
+      const status = await client.operationStatus(operationId);
+      const step = stepOfOperation.get(operationId);
+      if (step !== undefined && (status.done || status.failed))
+        unresolved.delete(step);
+      return status;
+    },
+  };
+}
