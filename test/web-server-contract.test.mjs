@@ -1179,7 +1179,7 @@ test("dispatch and the node:http adapter agree", async () => {
   const { server, cleanup } = await fixture();
   try {
     const bound = await server.listen({ hostname: "127.0.0.1", port: 0 });
-    for (const path of ["/settings", "/nope"]) {
+    for (const path of ["/about", "/nope"]) {
       // The server is bound, so the Host guard now checks the port too; the
       // hand-built request must name the same one the socket did.
       const direct = await server.dispatch(
